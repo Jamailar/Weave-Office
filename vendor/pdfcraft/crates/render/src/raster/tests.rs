@@ -5550,6 +5550,8 @@ fn host_night_preserves_dark_pdf_paper_and_image_pixels_at_any_zoom() {
     for (paper, foreground, path, expected) in [
         ("0.08 g", "1 g", "0 0 100 50 re f", [20, 20, 20]),
         ("1 g", "0 g", "0 0 m 100 0 l 100 50 l 0 50 l h f", [28, 30, 34]),
+        // Browser output: overlapping white body rectangles plus separately drawn margins.
+        ("1 g", "0 g", "0 3 100 44 re f 1 4 98 43 re f 0 0 100 3 re f 0 47 100 3 re f", [28, 30, 34]),
     ] {
         let content = format!("{paper} {path}\n{foreground} 10 10 30 20 re f\nq 20 0 0 10 60 20 cm /Im Do Q");
         let pdf = Arc::new(format!(
@@ -5572,6 +5574,8 @@ fn host_night_preserves_dark_pdf_paper_and_image_pixels_at_any_zoom() {
             p.rgba[i..i + 4].try_into().unwrap()
         };
         assert_eq!(pixel(&on, 5, 5)[..3], expected);
+        assert_eq!(pixel(&on, 5, 20)[..3], expected);
+        assert_eq!(pixel(&on, 5, 95)[..3], expected);
         assert!(pixel(&on, 50, 60)[0] >= 220, "foreground remains readable");
         for y in 44..56 {
             for x in 124..156 {

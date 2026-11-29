@@ -1234,8 +1234,8 @@ impl Renderer {
         }
     }
 
-    /// PDF paths have no background role. Recognize opaque rectangles covering the
-    /// crop box conservatively, including a rectangle expressed as a plain path.
+    /// PDF paths have no background role. Browser-generated PDFs often paint the
+    /// body and the physical top/bottom margins as separate rectangles.
     fn paper_paint<'a>(&self, paint: &Paint<'a>, transform: Affine, rect: Rect) -> Option<Paint<'a>> {
         let replacement = self.color_replacement?;
         let crop = self.reading_page?;
@@ -1249,20 +1249,45 @@ impl Renderer {
         }
         let bounds = transform.transform_rect_bbox(rect);
         let tolerance = crop.width().min(crop.height()) * 0.002;
-        if bounds.width() <= 0.0 || bounds.height() <= 0.0 || !bounds.inflate(tolerance, tolerance).contains_rect(crop) {
+        let covered = bounds.intersect(crop);
+        if covered.width() <= 0.0 || covered.height() <= 0.0 || crop.width() <= 0.0 || crop.height() <= 0.0 {
             return None;
         }
+        let Some(edge_strip) = Self::paper_bounds(bounds, crop, covered, tolerance) else { return None };
         let Paint::Color(color) = paint else { return None };
         let [r, g, b, alpha] = color.to_rgba().to_rgba8();
-        if alpha != 255 {
+        // A page-sized fill of any color can be paper. For separate margin bands,
+        // only remap near-white paint: colored banners and rules are not paper.
+        let low = r.min(g).min(b);
+        let high = r.max(g).max(b);
+        if alpha != 255 || (edge_strip && (low < 235 || high - low > 12)) {
             return None;
         }
         let [pr, pg, pb] = replacement.background;
-        if r.max(g).max(b) <= 64 {
+        if high <= 64 {
             return Some(paint.clone());
         }
         let paper = hayro_interpret::color::AlphaColor::from_rgba8(pr, pg, pb, alpha);
         Some(Paint::Color(Color::from_rgba(paper)))
+    }
+
+    /// `Some(true)` is an edge strip, `Some(false)` is a body or full-page fill.
+    fn paper_bounds(bounds: Rect, crop: Rect, covered: Rect, tolerance: f64) -> Option<bool> {
+        if bounds.inflate(tolerance, tolerance).contains_rect(crop)
+            || (covered.width() >= 0.96 * crop.width() && covered.height() >= 0.85 * crop.height())
+            || (covered.height() >= 0.96 * crop.height() && covered.width() >= 0.85 * crop.width())
+        {
+            return Some(false);
+        }
+        let strip = |start: f64, end: f64, lo: f64, hi: f64, length: f64| {
+            // Treat the first/last eighth as a margin, not an arbitrary banner
+            // across the middle. Ignore hairlines and other narrow decorations.
+            length >= 0.005 * (hi - lo) && length <= 0.125 * (hi - lo)
+                && ((start <= lo + tolerance && end >= lo) || (end >= hi - tolerance && start <= hi))
+        };
+        let horizontal = covered.width() >= 0.96 * crop.width() && strip(bounds.y0, bounds.y1, crop.y0, crop.y1, covered.height());
+        let vertical = covered.height() >= 0.96 * crop.height() && strip(bounds.x0, bounds.x1, crop.x0, crop.x1, covered.width());
+        (horizontal || vertical).then_some(true)
     }
 
     /// The device-space area a shading painted on `path` covers: the path's bounding box, with
