@@ -1,5 +1,28 @@
 //! English labels for the editor's interface. Chinese is the source language.
 
+/// Ribbon tips and palette entries share the same compact key notation in
+/// their definitions. Render it using the keys present on the user's keyboard.
+pub(crate) fn shortcut(label: &str, mac: bool) -> std::borrow::Cow<'_, str> {
+    if mac || !label.contains(['⌘', '⌥', '⇧']) {
+        return label.into();
+    }
+    let mut out = String::with_capacity(label.len() + 16);
+    let mut chars = label.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '⌘' => out.push_str("Ctrl+"),
+            '⌥' if chars.next_if_eq(&'⌘').is_some() => out.push_str("Ctrl+Alt+"),
+            '⌥' => out.push_str("Alt+"),
+            '⇧' if chars.next_if_eq(&'⌘').is_some() => out.push_str("Ctrl+Shift+"),
+            '⇧' if chars.next_if_eq(&'⌥').is_some() => out.push_str("Alt+Shift+"),
+            '⇧' => out.push_str("Shift+"),
+            '↩' => out.push_str("Enter"),
+            ch => out.push(ch),
+        }
+    }
+    out.into()
+}
+
 pub fn tr(zh: bool, text: &str) -> &str {
     if zh {
         return text;
@@ -58,7 +81,8 @@ pub fn tr(zh: bool, text: &str) -> &str {
         "下一个" => "Next",
         "关闭" => "Close",
         "无结果" => "No results",
-        "行号:" => "Line:",
+        "行号或行号与列号" => "Line or line and column",
+        "请输入有效的行号或行号与列号" => "Enter a valid line or line and column",
         "跳转" => "Go",
         "行 {line},列 {column}" => "Ln {line}, Col {column}",
         "已选 {count} 字符" => "{count} selected",
@@ -81,6 +105,7 @@ pub fn tr(zh: bool, text: &str) -> &str {
         "文件较大,已关闭语法高亮" => "Large file: syntax colors are off",
         "找不到 {target}" => "Could not find {target}",
         "按住 ⌘ 点击打开链接" => "⌘-click to open the link",
+        "按住 Ctrl 点击打开链接" => "Ctrl-click to open the link",
         "替换结果过大，未修改文档" => {
             "The replacement would be too large. No changes were made."
         }

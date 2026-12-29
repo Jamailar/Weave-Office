@@ -179,7 +179,7 @@ pub fn commands(app: &TextApp) -> Vec<Item> {
         })
         .map(|&(zh, en, id, params, _, shortcut)| Item {
             label: if app.zh { zh } else { en }.to_owned(),
-            detail: shortcut.to_owned(),
+            detail: crate::i18n::shortcut(shortcut, cfg!(target_os = "macos")).into_owned(),
             alias: format!("{en} {id}"),
             action: Action::Command(id, params()),
         })
@@ -605,6 +605,24 @@ mod tests {
         assert!(fuzzy("xyz", "Go to line").is_none());
         assert_eq!(fuzzy("", "anything").unwrap().0, 0);
         assert_eq!(fuzzy("GTL", "go to line").unwrap().1, [0, 3, 6]);
+    }
+
+    #[test]
+    fn command_hints_follow_the_platform() {
+        use crate::i18n::shortcut;
+        for (mac, other) in [
+            ("⌘S / ⇧F12", "Ctrl+S / Shift+F12"),
+            ("⇧⌘S / F12", "Ctrl+Shift+S / F12"),
+            ("⇧⌥↓", "Alt+Shift+↓"),
+            ("任务 (⌘↩)", "任务 (Ctrl+Enter)"),
+            ("Replace (⌥⌘F)", "Replace (Ctrl+Alt+F)"),
+        ] {
+            assert_eq!(shortcut(mac, true), mac);
+            assert_eq!(shortcut(mac, false), other);
+        }
+        for &(_, _, _, _, _, keys) in COMMANDS {
+            assert!(!shortcut(keys, false).contains(['⌘', '⇧', '⌥', '↩']));
+        }
     }
 
     #[test]

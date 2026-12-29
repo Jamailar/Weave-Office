@@ -314,7 +314,7 @@ fn run(app: &mut TextApp, id: &str, params: Value) {
 
 fn tool(ui: &mut Ui, label: impl Into<egui::WidgetText>, tip: &str) -> bool {
     ui.add(egui::Button::new(label).frame_when_inactive(false))
-        .on_hover_text(tip)
+        .on_hover_text(crate::i18n::shortcut(tip, cfg!(target_os = "macos")).as_ref())
         .clicked()
 }
 
@@ -888,13 +888,25 @@ fn finish_find(app: &mut TextApp, ui: &Ui) {
     });
 }
 
+fn parse_position(input: &str, lines: usize) -> Option<(usize, usize)> {
+    let positive = |s: &str| s.trim().parse::<usize>().ok()?.checked_sub(1);
+    let mut parts = input.split([':', '：', ',', '，']);
+    let line = positive(parts.next()?)?;
+    let column = if let Some(column) = parts.next() {
+        positive(column)?
+    } else {
+        0
+    };
+    (line < lines && parts.next().is_none()).then_some((line, column))
+}
+
 fn find_bar(app: &mut TextApp, ui: &mut Ui) {
     let close_label = tr(app, "关闭");
     let focus = std::mem::take(&mut app.find.focus);
     let mut close = false;
     if let Some(mut line) = app.find.goto.take() {
         ui.horizontal(|ui| {
-            ui.label(tr(app, "行号:"));
+            ui.label(tr(app, "行号或行号与列号"));
             let id = app.id.with("go-to-position");
             if focus {
                 ui.memory_mut(|m| m.request_focus(id));
@@ -902,20 +914,29 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
             let response = ui.add(
                 egui::TextEdit::singleline(&mut line)
                     .id(id)
-                    .desired_width(80.0),
+                    .hint_text("12:4")
+                    .desired_width(100.0),
             );
             let go = (response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
                 || ui.button(tr(app, "跳转")).clicked();
             let count = app.lines().len();
             ui.weak(tr(app, "{count} 行").replace("{count}", &count.to_string()));
-            if go {
-                if let Ok(number) = line.trim().parse::<usize>() {
-                    app.jump_to_line(number.saturating_sub(1));
-                }
+            let target = parse_position(&line, count);
+            if ui.input(|i| i.key_pressed(Key::Escape)) || ui.button(close_label).clicked() {
                 close = true;
-            } else if ui.input(|i| i.key_pressed(Key::Escape)) || ui.button(close_label).clicked() {
+            } else if go && let Some((row, column)) = target {
+                app.jump_to_position(row, column);
                 close = true;
             } else {
+                if go {
+                    response.request_focus();
+                }
+                if target.is_none() && !line.is_empty() {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        tr(app, "请输入有效的行号或行号与列号"),
+                    );
+                }
                 app.find.goto = Some(line);
             }
         });
@@ -928,30 +949,50 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
     let mut step: Option<bool> = None;
     let mut replace_one = false;
     let mut replace_all = false;
+    let query_id = app.id.with("find-query");
+    let replacement_id = app.id.with("find-replacement");
+    if focus {
+        // A new Find command should let the next keystroke replace the old
+        // query. Give the field focus before processing this frame's input.
+        let mut state = egui::TextEdit::load_state(ui.ctx(), query_id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                CCursor::new(0),
+                CCursor::new(app.find.query.chars().count()),
+            )));
+        state.store(ui.ctx(), query_id);
+        ui.memory_mut(|m| m.request_focus(query_id));
+    }
     ui.horizontal(|ui| {
         let response = ui.add(
             egui::TextEdit::singleline(&mut app.find.query)
+                .id(query_id)
                 .desired_width(220.0)
                 .hint_text(find_hint),
         );
-        if focus {
-            response.request_focus();
-        }
-        if response.changed() {
-            // Search as you type, from where the selection starts.
-            let start = app.selection().range().start;
-            app.select(Selection::caret(start));
-            step = Some(true);
-        }
         if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             step = Some(!ui.input(|i| i.modifiers.shift));
             response.request_focus();
         }
-        ui.toggle_value(&mut app.find.match_case, "Aa")
+        let case = ui
+            .toggle_value(&mut app.find.match_case, "Aa")
             .on_hover_text(tr(app, "区分大小写"));
-        ui.toggle_value(&mut app.find.whole_word, "ab|")
+        let word = ui
+            .toggle_value(&mut app.find.whole_word, "ab|")
             .on_hover_text(tr(app, "全词匹配"));
         app.refresh_matches();
+        if response.changed() || case.changed() || word.changed() {
+            // Search from the current selection when typing or changing options.
+            let start = app.selection().range().start;
+            app.select(Selection::caret(start));
+            app.find_step(true);
+        } else if focus {
+            let selected = app.selection().range();
+            let hits = &app.find.matches;
+            let index = hits.starting_at_or_after(selected.start);
+            app.find.current = (hits.get(index).as_ref() == Some(&selected)).then_some(index);
+        }
         let count = app.find.matches.len();
         let label = if app.find.query.is_empty() {
             String::new()
@@ -980,6 +1021,7 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let response = ui.add(
                 egui::TextEdit::singleline(&mut app.find.replacement)
+                    .id(replacement_id)
                     .desired_width(220.0)
                     .hint_text(replace_hint),
             );
@@ -1639,7 +1681,14 @@ fn editor(app: &mut TextApp, ui: &mut Ui, passes: input::Passes) {
                             .response
                             .response
                             .clone()
-                            .on_hover_text_at_pointer(tr(app, "按住 ⌘ 点击打开链接"));
+                            .on_hover_text_at_pointer(tr(
+                                app,
+                                if cfg!(target_os = "macos") {
+                                    "按住 ⌘ 点击打开链接"
+                                } else {
+                                    "按住 Ctrl 点击打开链接"
+                                },
+                            ));
                     }
                     if reading && !command && ui.input(|i| i.pointer.primary_clicked()) {
                         clicked_link = Some(link.clone());
@@ -1976,6 +2025,119 @@ mod tests {
         assert_eq!(app.text(), "甲🙂\nend");
         assert!(app.undo(false));
         assert!(!app.dirty());
+    }
+
+    #[test]
+    fn go_to_accepts_one_based_positions_including_chinese_punctuation() {
+        for (input, expected) in [
+            ("1", (0, 0)),
+            (" 2 : 3 ", (1, 2)),
+            ("3：4", (2, 3)),
+            ("2，1", (1, 0)),
+            ("1,4", (0, 3)),
+        ] {
+            assert_eq!(parse_position(input, 3), Some(expected));
+        }
+        for invalid in [
+            "",
+            "0",
+            "-1",
+            "4",
+            "1:0",
+            "2:",
+            "3,5:2",
+            "3:1.2",
+            "18446744073709551616",
+        ] {
+            assert_eq!(parse_position(invalid, 3), None);
+        }
+        let mut app =
+            TextApp::from_bytes(Kind::PlainText, "text.txt", "甲\n中🐶文\n\n尾".as_bytes())
+                .unwrap();
+        for (line, column, expected) in [(2, 3, 11), (2, 99, 14), (3, 2, 15), (4, 1, 16)] {
+            app.command("edit.goToLine", json!({"line":line,"column":column}))
+                .unwrap();
+            assert_eq!(app.selection().range(), expected..expected);
+        }
+    }
+
+    #[test]
+    fn go_to_stays_open_after_invalid_input_and_accepts_a_correction() {
+        let mut app =
+            TextApp::from_bytes(Kind::PlainText, "text.txt", "甲\n中🐶文\n".as_bytes()).unwrap();
+        let ctx = egui::Context::default();
+        let render = |app: &mut TextApp, events| {
+            frame(app, &ctx, 900.0, events).drop_without_applying_deltas()
+        };
+        render(&mut app, vec![]);
+        render(&mut app, vec![shortcut(Key::L, Modifiers::COMMAND)]);
+        render(&mut app, vec![egui::Event::Text("9".into())]);
+        render(&mut app, vec![shortcut(Key::Enter, Modifiers::NONE)]);
+        assert!(app.find.open);
+        assert_eq!(app.selection().range(), 0..0);
+        render(
+            &mut app,
+            vec![
+                shortcut(Key::A, Modifiers::COMMAND),
+                egui::Event::Paste("2：3".into()),
+            ],
+        );
+        render(&mut app, vec![shortcut(Key::Enter, Modifiers::NONE)]);
+        assert!(!app.find.open);
+        assert_eq!(app.selection().range(), 11..11);
+        assert!(!app.dirty());
+    }
+
+    #[test]
+    fn reopening_find_selects_the_old_query_and_preserves_the_document() {
+        let source = "猫和狗 🐶 猫";
+        let mut app = TextApp::from_bytes(Kind::PlainText, "text.txt", source.as_bytes()).unwrap();
+        let ctx = egui::Context::default();
+        let render = |app: &mut TextApp, events| {
+            frame(app, &ctx, 900.0, events).drop_without_applying_deltas()
+        };
+        render(&mut app, vec![]);
+        app.select(Selection::new(0, 3));
+        render(&mut app, vec![shortcut(Key::F, Modifiers::COMMAND)]);
+        assert_eq!(app.find.query, "猫");
+        assert_eq!(app.find.current, Some(0));
+        render(&mut app, vec![egui::Event::Paste("🐶".into())]);
+        assert_eq!(app.find.query, "🐶");
+        assert_eq!(&app.text()[app.selection().range()], "🐶");
+        render(&mut app, vec![shortcut(Key::Escape, Modifiers::NONE)]);
+        render(&mut app, vec![]);
+        render(&mut app, vec![shortcut(Key::F, Modifiers::COMMAND)]);
+        render(&mut app, vec![egui::Event::Text("狗".into())]);
+        assert_eq!(app.find.query, "狗");
+        assert_eq!(&app.text()[app.selection().range()], "狗");
+        assert_eq!(app.text(), source);
+        assert!(!app.dirty());
+    }
+
+    #[test]
+    fn replace_shortcuts_do_not_capture_markdown_highlighting() {
+        let mut app = TextApp::from_bytes(Kind::Markdown, "note.md", b"word").unwrap();
+        let ctx = egui::Context::default();
+        let render = |app: &mut TextApp, events| {
+            frame(app, &ctx, 900.0, events).drop_without_applying_deltas()
+        };
+        render(&mut app, vec![]);
+        app.select(Selection::new(0, 4));
+        render(
+            &mut app,
+            vec![shortcut(Key::H, Modifiers::COMMAND | Modifiers::SHIFT)],
+        );
+        assert_eq!(app.text(), "==word==");
+        assert!(!app.find.open);
+        render(&mut app, vec![shortcut(Key::H, Modifiers::COMMAND)]);
+        assert_eq!(app.find.open, !cfg!(target_os = "macos"));
+        assert_eq!(app.find.replace, !cfg!(target_os = "macos"));
+        render(
+            &mut app,
+            vec![shortcut(Key::F, Modifiers::COMMAND | Modifiers::ALT)],
+        );
+        assert!(app.find.open && app.find.replace);
+        assert_eq!(app.text(), "==word==");
     }
 
     #[test]

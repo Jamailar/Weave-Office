@@ -80,6 +80,8 @@ fn binding(key: Key, m: Modifiers, editable: bool, markdown: bool) -> Option<Act
         O if is(cmd | alt) => Command("palette.files"),
         F if is(cmd | shift) => Command("edit.searchFolder"),
         F if is(cmd | alt) => Command("edit.replace"),
+        #[cfg(not(target_os = "macos"))]
+        H if is(cmd) => Command("edit.replace"),
         F if is(cmd) => Command("edit.find"),
         G if is(cmd | shift) => Command("edit.findPrevious"),
         G if is(cmd) => Command("edit.findNext"),

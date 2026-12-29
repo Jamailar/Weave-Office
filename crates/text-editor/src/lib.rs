@@ -268,8 +268,20 @@ impl TextApp {
 
     /// Put the caret at the start of zero-based `line` and scroll it into view.
     pub fn jump_to_line(&mut self, line: usize) {
+        self.jump_to_position(line, 0);
+    }
+
+    /// Both offsets are zero-based. Columns count Unicode scalars just like
+    /// the status bar, and an oversized column stops at the end of this line.
+    fn jump_to_position(&mut self, line: usize, column: usize) {
         let at = self.lines().line_start(&self.text, line);
-        self.select(Selection::caret(at));
+        let offset = if column == 0 {
+            0
+        } else {
+            let end = edit::line_end(&self.text, at);
+            byte_of_char(&self.text[at..end], column)
+        };
+        self.select(Selection::caret(at + offset));
         self.focus_text = true;
     }
 
@@ -566,7 +578,10 @@ impl TextApp {
             "edit.findNext" | "edit.findPrevious" => self.find_step(id == "edit.findNext"),
             "edit.goToLine" => {
                 if let Some(line) = params.get("line").and_then(Value::as_u64) {
-                    self.jump_to_line(line.saturating_sub(1) as usize);
+                    let index =
+                        |value: u64| usize::try_from(value.saturating_sub(1)).unwrap_or(usize::MAX);
+                    let column = params.get("column").and_then(Value::as_u64).unwrap_or(1);
+                    self.jump_to_position(index(line), index(column));
                 } else {
                     self.find.open = true;
                     self.find.goto = Some(String::new());
