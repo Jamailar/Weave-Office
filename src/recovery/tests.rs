@@ -178,6 +178,112 @@ fn active_input_elsewhere_does_not_delay_an_older_tab_and_saving_resets_the_dead
 }
 
 #[test]
+fn small_text_copies_soon_but_failed_writes_keep_the_long_retry_interval() {
+    let root = tempfile::tempdir().unwrap();
+    let mut run = Recovery::open(root.path()).unwrap();
+    let id = tabs(1)[0];
+    let text = [(id, Some(SHORT_INTERVAL))];
+    let start = Instant::now();
+    assert_eq!(run.schedule(text, start, start), (vec![], Some(IDLE)));
+    let now = start + SHORT_INTERVAL;
+    assert_eq!(run.schedule(text, now, now).0, [id]);
+    run.copy(
+        id,
+        DocumentKind::PlainText,
+        "draft",
+        None,
+        Box::new(|| Err("disk full".into())),
+        now,
+    );
+    run.flush();
+    let retry = now + SHORT_INTERVAL;
+    assert_eq!(
+        run.schedule(text, retry, retry),
+        (vec![], Some(INTERVAL - SHORT_INTERVAL))
+    );
+    assert_eq!(run.schedule(text, now + INTERVAL, now).0, [id]);
+    assert_eq!(
+        run.schedule([(id, None)], now + INTERVAL, now),
+        (vec![], None)
+    );
+    assert!(run.failures().next().is_none());
+}
+
+#[test]
+fn stalled_worker_limits_queued_clones_and_serves_the_oldest_changes_first() {
+    let root = tempfile::tempdir().unwrap();
+    let mut run = Recovery::open(root.path()).unwrap();
+    let ids = tabs(100);
+    let now = Instant::now();
+    let idle = now - IDLE;
+    let changes = || ids.iter().map(|&id| (id, Some(SHORT_INTERVAL)));
+    let (ready, wake) = run.schedule(changes(), now, idle);
+    assert_eq!(ready, ids[..SNAPSHOTS]);
+    assert_eq!(wake, Some(RECHECK));
+    let (send, wait) = mpsc::channel();
+    run.copy(
+        ids[0],
+        DocumentKind::Text,
+        "slow",
+        None,
+        Box::new(move || {
+            wait.recv().unwrap();
+            Ok(b"first".to_vec())
+        }),
+        now,
+    );
+    run.copy(
+        ids[1],
+        DocumentKind::Text,
+        "second",
+        None,
+        bytes(b"second"),
+        now,
+    );
+    // Closing a tab cannot free the queue slot for its still-running task.
+    run.forget(ids[0]);
+    run.touch(ids[1]);
+    let later = now + INTERVAL;
+    let blocked = run.schedule(changes().skip(1), later, now);
+    send.send(()).unwrap();
+    run.flush();
+    assert_eq!(blocked, (vec![], Some(RECHECK)));
+    // Tab 1 has a fresh edit. Let the 98 changes already waiting go first.
+    let (ready, _) = run.schedule(changes().skip(1), later, now);
+    assert_eq!(ready, ids[2..4]);
+    let mut completed = Vec::new();
+    for _ in 0..ids.len() {
+        let (ready, wake) = run.schedule(changes().skip(1), later, now);
+        assert!(ready.len() <= SNAPSHOTS);
+        if ready.is_empty() {
+            assert_eq!(wake, None);
+            break;
+        }
+        for id in ready {
+            run.copy(
+                id,
+                DocumentKind::Text,
+                "draft",
+                None,
+                bytes(b"current"),
+                later,
+            );
+            completed.push(id);
+        }
+        run.flush();
+    }
+    assert_eq!(completed.last(), Some(&ids[1]));
+    completed.sort();
+    assert_eq!(completed, ids[1..]);
+    run.crash();
+    let next = Recovery::open(root.path()).unwrap();
+    assert_eq!(next.found().len(), ids.len() - 1);
+    for found in next.found() {
+        assert_eq!(std::fs::read(&found.file).unwrap(), b"current");
+    }
+}
+
+#[test]
 fn slow_snapshots_keep_a_wakeup_and_do_not_queue_a_second_document() {
     for (success, edited) in [(true, true), (true, false), (false, false)] {
         let root = tempfile::tempdir().unwrap();

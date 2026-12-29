@@ -306,27 +306,27 @@ impl WeaveApp {
         let now = std::time::Instant::now();
         let failures = recovery.failures().count();
         recovery.retain_open(|id| self.host.documents.contains_key(&id));
-        let mut wake: Option<std::time::Duration> = None;
-        for tab in self.host.workspace.tabs() {
-            let id = tab.id;
-            match recovery.due(id, self.host.dirty(id), now, self.last_input) {
-                Ok(()) => {
-                    let Some(document) = self.host.documents.get(&id) else {
-                        continue;
-                    };
-                    let snapshot = document
-                        .editor
-                        .snapshot()
-                        .unwrap_or_else(|error| Box::new(move || Err(error)));
-                    let origin = tab.path.as_deref().or(document.origin.as_deref());
-                    recovery.copy(id, tab.kind, &tab.title, origin, snapshot, now);
-                    // Surface failures promptly, without shortening the retry interval.
-                    let check = crate::recovery::IDLE;
-                    wake = Some(wake.map_or(check, |w| w.min(check)));
-                }
-                Err(Some(wait)) => wake = Some(wake.map_or(wait, |w| w.min(wait))),
-                Err(None) => {}
-            }
+        let tabs = self.host.workspace.tabs().iter().map(|tab| {
+            let interval = self
+                .host
+                .documents
+                .get(&tab.id)
+                .and_then(|doc| doc.recovery_interval());
+            (tab.id, interval)
+        });
+        let (ready, wake) = recovery.schedule(tabs, now, self.last_input);
+        for id in ready {
+            let (Some(tab), Some(document)) =
+                (self.host.workspace.tab(id), self.host.documents.get(&id))
+            else {
+                continue;
+            };
+            let snapshot = document
+                .editor
+                .snapshot()
+                .unwrap_or_else(|error| Box::new(move || Err(error)));
+            let origin = tab.path.as_deref().or(document.origin.as_deref());
+            recovery.copy(id, tab.kind, &tab.title, origin, snapshot, now);
         }
         for error in recovery.take_errors() {
             eprintln!("automatic recovery: {error}");

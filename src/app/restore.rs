@@ -325,6 +325,55 @@ mod tests {
     use crate::{app::tests::test_app, recovery::Recovery};
 
     #[test]
+    fn only_dirty_small_sources_use_the_short_interval() {
+        use crate::{
+            editor::Editor,
+            recovery::{INTERVAL, SHORT_INTERVAL, SMALL_TEXT},
+        };
+        use weave_text_editor::edit::{Edit, Selection};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut host = Host::default();
+        for name in ["source.txt", "note.md", "page.html"] {
+            let path = root.path().join(name);
+            std::fs::write(&path, "a").unwrap();
+            let id = host.open(&path).unwrap();
+            let doc = host.documents.get_mut(&id).unwrap();
+            assert_eq!(doc.recovery_interval(), None);
+            let apply = |editor: &mut Editor, text: String| {
+                let edit = Edit {
+                    range: 0..0,
+                    text,
+                    selection: Selection::caret(0),
+                };
+                match editor {
+                    Editor::TextFile(app) => {
+                        app.apply(edit);
+                    }
+                    Editor::Rich(app) => {
+                        app.apply(edit);
+                    }
+                    _ => unreachable!(),
+                }
+            };
+            apply(&mut doc.editor, "页".into());
+            assert_eq!(doc.recovery_interval(), Some(SHORT_INTERVAL));
+            if name == "source.txt" {
+                apply(&mut doc.editor, "x".repeat(SMALL_TEXT - 4));
+                assert_eq!(doc.recovery_interval(), Some(SHORT_INTERVAL));
+                apply(&mut doc.editor, "b".into());
+                assert_eq!(doc.recovery_interval(), Some(INTERVAL));
+            }
+        }
+        let id = host.new_document(DocumentKind::Text).unwrap();
+        let doc = host.documents.get_mut(&id).unwrap();
+        doc.editor
+            .command("text.insert", json!({"text":"draft"}))
+            .unwrap();
+        assert_eq!(doc.recovery_interval(), Some(INTERVAL));
+    }
+
+    #[test]
     fn unavailable_recovery_is_visible_without_opening_a_modal() {
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("personal.txt");

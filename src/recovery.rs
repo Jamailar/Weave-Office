@@ -14,7 +14,7 @@ use std::{
     fs::File,
     io::Write,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -25,6 +25,13 @@ pub const IDLE: Duration = Duration::from_secs(2);
 /// Space out consecutive attempts. A continuous stream of edits must not
 /// postpone recovery indefinitely, even if the user never pauses.
 pub const INTERVAL: Duration = Duration::from_secs(30);
+/// A small source buffer can be copied cheaply. Expensive formats and
+/// failed writes keep the longer interval above.
+pub(crate) const SHORT_INTERVAL: Duration = Duration::from_secs(5);
+pub(crate) const SMALL_TEXT: usize = 1 << 20;
+/// One document being encoded and one waiting for the worker.
+const SNAPSHOTS: usize = 2;
+const RECHECK: Duration = Duration::from_millis(100);
 /// Documents whose saved form is larger than this are not copied.
 pub const MAX_COPY: usize = 256 << 20;
 
@@ -88,6 +95,7 @@ impl Found {
 enum Task {
     Write {
         tab: u64,
+        slot: Arc<()>,
         manifest: Manifest,
         snapshot: Snapshot,
         completed: mpsc::Sender<Result<(), String>>,
@@ -120,6 +128,9 @@ pub struct Recovery {
     dir: PathBuf,
     lock: Option<File>,
     tasks: mpsc::Sender<Task>,
+    /// One reference owned here, plus one per submitted write. Only the
+    /// UI thread can submit more. Even forgotten tabs count until drained.
+    writes: Arc<()>,
     report: mpsc::Sender<String>,
     errors: mpsc::Receiver<String>,
     worker: Option<JoinHandle<()>>,
@@ -192,6 +203,7 @@ impl Recovery {
             dir: dir.keep(),
             lock: Some(lock),
             tasks,
+            writes: Arc::new(()),
             report,
             errors,
             worker: Some(worker),
@@ -298,17 +310,24 @@ impl Recovery {
         now: Instant,
         last_input: Instant,
     ) -> Result<(), Option<Duration>> {
-        if !dirty {
+        self.due_after(tab, dirty.then_some(INTERVAL), now, last_input)
+    }
+
+    fn due_after(
+        &mut self,
+        tab: TabId,
+        interval: Option<Duration>,
+        now: Instant,
+        last_input: Instant,
+    ) -> Result<(), Option<Duration>> {
+        let Some(interval) = interval else {
             self.forget(tab);
             return Err(None);
-        }
+        };
         let state = self.tabs.entry(tab).or_default();
         if state.last.is_none() || state.touched {
             state.waiting_since.get_or_insert(now);
         }
-        let interval_left = state.last.map_or(Duration::ZERO, |last| {
-            INTERVAL.saturating_sub(now.saturating_duration_since(last))
-        });
         if let Some(pending) = &state.pending {
             match pending.try_recv() {
                 // A busy disk or a slow serializer can take longer than the
@@ -325,15 +344,57 @@ impl Recovery {
         if state.last.is_some() && !state.touched {
             return Err(None);
         }
+        let interval = if state.failure.is_some() {
+            INTERVAL
+        } else {
+            interval
+        };
+        let interval_left = state.last.map_or(Duration::ZERO, |last| {
+            interval.saturating_sub(now.saturating_duration_since(last))
+        });
         let idle_left = IDLE.saturating_sub(now.saturating_duration_since(last_input));
         let since = *state.waiting_since.get_or_insert(now);
-        let deadline_left = INTERVAL.saturating_sub(now.saturating_duration_since(since));
+        let deadline_left = interval.saturating_sub(now.saturating_duration_since(since));
         let wait = idle_left.min(deadline_left).max(interval_left);
         if wait.is_zero() {
             Ok(())
         } else {
             Err(Some(wait))
         }
+    }
+
+    /// Select tabs before cloning any document. A slow disk must not put
+    /// one deep copy of every open file in the worker queue. Older edits
+    /// go first even if a busy tab at the left becomes due again.
+    pub(crate) fn schedule(
+        &mut self,
+        tabs: impl IntoIterator<Item = (TabId, Option<Duration>)>,
+        now: Instant,
+        last_input: Instant,
+    ) -> (Vec<TabId>, Option<Duration>) {
+        let mut ready = Vec::new();
+        let mut wake = Duration::MAX;
+        for (id, interval) in tabs {
+            match self.due_after(id, interval, now, last_input) {
+                Ok(()) => ready.push(id),
+                Err(Some(wait)) => wake = wake.min(wait),
+                Err(None) => {}
+            }
+        }
+        if !ready.is_empty() {
+            let available = (SNAPSHOTS + 1).saturating_sub(Arc::strong_count(&self.writes));
+            if ready.len() > available {
+                if available > 0 {
+                    ready.sort_by_key(|id| self.tabs.get(id).and_then(|s| s.waiting_since));
+                }
+                ready.truncate(available);
+                wake = wake.min(RECHECK);
+            } else {
+                // Check completion promptly, including disk errors.
+                wake = wake.min(IDLE);
+            }
+        }
+        (ready, (wake != Duration::MAX).then_some(wake))
     }
 
     /// Write a copy of `tab` (on the recovery thread).
@@ -363,6 +424,7 @@ impl Recovery {
             .tasks
             .send(Task::Write {
                 tab: tab.get(),
+                slot: self.writes.clone(),
                 manifest,
                 snapshot,
                 completed,
@@ -461,6 +523,7 @@ fn work(dir: &Path, tasks: mpsc::Receiver<Task>, errors: mpsc::Sender<String>) {
         match task {
             Task::Write {
                 tab,
+                slot,
                 mut manifest,
                 snapshot,
                 completed,
@@ -498,6 +561,7 @@ fn work(dir: &Path, tasks: mpsc::Receiver<Task>, errors: mpsc::Sender<String>) {
                 if let Err(error) = &result {
                     let _ = errors.send(error.clone());
                 }
+                drop(slot);
                 let _ = completed.send(result);
             }
             Task::Remove(tab, kind) => {

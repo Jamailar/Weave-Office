@@ -29,6 +29,15 @@ impl Document {
     fn dirty(&self) -> bool {
         self.recovered || self.editor.dirty()
     }
+
+    pub(crate) fn recovery_interval(&self) -> Option<std::time::Duration> {
+        use crate::recovery::{INTERVAL, SHORT_INTERVAL, SMALL_TEXT};
+        self.dirty().then(|| match &self.editor {
+            Editor::TextFile(text) if text.text().len() <= SMALL_TEXT => SHORT_INTERVAL,
+            Editor::Rich(html) if html.text().len() <= SMALL_TEXT => SHORT_INTERVAL,
+            _ => INTERVAL,
+        })
+    }
 }
 
 #[derive(Default)]
