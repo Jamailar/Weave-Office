@@ -1,5 +1,6 @@
 mod close;
 mod closed_tabs;
+mod compare;
 mod preferences;
 mod recent;
 mod restore;
@@ -120,6 +121,7 @@ pub struct WeaveApp {
     close_plan: Option<ClosePlan>,
     close_prompt: Option<TabId>,
     save_conflict: Option<crate::host::SaveConflict>,
+    conflict_preview: Option<compare::Preview>,
     save_all: Option<save_all::Batch>,
     /// Automatic recovery, when this run keeps copies of unsaved documents.
     recovery: Option<crate::recovery::Recovery>,
@@ -237,6 +239,7 @@ impl WeaveApp {
             close_plan: None,
             close_prompt: None,
             save_conflict: None,
+            conflict_preview: None,
             save_all: None,
             recovery: None,
             recovery_unavailable: None,
@@ -3702,6 +3705,7 @@ mod tests {
             close_plan: None,
             close_prompt: None,
             save_conflict: None,
+            conflict_preview: None,
             save_all: None,
             recovery: None,
             recovery_unavailable: None,

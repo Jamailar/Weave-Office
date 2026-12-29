@@ -88,6 +88,7 @@ impl WeaveApp {
     ) -> Result<bool, String> {
         match self.host.checked_save(id, path, approved)? {
             SaveOutcome::Conflict(conflict) => {
+                self.conflict_preview = None;
                 self.save_conflict = Some(conflict);
                 Ok(false)
             }
@@ -112,6 +113,7 @@ impl WeaveApp {
     }
 
     fn resolve_conflict(&mut self, decision: Decision) -> Result<(), String> {
+        self.conflict_preview = None;
         let Some(conflict) = self.save_conflict.take() else {
             return Ok(());
         };
@@ -134,6 +136,13 @@ impl WeaveApp {
         let Some(conflict) = &self.save_conflict else {
             return;
         };
+        if let Some(preview) = &mut self.conflict_preview {
+            if preview.show(ctx, &conflict.path) {
+                self.conflict_preview = None;
+                ctx.request_repaint();
+            }
+            return;
+        }
         let (heading, explanation, overwrite) = match conflict.change {
             DiskChange::Modified(_) => (
                 "文件已在外部修改",
@@ -153,6 +162,7 @@ impl WeaveApp {
         };
         let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         let mut decision = None;
+        let mut compare = false;
         egui::Modal::new(egui::Id::unique("weave-save-conflict"))
             .frame(dialog::frame(ctx))
             .show(ctx, |ui| {
@@ -162,11 +172,23 @@ impl WeaveApp {
                     dialog::body(ui, &batch.progress());
                 }
                 dialog::body(ui, tr(explanation));
-                ui.add(
-                    egui::Label::new(RichText::new(conflict.path.to_string_lossy()).size(12.0))
-                        .wrap()
-                        .selectable(true),
-                );
+                egui::ScrollArea::vertical()
+                    .max_height((ctx.content_rect().height() - 250.0).clamp(34.0, 100.0))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tabs::display_path(&conflict.path)).size(12.0),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                    });
+                let mut viewing = false;
+                if compare::Preview::supported(&self.host, conflict) {
+                    let button = ui.button(tr("对比文本"));
+                    viewing = button.has_focus();
+                    compare = button.clicked();
+                }
                 let (replace, (copy, cancel)) = dialog::split_footer(
                     ui,
                     |ui| overwrite.map(|label| dialog::button(ui, label, ButtonKind::Destructive)),
@@ -178,6 +200,7 @@ impl WeaveApp {
                 );
                 if !copy.has_focus()
                     && !cancel.has_focus()
+                    && !viewing
                     && !replace.as_ref().is_some_and(|b| b.has_focus())
                 {
                     copy.request_focus();
@@ -192,6 +215,10 @@ impl WeaveApp {
                     None
                 };
             });
+        if compare && decision.is_none() {
+            self.conflict_preview = Some(compare::Preview::load(&self.host, conflict));
+            ctx.request_repaint();
+        }
         if let Some(decision) = decision {
             if let Err(error) = self.resolve_conflict(decision) {
                 self.save_all = None;

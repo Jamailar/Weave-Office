@@ -198,6 +198,31 @@ pub fn tr(text: &str) -> &str {
             "This path now points to a different file. Choose a new location to keep your changes."
         }
         "覆盖磁盘版本" => "Overwrite",
+        "对比文本" => "Compare Text",
+        "编辑中的内容" => "Your edits",
+        "磁盘上的内容" => "On disk",
+        "上一处" => "Previous",
+        "下一处" => "Next",
+        "返回" => "Back",
+        "此处没有对应的行" => "No matching lines here",
+        "仅显示不同的行。已统一换行符，↵ 表示换行，⇥ 表示制表符。" => {
+            "Only differing lines are shown. Line endings are normalized. ↵ marks a line break and ⇥ marks a tab."
+        }
+        "统一换行符后，两边的文字相同。文件编码或换行格式仍可能不同。" => {
+            "Both texts match after normalizing line endings. Encodings or line endings may still differ."
+        }
+        "长行只显示部分内容，省略处以 … 标记。" => {
+            "Long lines are shortened. An ellipsis marks omitted text."
+        }
+        "仅预览不超过 4 MiB、10 万行的文本。请另存副本后对比。" => {
+            "Previews support up to 4 MiB and 100,000 lines per file. Save a copy to compare larger files."
+        }
+        "磁盘版本已变化或无法读取。请取消保存后重试。" => {
+            "The disk copy changed again or could not be read. Cancel the save and try again."
+        }
+        "无法读取文本，请另存副本后对比。" => {
+            "Unable to read the text. Save a copy to compare the files."
+        }
         "重新创建" => "Recreate",
         "另存副本" => "Save a Copy",
         "{stem} - 副本" => "{stem} - Copy",

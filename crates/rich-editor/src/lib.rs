@@ -145,6 +145,11 @@ impl RichApp {
         self.source.text()
     }
 
+    /// Current text encoding and line-ending settings for source comparisons.
+    pub fn source_format(&self) -> weave_text_editor::Format {
+        self.source.format()
+    }
+
     /// Change the HTML text (one undoable step).
     pub fn apply(&mut self, edit: weave_text_editor::edit::Edit) {
         self.source.apply(edit);

@@ -50,6 +50,7 @@ impl WeaveApp {
         self.actions
             .retain(|action| !matches!(action, Action::SaveAll));
         self.save_conflict = None;
+        self.conflict_preview = None;
         self.cancel_file_dialogs();
         self.receive_generated();
         let ids: Vec<_> = id.map(|id| vec![id]).unwrap_or_else(|| {
