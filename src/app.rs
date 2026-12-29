@@ -1923,6 +1923,29 @@ impl eframe::App for WeaveApp {
         self.remember_dialog_focus(&ctx);
         let mut row_commands = Vec::new();
         editor_surface(ui, self.blocking_dialog_open(), |ui| {
+            // Changing the child UI leaves the user's theme, dialogs and the
+            // next keystroke untouched. A steady text caret stops requesting
+            // frames. Word draws its own blinking bar, so skip only the
+            // intermediate fade frames when there is no interaction.
+            if !blocked
+                && self.last_input.elapsed() >= std::time::Duration::from_secs(10)
+                && !ui.input(|i| i.pointer.any_down())
+            {
+                use crate::editor::Editor;
+                match self.host.active().map(|doc| &doc.editor) {
+                    Some(Editor::TextFile(_) | Editor::Rich(_)) => {
+                        ui.visuals_mut().text_cursor.blink = false;
+                    }
+                    Some(Editor::Word(_))
+                        if ui.input(|i| {
+                            i.raw.events.is_empty() && i.smooth_scroll_delta == egui::Vec2::ZERO
+                        }) =>
+                    {
+                        ui.style_mut().animation_time = 0.0;
+                    }
+                    _ => {}
+                }
+            }
             if self.panes.is_split() {
                 row_commands = self.show_split(ui, blocked);
             } else if self.mounted != self.host.workspace.active() {

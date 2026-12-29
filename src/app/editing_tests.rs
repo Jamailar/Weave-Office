@@ -188,6 +188,35 @@ fn idle_windows_can_sleep_in_every_editor() {
 }
 
 #[test]
+fn idle_text_carets_stop_scheduling_blinks_and_restart_as_soon_as_typing_resumes() {
+    use std::time::{Duration, Instant};
+
+    for kind in [DocumentKind::PlainText, DocumentKind::Markdown] {
+        let (mut running, id) = Running::new(kind);
+        running.type_text("初稿");
+        running.app.last_input = Instant::now() - Duration::from_secs(30);
+        running.idle(8);
+        let delay = |r: &Running| r.output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(
+            delay(&running) >= Duration::from_secs(1),
+            "{kind:?}: {:?}",
+            delay(&running)
+        );
+        running.type_text("继续");
+        running.idle(8);
+        assert!(
+            delay(&running) < Duration::from_secs(1),
+            "{kind:?}: {:?}",
+            delay(&running)
+        );
+        let crate::editor::Editor::TextFile(app) = running.editor(id) else {
+            unreachable!()
+        };
+        assert_eq!(app.text(), "初稿继续");
+    }
+}
+
+#[test]
 fn window_title_changes_only_when_the_visible_title_changes() {
     let (mut running, id) = Running::new(DocumentKind::PlainText);
     let title = running.app.host.workspace.tab(id).unwrap().title.clone();
