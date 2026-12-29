@@ -46,6 +46,9 @@ impl WeaveApp {
             return;
         }
         self.print_dialog = None;
+        self.save_all = None;
+        self.actions
+            .retain(|action| !matches!(action, Action::SaveAll));
         self.save_conflict = None;
         self.cancel_file_dialogs();
         self.receive_generated();

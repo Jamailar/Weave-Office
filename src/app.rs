@@ -4,6 +4,7 @@ mod preferences;
 mod recent;
 mod restore;
 mod save;
+mod save_all;
 mod shortcuts;
 mod storage;
 #[cfg(test)]
@@ -40,6 +41,7 @@ enum Action {
     /// confirmed save/export requests behind the deferred open.
     OpenExternal(PathBuf),
     Activate(TabId),
+    SaveAll,
     Save(TabId, bool),
     SaveTo(TabId, PathBuf),
     ExportPdf(TabId, Option<PathBuf>),
@@ -118,6 +120,7 @@ pub struct WeaveApp {
     close_plan: Option<ClosePlan>,
     close_prompt: Option<TabId>,
     save_conflict: Option<crate::host::SaveConflict>,
+    save_all: Option<save_all::Batch>,
     /// Automatic recovery, when this run keeps copies of unsaved documents.
     recovery: Option<crate::recovery::Recovery>,
     /// A requested recovery directory failed to initialize. Tests and
@@ -162,6 +165,7 @@ impl WeaveApp {
         self.tab_search.is_some()
             || self.restore_prompt.is_some()
             || self.save_conflict.is_some()
+            || self.save_all.is_some()
             || self.close_plan.is_some()
             || self.preferences
             || self.error.is_some()
@@ -233,6 +237,7 @@ impl WeaveApp {
             close_plan: None,
             close_prompt: None,
             save_conflict: None,
+            save_all: None,
             recovery: None,
             recovery_unavailable: None,
             restore_prompt: None,
@@ -345,6 +350,7 @@ impl WeaveApp {
             ctx,
             self.editor_blocks_host_navigation(),
             self.closed_tabs.available(),
+            self.host.workspace.tabs().iter().any(|tab| tab.is_dirty()),
         );
         let style = crate::theme::style(ctx);
         if ctx.global_style().as_ref() != &style {
@@ -609,6 +615,7 @@ impl WeaveApp {
                 if let Some(path) = paths.and_then(|paths| paths.into_iter().next()) {
                     self.save_to(id, &path, None).map(drop)
                 } else {
+                    self.save_all = None;
                     Ok(())
                 }
             }
@@ -652,6 +659,7 @@ impl WeaveApp {
         }
         if pending || !errors.is_empty() {
             // Any old save/discard choices predate this two-document transaction.
+            self.save_all = None;
             self.close_plan = None;
             self.close_prompt = None;
             self.close_focus = None;
@@ -673,6 +681,7 @@ impl WeaveApp {
         let started = std::time::Instant::now();
         let mut opened = 0;
         while self.close_plan.is_none()
+            && self.save_all.is_none()
             && self.tab_search.is_none()
             && self.file_dialogs.is_empty()
             && self.error.is_none()
@@ -726,6 +735,7 @@ impl WeaveApp {
                     self.panes.present(Some(id));
                     Ok(())
                 }
+                Action::SaveAll => self.begin_save_all(),
                 Action::Save(id, save_as) => self.save(id, save_as).map(|_| ()),
                 Action::SaveTo(id, path) => self.save_to(id, &path, None).map(drop),
                 Action::ExportPdf(id, path) => self.export_pdf(id, path),
@@ -887,6 +897,7 @@ impl WeaveApp {
                 HostRequest::Open { path: None } => self.actions.push_back(Action::OpenDialog),
                 HostRequest::ReopenClosed => self.actions.push_back(Action::ReopenClosed),
                 HostRequest::ShowRecent => self.start_recent_search(ctx),
+                HostRequest::SaveAll => self.actions.push_back(Action::SaveAll),
                 HostRequest::Save { path, save_as } => {
                     if let Some(tab) = current {
                         self.actions.push_back(match path {
@@ -1583,6 +1594,9 @@ impl WeaveApp {
             });
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.error.is_some() {
+            self.save_all = None;
+        }
         if self.show_tab_search(ctx) {
             return;
         }
@@ -1596,6 +1610,10 @@ impl WeaveApp {
         }
         if self.error.is_none() && self.restore_prompt.is_some() {
             self.show_recovery(ctx);
+            return;
+        }
+        if self.save_all.is_some() {
+            self.advance_save_all(ctx);
             return;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
@@ -3029,6 +3047,7 @@ mod tests {
             "新建",
             "打开",
             "保存",
+            "全部保存",
             "另存为",
             "打印",
             "关闭",
@@ -3683,6 +3702,7 @@ mod tests {
             close_plan: None,
             close_prompt: None,
             save_conflict: None,
+            save_all: None,
             recovery: None,
             recovery_unavailable: None,
             restore_prompt: None,
@@ -3890,6 +3910,35 @@ mod tests {
             2,
             "no tab was discarded during the rejected quit"
         );
+    }
+
+    #[test]
+    fn save_all_stops_at_invalid_grid_input_and_keeps_other_drafts_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stock.xlsx");
+        let mut host = Host::default();
+        let grid = host.new_document(DocumentKind::Spreadsheet).unwrap();
+        host.save_as(grid, &path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        grid_stop_validation_draft(&mut host, grid);
+        let word = host.new_document(DocumentKind::Text).unwrap();
+        host.active_mut()
+            .unwrap()
+            .editor
+            .command("text.insert", json!({"text":"still here"}))
+            .unwrap();
+        let mut app = test_app(host);
+        let ctx = egui::Context::default();
+        app.begin_save_all().unwrap();
+        ctx.run_ui(Default::default(), |_| app.advance_save_all(&ctx))
+            .textures_delta
+            .clear();
+        assert!(app.save_all.is_none() && app.file_dialogs.is_empty());
+        assert!(app.error.as_ref().is_some_and(|e| e.contains("stock.xlsx")));
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert!(app.host.dirty(word));
+        assert_grid_stop_draft(&app.host, grid);
+        assert_eq!(app.host.workspace.active(), Some(word));
     }
 
     fn grid_stop_validation_draft(host: &mut Host, id: TabId) {

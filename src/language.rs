@@ -51,6 +51,15 @@ pub fn tr(text: &str) -> &str {
         "新建" => "New",
         "打开" => "Open",
         "保存" => "Save",
+        "全部保存" => "Save All",
+        "已保存 {done} / {total}" => "Saved {done} of {total}",
+        "停止后，已保存的文件会保留，其他修改仍可继续编辑。" => {
+            "Stopping keeps saved files on disk and leaves the remaining edits open."
+        }
+        "停止" => "Stop",
+        "“{title}”仍在处理中，请稍后再保存。" => {
+            "“{title}” is still busy. Try saving again in a moment."
+        }
         "另存为" => "Save As",
         "导出 PDF" => "Export PDF",
         "打印" => "Print",

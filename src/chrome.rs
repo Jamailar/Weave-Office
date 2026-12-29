@@ -11,17 +11,24 @@ pub type Command = (String, Value);
 struct Navigation {
     blocked: bool,
     can_reopen: bool,
+    can_save_all: bool,
 }
 
 /// The host refreshes this before painting the active editor's header prefix. The editor's
 /// modal keeps running; these controls must not start a competing document operation.
-pub(crate) fn set_host_navigation(ctx: &egui::Context, blocked: bool, can_reopen: bool) {
+pub(crate) fn set_host_navigation(
+    ctx: &egui::Context,
+    blocked: bool,
+    can_reopen: bool,
+    can_save_all: bool,
+) {
     ctx.data_mut(|data| {
         data.insert_temp(
             egui::Id::unique("weave-host-navigation"),
             Navigation {
                 blocked,
                 can_reopen,
+                can_save_all,
             },
         )
     });
@@ -69,6 +76,13 @@ fn draw_toolbar(
         );
         ui.separator();
         item(ui, "保存", key("⌘S", "Ctrl+S"), "file.save", has_document);
+        item(
+            ui,
+            "全部保存",
+            "",
+            "file.save_all",
+            has_document && navigation.can_save_all,
+        );
         item(
             ui,
             "另存为",
@@ -150,7 +164,7 @@ fn menu_item(
         "file.new" => Icon::New,
         "file.open" => Icon::OpenFolder,
         "file.reopen_closed" | "file.show_recent" => Icon::Recent,
-        "file.save" => Icon::Save,
+        "file.save" | "file.save_all" => Icon::Save,
         "file.save_as" => Icon::SaveAs,
         "file.exportPdf" => Icon::ExportPdf,
         "file.print" => Icon::Print,

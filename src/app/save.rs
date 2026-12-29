@@ -40,7 +40,19 @@ impl WeaveApp {
             format!("{stem}.{ext}")
         };
         let options = FileDialogOptions {
-            title: tr(if copy { "另存副本" } else { "保存文件" }).into(),
+            title: {
+                let title = tr(if copy { "另存副本" } else { "保存文件" });
+                if let Some(batch) = &self.save_all {
+                    format!(
+                        "{} · {} · {}",
+                        title,
+                        batch.progress(),
+                        tabs::caption(&self.host.workspace, tab)
+                    )
+                } else {
+                    title.into()
+                }
+            },
             file_name,
             directory: tab
                 .path
@@ -71,7 +83,11 @@ impl WeaveApp {
                 Ok(false)
             }
             SaveOutcome::Saved => {
-                self.reveal_tab = Some(id);
+                if self.save_all.is_some() {
+                    self.finish_batch_item(id);
+                } else {
+                    self.reveal_tab = Some(id);
+                }
                 if let Some(path) = self.host.path(id).map(Path::to_path_buf) {
                     self.remember(path);
                 }
@@ -92,6 +108,7 @@ impl WeaveApp {
         };
         match decision {
             Decision::Cancel => {
+                self.save_all = None;
                 self.close_prompt = None;
                 self.close_plan = None;
                 self.close_focus = None;
@@ -132,6 +149,9 @@ impl WeaveApp {
             .show(ctx, |ui| {
                 dialog::prepare(ui);
                 dialog::header(ui, heading);
+                if let Some(batch) = &self.save_all {
+                    dialog::body(ui, &batch.progress());
+                }
                 dialog::body(ui, tr(explanation));
                 ui.add(
                     egui::Label::new(RichText::new(conflict.path.to_string_lossy()).size(12.0))
@@ -165,6 +185,7 @@ impl WeaveApp {
             });
         if let Some(decision) = decision {
             if let Err(error) = self.resolve_conflict(decision) {
+                self.save_all = None;
                 self.error = Some(error);
             }
             ctx.request_repaint();
@@ -193,6 +214,55 @@ mod tests {
         });
         assert!(host.dirty(id));
         (test_app(host), id)
+    }
+
+    #[test]
+    fn save_all_waits_for_conflict_resolution_and_rechecks_after_a_second_edit() {
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("minutes.md");
+            let ctx = egui::Context::default();
+            let (mut app, id) = draft(&path);
+            let next = app.host.new_document(DocumentKind::Text).unwrap();
+            app.host
+                .active_mut()
+                .unwrap()
+                .editor
+                .command("text.insert", json!({"text":"tail"}))
+                .unwrap();
+            fs::write(&path, "changed").unwrap();
+            app.begin_save_all().unwrap();
+            ctx.run_ui(Default::default(), |_| app.advance_save_all(&ctx))
+                .textures_delta
+                .clear();
+            assert_eq!(app.save_conflict.as_ref().unwrap().tab, id);
+            assert!(app.save_all.is_some());
+            fs::write(&path, "changed again").unwrap();
+            app.resolve_conflict(Decision::Replace).unwrap();
+            assert_eq!(app.save_conflict.as_ref().unwrap().tab, id);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "changed again");
+            if cancel {
+                app.resolve_conflict(Decision::Cancel).unwrap();
+                assert!(app.save_all.is_none());
+                assert!(app.host.dirty(id));
+                assert!(app.file_dialogs.is_empty());
+            } else {
+                app.resolve_conflict(Decision::Copy).unwrap();
+                let copy = dir.path().join("copy.md");
+                app.complete_file_dialog(FileDialogResult::Selected(vec![copy.clone()]), &ctx);
+                assert_eq!(fs::read_to_string(copy).unwrap(), "my draft");
+                assert!(!app.host.dirty(id));
+                ctx.run_ui(Default::default(), |_| app.advance_save_all(&ctx))
+                    .textures_delta
+                    .clear();
+                assert!(
+                    matches!(app.file_dialogs.front().unwrap().purpose,FilePurpose::Save(tab) if tab==next)
+                );
+            }
+            assert_eq!(fs::read_to_string(&path).unwrap(), "changed again");
+            assert!(app.host.dirty(next));
+            assert_eq!(app.host.workspace.active(), Some(next));
+        }
     }
 
     #[test]
