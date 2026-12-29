@@ -196,33 +196,14 @@ impl Host {
         bytes: Vec<u8>,
         password: Option<&str>,
     ) -> Result<TabId, String> {
-        let mut editor = Editor::generated_pdf(name, bytes, password)?;
-        let file_services = self.install_services(&mut editor);
+        let editor = Editor::generated_pdf(name, bytes, password)?;
         // A generated name is a label, never an on-disk identity or implicit save target.
         let title = Path::new(name)
             .file_name()
             .and_then(|s| s.to_str())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("生成文档.pdf");
-        let id = self
-            .workspace
-            .add(DocumentKind::Pdf, title, None)
-            .ok_or("标签标识已耗尽")?;
-        self.documents.insert(
-            id,
-            Document {
-                editor,
-                file_services,
-                memory: Default::default(),
-                fonts: None,
-                origin: None,
-                recovered: false,
-                disk: None,
-                observation: Observation::default(),
-            },
-        );
-        self.sync_dirty();
-        Ok(id)
+        self.add_unsaved(DocumentKind::Pdf, title, editor, None, false)
     }
 
     /// Export a copy without changing a source path or saved version. Every open destination
@@ -272,7 +253,6 @@ impl Host {
         if let (Some(extension), Editor::TextFile(app)) = (extension, &mut editor) {
             app.set_language_for(&format!("untitled.{extension}"));
         }
-        let file_services = self.install_services(&mut editor);
         self.untitled = self.untitled.saturating_add(1);
         let label = crate::language::tr(match kind {
             DocumentKind::Text => "文档",
@@ -283,37 +263,14 @@ impl Host {
             DocumentKind::PlainText => "文本",
             DocumentKind::RichText => "富文本",
         });
-        let id = self
-            .workspace
-            .add(
-                kind,
-                {
-                    let title = crate::language::tr("未命名{kind}{number}")
-                        .replace("{kind}", label)
-                        .replace("{number}", &self.untitled.to_string());
-                    match extension {
-                        Some(extension) => format!("{title}.{extension}"),
-                        None => title,
-                    }
-                },
-                None,
-            )
-            .ok_or("标签标识已耗尽")?;
-        self.documents.insert(
-            id,
-            Document {
-                editor,
-                file_services,
-                memory: Default::default(),
-                fonts: None,
-                origin: None,
-                recovered: false,
-                disk: None,
-                observation: Observation::default(),
-            },
-        );
-        self.sync_dirty();
-        Ok(id)
+        let mut title = crate::language::tr("未命名{kind}{number}")
+            .replace("{kind}", label)
+            .replace("{number}", &self.untitled.to_string());
+        if let Some(ext) = extension {
+            title.push('.');
+            title.push_str(ext);
+        }
+        self.add_unsaved(kind, &title, editor, None, false)
     }
     pub fn open(&mut self, path: &Path) -> Result<TabId, String> {
         let registry = self.output_paths.clone();
@@ -376,7 +333,20 @@ impl Host {
         copy: &Path,
         origin: Option<&Path>,
     ) -> Result<TabId, String> {
-        let mut editor = Editor::restore(kind, copy, origin, &self.clipboard)?;
+        let editor = Editor::restore(kind, copy, origin, &self.clipboard)?;
+        self.add_unsaved(kind, title, editor, origin, true)
+    }
+
+    /// An origin only suggests a folder. A generated or recovered editor
+    /// never inherits the original's path or permission to replace it.
+    fn add_unsaved(
+        &mut self,
+        kind: DocumentKind,
+        title: &str,
+        mut editor: Editor,
+        origin: Option<&Path>,
+        recovered: bool,
+    ) -> Result<TabId, String> {
         let file_services = self.install_services(&mut editor);
         let id = self
             .workspace
@@ -390,7 +360,7 @@ impl Host {
                 memory: Default::default(),
                 fonts: None,
                 origin: origin.map(Path::to_path_buf),
-                recovered: true,
+                recovered,
                 disk: None,
                 observation: Observation::default(),
             },

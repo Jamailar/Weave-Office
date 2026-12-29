@@ -769,7 +769,7 @@ impl WeaveApp {
                     Ok(())
                 }
                 Action::CompareTabs(ids, focus) => self.start_comparison(ids, focus),
-                Action::External(request) => self.review_external(*request),
+                Action::External(request) => self.review_external(ctx, *request),
                 Action::RevealLine(id, line) => {
                     if self.mounted == Some(id)
                         && self.host.workspace.active() == Some(id)

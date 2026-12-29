@@ -205,6 +205,39 @@ pub fn tr(text: &str) -> &str {
         "确定" => "OK",
         "保存更改？" => "Save changes?",
         "文件已在外部修改" => "File changed on disk",
+        "合并副本…" => "Merge into Copy…",
+        "合并副本" => "Merge into Copy",
+        "创建合并副本" => "Create Merged Copy",
+        "按上次打开或保存的内容合并。新标签沿用编辑稿的编码，不会改动原稿或磁盘文件。" => {
+            "Compare both versions with the last open or save. The new tab uses your current encoding. Your draft and the file on disk stay unchanged."
+        }
+        "合并时每份文本最多 4 MiB、10 万行。" => {
+            "Each file can contain up to 4 MiB of text and 100,000 lines for merging."
+        }
+        "正在准备合并…" => "Preparing merge…",
+        "没有可合并的文本修改。" => "There are no text changes to merge.",
+        "下一处冲突" => "Next conflict",
+        "冲突已处理 {done} / {total}" => "Conflicts resolved {done} / {total}",
+        "共同原稿" => "Original",
+        "保留编辑稿" => "Keep your edits",
+        "采用磁盘稿" => "Use disk version",
+        "两边都改了这里，请选择要保留的版本。" => {
+            "Both versions changed here. Choose which one to keep."
+        }
+        "仅编辑稿有修改，保留编辑稿。" => {
+            "Only your draft changed here. Keep your edits."
+        }
+        "仅磁盘稿有修改，采用磁盘稿。" => {
+            "Only the file on disk changed here. Use the disk version."
+        }
+        "两边修改相同，保留一份。" => {
+            "Both versions made the same change. Include it once."
+        }
+        "{stem} - 合并" => "{stem} - Merged",
+        "第 {n} 行" => "Line {n}",
+        "上页" => "Previous page",
+        "下页" => "Next page",
+        "此处没有内容" => "No text here",
         "磁盘版本已变化或无法读取。请重新检查文件。" => {
             "The file changed again or could not be read. Check the file and try again."
         }

@@ -4,6 +4,7 @@
 use super::*;
 use crate::host::{DiskChange, SaveConflict};
 
+mod merge;
 mod worker;
 
 #[derive(Default)]
@@ -24,12 +25,14 @@ impl Watch {
 
 enum Review {
     Compare(SaveConflict, Box<compare::DiskPreview>),
+    Merge(Box<merge::Review>),
     Reload(SaveConflict),
 }
 
 #[derive(Clone, Copy)]
 enum Choice {
     Compare,
+    Merge,
     Reload,
     Copy,
     Dismiss,
@@ -75,6 +78,12 @@ impl WeaveApp {
         let mut choice = None;
         let compare = compare::DiskPreview::label(&self.host, &review);
         let can_reload = self.host.can_reload(id);
+        let can_merge = self.host.dirty(id)
+            && matches!(review.change, DiskChange::Modified(_))
+            && self
+                .host
+                .active()
+                .is_some_and(|doc| doc.editor.merge_source().is_some());
         let mut controls = |ui: &mut egui::Ui| {
             if let Some(label) = compare
                 && ui.button(tr(label)).clicked()
@@ -83,6 +92,9 @@ impl WeaveApp {
             }
             if can_reload && ui.button(tr("重新加载…")).clicked() {
                 choice = Some(Choice::Reload);
+            }
+            if can_merge && ui.button(tr("合并副本…")).clicked() {
+                choice = Some(Choice::Merge);
             }
             if ui.button(tr("另存副本")).clicked() {
                 choice = Some(Choice::Copy);
@@ -155,7 +167,11 @@ impl WeaveApp {
         }
     }
 
-    pub(super) fn review_external(&mut self, request: Request) -> Result<(), String> {
+    pub(super) fn review_external(
+        &mut self,
+        ctx: &egui::Context,
+        request: Request,
+    ) -> Result<(), String> {
         let Request {
             review,
             choice,
@@ -177,6 +193,10 @@ impl WeaveApp {
             }
             Choice::Reload if self.host.can_reload(id) => {
                 self.external.dialog = Some(Review::Reload(review));
+            }
+            Choice::Merge if self.host.dirty(id) => {
+                let view = merge::Review::start(ctx, &self.host, review)?;
+                self.external.dialog = Some(Review::Merge(Box::new(view)));
             }
             Choice::Copy => self.pick_save_path(id, true)?,
             Choice::Dismiss => {
@@ -202,6 +222,25 @@ impl WeaveApp {
         }
         let close = match review {
             Review::Compare(review, preview) => preview.show(ctx, &self.host, review),
+            Review::Merge(view) => match view.show(ctx) {
+                merge::Decision::Stay => false,
+                merge::Decision::Cancel => true,
+                merge::Decision::Create => {
+                    match view.create(&mut self.host) {
+                        Ok(id) => {
+                            // Mount the new tab only after the source has
+                            // rendered without this modal. Parking its memory
+                            // now would hide the caret when switching back.
+                            if let Some(source) = self.mounted {
+                                self.host.workspace.activate(source);
+                            }
+                            self.actions.push_front(Action::Activate(id));
+                        }
+                        Err(error) => self.error = Some(error),
+                    }
+                    true
+                }
+            },
             Review::Reload(review) => match confirm_reload(ctx, &review.path) {
                 None => false,
                 Some(false) => true,

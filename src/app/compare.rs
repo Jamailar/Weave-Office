@@ -120,11 +120,9 @@ impl Row {
 }
 
 fn source(editor: &Editor) -> Option<(&str, Format)> {
-    match editor {
-        Editor::TextFile(editor) => Some((editor.text(), editor.format())),
-        Editor::Rich(editor) => Some((editor.text(), editor.source_format())),
-        _ => None,
-    }
+    editor
+        .merge_source()
+        .map(|(_, text, format)| (text, format))
 }
 
 fn encoding(format: Format) -> String {

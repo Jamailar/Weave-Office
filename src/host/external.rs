@@ -162,6 +162,56 @@ impl Host {
             && self.pending_background(&[id]).is_none()
     }
 
+    /// Materialize an explicitly reviewed result in a separate untitled
+    /// tab. A copy has no save destination even when the source has one.
+    pub(crate) fn merge_copy(
+        &mut self,
+        review: &SaveConflict,
+        plan: &weave_text_editor::file::merge::Plan,
+        format: weave_text_editor::Format,
+    ) -> Result<TabId, String> {
+        let retry = || tr(RETRY).to_owned();
+        let id = review.tab;
+        let tab = self.workspace.tab(id).ok_or_else(retry)?;
+        let doc = self.documents.get(&id).ok_or_else(retry)?;
+        let DiskChange::Modified(version) = &review.change else {
+            return Err(retry());
+        };
+        if self.workspace.active() != Some(id)
+            || tab.path.as_deref() != Some(version.path())
+            || review.path != version.path()
+            || doc.external_change() != Some(&review.change)
+            || doc.editor.blocks_host_navigation()
+            || !doc.dirty()
+            || !doc
+                .editor
+                .merge_source()
+                .is_some_and(|(_, _, f)| f == format)
+            || plan.unresolved() != 0
+            || version
+                .snapshot(weave_text_editor::file::diff::MAX_BYTES)
+                .is_err()
+        {
+            return Err(retry());
+        }
+        let editor = doc
+            .editor
+            .merged_copy(plan, &self.clipboard)
+            .ok_or_else(retry)?;
+        let path = version.path();
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let mut title = tr("{stem} - 合并").replace("{stem}", &stem);
+        if let Some(ext) = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .filter(|ext| !ext.is_empty())
+        {
+            title.push('.');
+            title.push_str(ext);
+        }
+        self.add_unsaved(tab.kind, &title, editor, Some(path), false)
+    }
+
     /// Only a clean active document and the *reviewed* disk revision can be
     /// swapped. Keep its id, pane, registry entry and neighbors throughout.
     pub(crate) fn reload(

@@ -222,3 +222,117 @@ fn spreadsheet_differences_are_read_only_in_both_the_notice_and_a_save_conflict(
     assert!(r.app.save_conflict.is_none());
     assert_eq!(fs::read(path).unwrap(), saved);
 }
+
+#[test]
+fn cancelling_a_merge_returns_typing_to_the_original_and_a_stale_merge_never_creates_a_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("合并.txt");
+    let (mut r, original) = setup(&path);
+    r.type_text("一");
+    for cancel in [true, false] {
+        click(&mut r, "合并副本…");
+        wait_for_label(&mut r, "采用磁盘稿");
+        r.idle(3);
+        click(&mut r, "采用磁盘稿");
+        if cancel {
+            press(&mut r, Key::Escape);
+            r.type_text("二");
+            assert_eq!(text(&r, original), "原稿一二");
+        } else {
+            fs::write(&path, "另一次外部编辑").unwrap();
+            click(&mut r, "创建合并副本");
+            assert!(r.app.error.is_some());
+            press(&mut r, Key::Escape);
+            r.type_text("三");
+            assert_eq!(text(&r, original), "原稿一二三");
+        }
+        assert!(r.app.host.dirty(original));
+        assert!(!r.app.external.reviewing());
+        assert_eq!(r.app.host.workspace.tabs().len(), 1);
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), "另一次外部编辑");
+}
+
+#[test]
+fn a_merge_requires_all_choices_and_builds_a_separate_unsaved_tab() {
+    use weave_text_editor::edit::{Edit, Selection};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("季度.txt");
+    let (mut r, original) = Running::new(DocumentKind::PlainText);
+    let base = "北京\n币种\n480\n发票\n待复核\n期限\n王";
+    let local = "南京\n币种\n500\n发票\n待复核\n期限\n林";
+    let disk = "北京\n币种\n530\n发票\n已复核\n期限\n李";
+    let set = |r: &mut Running, value: &str| {
+        let Editor::TextFile(editor) = r.editor(original) else {
+            panic!()
+        };
+        editor.apply(Edit {
+            range: 0..editor.text().len(),
+            text: value.to_owned(),
+            selection: Selection::caret(0),
+        });
+    };
+    set(&mut r, base);
+    assert!(r.app.save_to(original, &path, None).unwrap());
+    set(&mut r, local);
+    fs::write(&path, disk).unwrap();
+    wait_for_label(&mut r, "合并副本…");
+    r.idle(4);
+    click(&mut r, "合并副本…");
+    wait_for_label(&mut r, "采用磁盘稿");
+    r.idle(3);
+    assert!(has_message(&r, "冲突已处理 0 / 2"));
+    let create_enabled = |r: &Running| {
+        r.output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("创建合并副本") && !node.is_disabled())
+    };
+    assert!(!create_enabled(&r));
+    click(&mut r, "采用磁盘稿");
+    assert!(has_message(&r, "冲突已处理 1 / 2"));
+    assert!(!create_enabled(&r));
+    click(&mut r, "下一处冲突");
+    click(&mut r, "保留编辑稿");
+    assert!(has_message(&r, "冲突已处理 2 / 2"));
+    assert!(create_enabled(&r));
+    click(&mut r, "创建合并副本");
+    let copy = r.app.host.workspace.active().unwrap();
+    assert_ne!(copy, original);
+    assert_eq!(r.app.mounted, Some(copy));
+    assert_eq!(r.app.panes.focused_tab(), Some(copy));
+    assert_eq!(r.app.host.path(copy), None);
+    assert_eq!(
+        r.app.host.workspace.tab(copy).unwrap().title,
+        "季度 - 合并.txt"
+    );
+    assert_eq!(text(&r, copy), "南京\n币种\n530\n发票\n已复核\n期限\n林");
+    assert_eq!(text(&r, original), local);
+    assert!(r.app.host.dirty(copy) && r.app.host.dirty(original));
+    assert_eq!(r.editor(copy).history_available(), (false, false));
+    assert!(r.editor(original).history_available().0);
+    assert!(r.app.save_to(copy, &path, None).is_err());
+    let out = path.with_file_name("已确认.txt");
+    assert!(r.app.save_to(copy, &out, None).unwrap());
+    assert!(!r.app.host.dirty(copy));
+    assert!(r.app.host.dirty(original));
+    assert_eq!(fs::read_to_string(&path).unwrap(), disk);
+    assert_eq!(
+        fs::read_to_string(&out).unwrap().replace("\r\n", "\n"),
+        text(&r, copy)
+    );
+    // Neither tab should inherit a modal layer that eats the next input.
+    let saved = text(&r, copy).to_owned();
+    r.type_text("副本");
+    assert_eq!(text(&r, copy), format!("副本{saved}"));
+    r.app.actions.push_back(Action::Activate(original));
+    r.idle(8);
+    assert_eq!(r.app.mounted, Some(original));
+    r.type_text("原文");
+    assert_eq!(text(&r, original), format!("原文{local}"));
+    assert_eq!(text(&r, copy), format!("副本{saved}"));
+}

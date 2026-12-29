@@ -187,6 +187,69 @@ fn a_late_edit_or_an_unreadable_replacement_keeps_the_old_editor_and_undo() {
 }
 
 #[test]
+fn a_merged_copy_tracks_its_own_history_and_retains_local_source_bytes_across_editors() {
+    use weave_text_editor::file::merge::Plan;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for suffix in ["txt", "md", "html"] {
+        let mut h = Host::default();
+        let original = root.join(format!("检验.{suffix}"));
+        let target = root.join(format!("合并.{suffix}"));
+        let encode = |text: &str| {
+            std::iter::once(0xfeffu16)
+                .chain(text.encode_utf16())
+                .flat_map(u16::to_be_bytes)
+                .collect::<Vec<_>>()
+        };
+        let base = "<p>甲</p>\r\n<p>乙</p>\r<p>丙</p>\n尾";
+        let disk = "<p>甲</p>\n<p>乙</p>\n<p>稿</p>\n尾";
+        fs::write(&original, encode(base)).unwrap();
+        let id = h.open(&original).unwrap();
+        let replace = |host: &mut Host, tab, word: &str| {
+            let edit = Edit {
+                range: 3..6,
+                text: word.to_owned(),
+                selection: Selection::caret(0),
+            };
+            match &mut host.documents.get_mut(&tab).unwrap().editor {
+                Editor::TextFile(a) => a.apply(edit),
+                Editor::Rich(a) => a.apply(edit),
+                _ => unreachable!(),
+            }
+        };
+        replace(&mut h, id, "审");
+        fs::write(&original, disk).unwrap();
+        let review = check(&mut h, id).unwrap();
+        let (base_text, local, format) = h.documents[&id].editor.merge_source().unwrap();
+        let plan = Plan::new(base_text.into(), local.into(), disk.into()).unwrap();
+        assert_eq!(plan.unresolved(), 0);
+        let copy = h.merge_copy(&review, &plan, format).unwrap();
+        assert_ne!(id, copy);
+        assert_eq!(
+            h.workspace.tab(copy).unwrap().kind,
+            h.workspace.tab(id).unwrap().kind
+        );
+        assert!(h.merge_copy(&review, &plan, format).is_err());
+        assert!(h.dirty(copy) && h.dirty(id));
+        assert_eq!(
+            h.documents[&copy].editor.history_available(),
+            (false, false)
+        );
+        h.save_as(copy, &target).unwrap();
+        assert!(!h.dirty(copy) && h.dirty(id));
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            encode(&base.replace('甲', "审").replace('丙', "稿"))
+        );
+        h.workspace.activate(id);
+        replace(&mut h, id, "再");
+        assert!(h.merge_copy(&review, &plan, format).is_err());
+        assert_eq!(h.workspace.tabs().len(), 2);
+        assert_eq!(fs::read_to_string(&original).unwrap(), disk);
+    }
+}
+
+#[test]
 fn all_seven_document_kinds_can_reload_an_external_save_in_place() {
     let dir = tempfile::tempdir().unwrap();
     for kind in [

@@ -61,6 +61,26 @@ impl Editor {
         Self::TextFile(Box::new(app))
     }
 
+    pub(crate) fn merge_source(&self) -> Option<(&str, &str, weave_text_editor::Format)> {
+        match self {
+            Self::TextFile(app) => Some((app.saved_text(), app.text(), app.format())),
+            Self::Rich(app) => Some((app.saved_text(), app.text(), app.source_format())),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn merged_copy(
+        &self,
+        plan: &weave_text_editor::file::merge::Plan,
+        clipboard: &Clipboard,
+    ) -> Option<Self> {
+        match self {
+            Self::TextFile(app) => Some(Self::text_app(app.merged_copy(plan)?)),
+            Self::Rich(app) => Some(Self::rich_app(app.merged_copy(plan)?, clipboard)),
+            _ => None,
+        }
+    }
+
     fn rich_app(mut app: weave_rich_editor::RichApp, clipboard: &Clipboard) -> Self {
         app.set_language_code(language::current().code());
         let (read_html, read_text, write) =
