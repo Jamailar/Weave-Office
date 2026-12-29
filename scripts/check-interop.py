@@ -9,6 +9,7 @@ in a temporary directory, including for old binaries that may overwrite files.
 """
 
 import argparse
+import csv
 import json
 import os
 import subprocess
@@ -329,6 +330,34 @@ class Documents(unittest.TestCase):
             for cell, source in zip(load_workbook(restored).active[1], row):
                 if isinstance(source, str):
                     self.assertEqual(cell.data_type, "s", cell.coordinate)
+
+    def test_delimited_fields(self):
+        header = ["编号", "标签", "金额", "备注", ""]
+        items = ["000123", "6222000000001234567", "4.00", '=TEXT(A1,"0")', ""]
+        for ext, delimiter, encoding in [
+            ("csv", ",", "utf-8-sig"),
+            ("csv", ";", "utf-16"),
+            ("tsv", "\t", "utf-8"),
+        ]:
+            with self.subTest(delimiter=delimiter, encoding=encoding):
+                path = self.folder / f"订单.{ext}"
+                with path.open("w", encoding=encoding, newline="") as out:
+                    writer = csv.writer(out, delimiter=delimiter)
+                    writer.writerows([header, items, [], ["a\nb", "", "003.50", "x", ""]])
+                original = path.read_bytes()
+                book = self.folder / "编号.xlsx"
+                self.cli("export", path, book, "--csv-as-text")
+                with book.open("rb") as stream:
+                    sheet = load_workbook(stream).active
+                self.assertEqual([c.value for c in sheet[2][:4]], items[:4])
+                self.assertEqual([c.data_type for c in sheet[2][:4]], ["s"] * 4)
+                self.assertEqual(sheet["A4"].value, "a\nb")
+                self.assertEqual(path.read_bytes(), original)
+                replacement = f'新{delimiter}值\n带"引号"'
+                self.cli("set", path, "/sheet[1]/D4", f"text={replacement}")
+                with path.open("r", encoding=encoding, newline="") as stream:
+                    rows = list(csv.reader(stream, delimiter=delimiter, strict=True))
+                self.assertEqual(rows, [header, items, [], ["a\nb", "", "003.50", replacement, ""]])
 
     def test_cli_boundaries(self):
         path = self.folder / "budget.xlsx"

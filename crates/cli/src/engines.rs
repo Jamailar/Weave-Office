@@ -299,6 +299,14 @@ impl Doc {
     }
 
     pub fn open(path: &Path, password: Option<&str>) -> Result<Doc, CliError> {
+        Self::open_with_options(path, password, false)
+    }
+
+    pub(crate) fn open_with_options(
+        path: &Path,
+        password: Option<&str>,
+        csv_as_text: bool,
+    ) -> Result<Doc, CliError> {
         if !path.is_file() {
             return Err(
                 CliError::new("not_found", format!("{}: no such file", path.display()))
@@ -323,7 +331,7 @@ impl Doc {
             }
             Kind::Sheet => {
                 let mut s = gridcraft_engine::Session::new();
-                let mut params = json!({"path": text});
+                let mut params = json!({"path": text, "csvAsText": csv_as_text});
                 if let Some(p) = password {
                     params["password"] = json!(p);
                 }

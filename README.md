@@ -128,6 +128,7 @@ weave-office help agent      # prints the full guide written for AI agents
 - `--json` returns one envelope, `{"ok":…,"data"|"error":…}`; errors carry a code, a suggested fix and the closest matching commands.
 - Read distant populated cells with `view quote.xlsx cells --json`. When writing a matrix with `'values:=[[1,2],[3,4]]'`, a single address is the origin and an explicit range bounds the write.
 - Preserve leading zeros in XLSX with `text=00123`. For a matrix, add `literal=true` to keep JSON strings as text, even when they start with `=`. Quote long identifiers as strings.
+- Import IDs directly with `weave-office export orders.csv orders.xlsx --csv-as-text`. Editing a CSV or TSV in its original format preserves the spelling of untouched fields, quotes, line endings and Unicode encoding.
 - `batch` writes only after every step succeeds. Both the desktop app and the CLI check the destination again just before replacing it. If another program changed the file, the desktop app keeps your edits so you can save a separate copy.
 
 Full reference: [docs/cli.md](docs/cli.md) (Chinese); the agent guide is [crates/cli/AGENT.md](crates/cli/AGENT.md).

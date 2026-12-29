@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
+mod delimited;
 mod word_tables;
 
 #[cfg(any(unix, windows))]

@@ -1,0 +1,201 @@
+use super::*;
+use std::fs;
+
+#[test]
+fn edits_retain_original_fields_quotes_and_each_ending() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let source = "\u{feff}id,price,label,extra\r\n0000123,4.00,\"One\r\n\"\"two\"\"\",\n\r0000000,+1.00e-4,\"三\",";
+    let file = d.join("source.CSV");
+    fs::write(&file, source).unwrap();
+    ok(d, &["run", "source.CSV", "sheet.read", "--save"]);
+    assert_eq!(fs::read(&file).unwrap(), source.as_bytes());
+    ok(
+        d,
+        &[
+            "set",
+            "source.CSV",
+            "/sheet[1]/C4",
+            "text=中文,\"four\"\nend",
+            "--out",
+            "copy.csv",
+        ],
+    );
+    assert_eq!(fs::read(&file).unwrap(), source.as_bytes());
+    let expected = source.replace("\"三\"", "\"中文,\"\"four\"\"\nend\"");
+    assert_eq!(fs::read_to_string(d.join("copy.csv")).unwrap(), expected);
+    ok(d, &["set", "source.CSV", "/sheet[1]/B2", "value=18.5"]);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        source.replace("4.00", "18.5")
+    );
+}
+
+#[test]
+fn text_import_preserves_long_identifiers_dates_and_formula_like_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let values = [
+        "00091",
+        "6222000000001234567",
+        "2026-04-05",
+        "FALSE",
+        "=2+2",
+        "1.2300",
+    ];
+    let row = json!([values]);
+    for (file, sep) in [("in.csv", ";"), ("in.tsv", "\t")] {
+        let source = values.join(sep);
+        fs::write(d.join(file), &source).unwrap();
+        assert_eq!(ok(d, &["get", file, "/sheet[1]/A1"])["value"], 91.0);
+        assert_eq!(
+            ok(d, &["get", file, "/sheet[1]/A1:F1", "--csv-as-text"])["values"],
+            row
+        );
+        ok(d, &["export", file, "as-text.xlsx", "--csv-as-text"]);
+        assert_eq!(
+            ok(d, &["get", "as-text.xlsx", "/sheet[1]/A1:F1"])["values"],
+            row
+        );
+        ok(
+            d,
+            &["set", file, "/sheet[1]/B1", "text=00701", "--csv-as-text"],
+        );
+        assert_eq!(
+            fs::read_to_string(d.join(file)).unwrap(),
+            source.replace(values[1], "00701")
+        );
+    }
+    for args in [
+        &["create", "x.csv", "--csv-as-text"][..],
+        &["get", "as-text.xlsx", "/sheet[1]/A1", "--csv-as-text"],
+        &["info", "in.csv", "--csv-as-text", "--csv-as-text"],
+    ] {
+        assert_eq!(err(d, args, "").0, 2);
+    }
+}
+
+#[test]
+fn tsv_edits_keep_utf16_bom_endianness_and_embedded_newlines() {
+    use weave_text_format::{Format, LineEnding, TextEncoding, encode};
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let file = d.join("text.tsv");
+    for encoding in [TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
+        let encoded = |s| {
+            encode(
+                s,
+                Format {
+                    encoding,
+                    bom: true,
+                    line_ending: LineEnding::Lf,
+                },
+            )
+            .unwrap()
+        };
+        let source = "编号\t内容\t\r\n0007\t\"old\"\t\r\n0030\t\"x\ny\"\t\n\n";
+        fs::write(&file, encoded(source)).unwrap();
+        ok(d, &["set", "text.tsv", "/sheet[1]/B2", "text=中\t文\"😀"]);
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            encoded(&source.replace("old", "中\t文\"\"😀"))
+        );
+    }
+}
+
+#[test]
+fn sparse_edits_extend_only_the_needed_records_and_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let file = d.join("source.csv");
+    fs::write(&file, "key;value\n0004;1.00").unwrap();
+    ok(d, &["set", "source.csv", "/sheet[1]/A4", "text=late"]);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "key;value\n0004;1.00\n\nlate;"
+    );
+    assert_eq!(
+        ok(d, &["get", "source.csv", "/sheet[1]/A4"])["value"],
+        "late"
+    );
+    ok(d, &["set", "source.csv", "/sheet[1]/XFD10000", "text=end"]);
+    let text = fs::read_to_string(&file).unwrap();
+    assert_eq!(text.lines().count(), 10_000);
+    assert_eq!(
+        text.lines().next_back().unwrap(),
+        ";".repeat(16_383) + "end"
+    );
+    assert!(text.len() < 27_000);
+    fs::write(&file, "").unwrap();
+    ok(d, &["set", "source.csv", "/sheet[1]/D2", "text=one"]);
+    assert_eq!(fs::read(&file).unwrap(), b"\r\n,,,one\r\n");
+}
+
+#[test]
+fn clearing_a_record_never_coalesces_adjacent_line_breaks() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let file = d.join("one.csv");
+    fs::write(&file, "abc\rdef\nghi\rjkl").unwrap();
+    ok(d, &["remove", "one.csv", "/sheet[1]/A2"]);
+    ok(d, &["remove", "one.csv", "/sheet[1]/A4"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "abc\r\"\"\nghi\r\"\"");
+    assert_eq!(ok(d, &["get", "one.csv", "/sheet[1]/A3"])["value"], "ghi");
+}
+
+#[test]
+fn invalid_or_unrepresentable_edits_do_not_publish() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let file = d.join("orders.csv");
+    for bytes in [
+        &b"id,price\n0001,\"open"[..],
+        b"\xff\xfe1\0,\0a",
+        b"caf\xe9,0",
+        b"PK\x03\x04",
+    ] {
+        fs::write(&file, bytes).unwrap();
+        err(d, &["set", "orders.csv", "/sheet[1]/A1", "text=new"], "");
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    }
+    let source = "id,cost\n0001,3.00";
+    fs::write(&file, source).unwrap();
+    ok(
+        d,
+        &["set", "orders.csv", "/sheet[1]/B2", "value=10", "--dry-run"],
+    );
+    err(d, &["run", "orders.csv", "home.insertSheet"], "");
+    err(
+        d,
+        &["batch", "orders.csv", "--out", "other.csv"],
+        r#"[{"set":"/sheet[1]/B2","props":{"value":2}},{"get":"/missing/A1"}]"#,
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), source);
+    assert_eq!(d.read_dir().unwrap().count(), 1);
+}
+
+#[test]
+fn delimited_save_still_detects_changes_to_input_and_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let input = d.join("orders.csv");
+    let copy = d.join("copy.csv");
+    for out in [None, Some(copy)] {
+        fs::write(&input, "0001,old").unwrap();
+        let options = Opts {
+            out,
+            ..Default::default()
+        };
+        let path = options.out.as_ref().unwrap_or(&input);
+        if options.out.is_some() {
+            fs::write(path, "previous").unwrap();
+        }
+        let (mut doc, target) = open_for_edit(&options, &input).unwrap();
+        doc.execute("cell.set", json!({"cell":"B1","input":"changed"}))
+            .unwrap();
+        fs::write(path, "external").unwrap();
+        let error = finish(&options, &mut doc, &input, target).unwrap_err();
+        assert_eq!(error.code, "file_changed");
+        assert_eq!(fs::read_to_string(path).unwrap(), "external");
+    }
+}

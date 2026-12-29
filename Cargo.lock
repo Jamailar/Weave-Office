@@ -8034,6 +8034,7 @@ version = "0.1.0"
 dependencies = [
  "deckcraft-engine",
  "gridcraft-engine",
+ "gridcraft-xlsx",
  "pdfcraft-automation",
  "serde",
  "serde_json",

@@ -76,6 +76,16 @@ def check(binary, folder):
     if book.read_bytes() != before:
         raise ValueError("A failed edit or dry run changed the workbook")
 
+    orders = folder / "orders.csv"
+    records = '\ufeffid;amount;note;\r\n0007;4.00;"old";\r\n0009;2.10;"two\nlines";\r\n'
+    orders.write_bytes(records.encode())
+    run("set", orders.name, "/sheet[1]/C2", 'text=new;"item"')
+    if orders.read_bytes() != records.replace("old", 'new;""item""').encode():
+        raise ValueError("CSV editing changed other fields or the original format")
+    run("export", orders.name, "orders.xlsx", "--csv-as-text")
+    if run("get", "orders.xlsx", "/sheet[1]/A2:B2")["values"] != [["0007", "4.00"]]:
+        raise ValueError("CSV text import converted the ID or amount")
+
     sparse = "Sparse.xlsx"
     run("create", sparse)
     run("batch", sparse, steps=[

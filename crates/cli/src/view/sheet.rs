@@ -108,7 +108,7 @@ pub(super) fn get(doc: &mut Doc, path: &str, steps: &[Step]) -> Result<Value, Cl
 
 /// Both iterators are row-major. A dynamic array can spill into a
 /// styled, otherwise empty cell, so merge equal coordinates only once.
-fn populated(sheet: &Sheet, range: RangeRef) -> impl Iterator<Item = CellRef> + '_ {
+pub(crate) fn populated(sheet: &Sheet, range: RangeRef) -> impl Iterator<Item = CellRef> + '_ {
     let mut stored = sheet
         .cells
         .iter_range(range)

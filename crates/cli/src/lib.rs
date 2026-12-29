@@ -64,6 +64,7 @@ Options
   --json          Answer in JSON: {\"ok\":true,\"data\":…} or {\"ok\":false,\"error\":{code,message,suggestion}}
   --out FILE      set/add/remove/run/batch: save to FILE instead of changing the original
   --dry-run       Run edits without saving. Check output paths and formats
+  --csv-as-text   Read CSV or TSV fields as text, including long identifiers and leading zeros
   --keep-going    batch: run every command even after one fails (still writes nothing on failure)
   --save          run/batch: write the file even when the commands changed nothing
   --password PW   Open a password-protected file
@@ -99,7 +100,7 @@ pub fn is_cli(args: &[OsString]) -> bool {
         (VERBS.contains(&first)
             || matches!(
                 first,
-                "--json" | "--dry-run" | "--keep-going" | "--force" | "--save"
+                "--json" | "--dry-run" | "--keep-going" | "--force" | "--save" | "--csv-as-text"
             ))
             && !Path::new(first).is_file()
     })
@@ -255,6 +256,7 @@ struct Opts {
     json: bool,
     out: Option<PathBuf>,
     dry_run: bool,
+    csv_as_text: bool,
     keep_going: bool,
     force: bool,
     save: bool,
@@ -345,6 +347,7 @@ impl Opts {
             match a {
                 "--json" if inline.is_none() => o.json = true,
                 "--dry-run" if inline.is_none() => o.dry_run = true,
+                "--csv-as-text" if inline.is_none() && !o.csv_as_text => o.csv_as_text = true,
                 "--keep-going" if inline.is_none() => o.keep_going = true,
                 "--force" if inline.is_none() => o.force = true,
                 "--save" if inline.is_none() => o.save = true,
@@ -409,6 +412,17 @@ impl Opts {
             return Err(CliError::usage("choose --input or --commands"));
         }
         let edits = matches!(verb, "add" | "set" | "remove" | "run" | "batch");
+        if self.csv_as_text
+            && (!(edits || matches!(verb, "info" | "view" | "get" | "export"))
+                || !self
+                    .positional
+                    .get(1)
+                    .is_some_and(|file| save::delimited::is_delimited(Path::new(file))))
+        {
+            return Err(CliError::usage(
+                "--csv-as-text needs a .csv or .tsv input file",
+            ));
+        }
         let position = !matches!(self.position, edit::Position::End);
         for (used, valid, flag) in [
             (self.out.is_some(), edits, "--out"),
@@ -563,7 +577,7 @@ fn dispatch(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
 
 fn open(o: &Opts, at: usize) -> Result<Doc, CliError> {
     let file = o.arg(at, "file")?;
-    Doc::open(Path::new(file), o.password.as_deref())
+    Doc::open_with_options(Path::new(file), o.password.as_deref(), o.csv_as_text)
 }
 
 fn help(o: &Opts) -> Result<Reply, CliError> {
@@ -773,17 +787,37 @@ fn params_of(o: &Opts) -> Result<Value, CliError> {
 enum EditTarget<'a> {
     InPlace(Option<DiskVersion>),
     Copy(save::Target<'a>),
+    Delimited(Box<save::delimited::Edit<'a>>),
 }
 
 fn open_for_edit<'a>(o: &'a Opts, file: &'a Path) -> Result<(Doc, EditTarget<'a>), CliError> {
-    let target = if let Some(out) = &o.out {
-        EditTarget::Copy(save::check_copy(file, out)?)
+    let copy = o
+        .out
+        .as_deref()
+        .map(|out| save::check_copy(file, out))
+        .transpose()?;
+    if !o.dry_run
+        && file.is_file()
+        && save::delimited::is_delimited(file)
+        && o.out.as_ref().is_none_or(|out| {
+            out.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(file.extension().unwrap_or_default()))
+        })
+    {
+        let (doc, edit) = save::delimited::Edit::open(file, copy, o.csv_as_text)?;
+        return Ok((doc, EditTarget::Delimited(Box::new(edit))));
+    }
+    let target = if let Some(copy) = copy {
+        EditTarget::Copy(copy)
     } else if !o.dry_run && file.is_file() {
         EditTarget::InPlace(Some(save::snapshot(file)?))
     } else {
         EditTarget::InPlace(None)
     };
-    Ok((Doc::open(file, o.password.as_deref())?, target))
+    Ok((
+        Doc::open_with_options(file, o.password.as_deref(), o.csv_as_text)?,
+        target,
+    ))
 }
 
 fn run_cmd(o: &Opts) -> Result<Reply, CliError> {
@@ -824,6 +858,10 @@ fn finish(
     target: EditTarget<'_>,
 ) -> Result<Option<PathBuf>, CliError> {
     match target {
+        EditTarget::Delimited(edit) if o.out.is_some() || o.save || doc.dirty() => {
+            edit.publish(doc).map(Some)
+        }
+        EditTarget::Delimited(_) => Ok(None),
         EditTarget::Copy(copy) => {
             let out = copy.requested();
             if o.dry_run {

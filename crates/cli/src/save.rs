@@ -3,6 +3,7 @@
 //! destination filesystem. A conflict during rollback keeps any displaced
 //! versions and reports their location to the caller.
 
+pub(crate) mod delimited;
 pub(crate) mod plain;
 
 use std::fs::{File, Permissions};

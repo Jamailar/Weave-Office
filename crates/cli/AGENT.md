@@ -114,6 +114,15 @@ leading apostrophe and expressions such as `=1+1`. JSON numbers and booleans
 keep their types. Quote long identifiers as JSON strings. By default, strings
 in `values` are interpreted like typed input, including formulas.
 
+Use `weave-office export orders.csv orders.xlsx --csv-as-text` to import nonempty
+CSV or TSV fields as text. The flag also works with `info`, `view`, `get` and
+edits. It affects the input file only. Use `text` or `literal` for new values.
+In-place edits and `--out` copies with the same extension keep untouched
+field spellings, mixed line endings, delimiters and UTF-8 or BOM-marked UTF-16.
+An explicit `export` to CSV or TSV writes the active sheet as displayed with
+UTF-8 and CRLF. Delimited files have no type information. Keep the XLSX file
+if another program must recognize identifiers and expressions as strings.
+
 For large files, use the smallest path you need. Paragraph and table paths
 reach the entire body, including blocks beyond the engine's inspection preview.
 A single cell works even when the sheet's used rectangle exceeds the 1,000,000
