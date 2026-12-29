@@ -206,7 +206,7 @@ impl View {
     fn select(&mut self, index: usize) {
         if let Some(parts) = self.plan.parts(index) {
             self.current = index;
-            self.pages = parts.map(pages::Pages::new);
+            self.pages = pages::for_region(parts);
         }
     }
 

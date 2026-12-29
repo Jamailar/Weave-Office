@@ -89,33 +89,63 @@ struct Row {
 
 impl Row {
     fn text(&self, ui: &egui::Ui, color: Color32) -> egui::text::LayoutJob {
-        use egui::{FontId, TextFormat, text::LayoutJob};
-        let mut job = LayoutJob::default();
-        for (slice, marked) in [
-            (&self.label[..self.changed.start], false),
-            (&self.label[self.changed.clone()], true),
-            (&self.label[self.changed.end..], false),
-        ] {
-            if slice.is_empty() {
-                continue;
-            }
-            let background = if marked {
-                color.gamma_multiply(if ui.visuals().dark_mode { 0.27 } else { 0.18 })
-            } else {
-                Color32::TRANSPARENT
-            };
-            job.append(
-                slice,
-                0.0,
-                TextFormat {
-                    font_id: FontId::proportional(13.0),
-                    color: ui.visuals().text_color(),
-                    background,
-                    ..Default::default()
-                },
-            );
+        marked_text(
+            ui,
+            &self.label,
+            self.changed.clone(),
+            color,
+            egui::FontId::proportional(13.0),
+        )
+    }
+}
+
+pub(super) fn marked_text(
+    ui: &egui::Ui,
+    label: &str,
+    changed: std::ops::Range<usize>,
+    color: Color32,
+    font: egui::FontId,
+) -> egui::text::LayoutJob {
+    use egui::{TextFormat, text::LayoutJob};
+    let mut job = LayoutJob::default();
+    for (slice, marked) in [
+        (&label[..changed.start], false),
+        (&label[changed.clone()], true),
+        (&label[changed.end..], false),
+    ] {
+        if slice.is_empty() {
+            continue;
         }
-        job
+        let background = if marked {
+            color.gamma_multiply(if ui.visuals().dark_mode { 0.27 } else { 0.18 })
+        } else {
+            Color32::TRANSPARENT
+        };
+        job.append(
+            slice,
+            0.0,
+            TextFormat {
+                font_id: font.clone(),
+                color: ui.visuals().text_color(),
+                background,
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
+pub(super) fn change_colors(dark: bool) -> [Color32; 2] {
+    if dark {
+        [
+            Color32::from_rgb(139, 189, 255),
+            Color32::from_rgb(121, 215, 178),
+        ]
+    } else {
+        [
+            Color32::from_rgb(19, 87, 170),
+            Color32::from_rgb(2, 104, 78),
+        ]
     }
 }
 
@@ -222,17 +252,7 @@ impl Comparison {
 
     fn show(&mut self, ui: &mut egui::Ui, sides: Option<&[Side; 2]>) -> Option<(TabId, usize)> {
         let mut jump = None;
-        let dark = ui.visuals().dark_mode;
-        let left = if dark {
-            Color32::from_rgb(139, 189, 255)
-        } else {
-            Color32::from_rgb(19, 87, 170)
-        };
-        let right = if dark {
-            Color32::from_rgb(121, 215, 178)
-        } else {
-            Color32::from_rgb(2, 104, 78)
-        };
+        let [left, right] = change_colors(ui.visuals().dark_mode);
         let count = self.groups.len();
         if count == 0 {
             dialog::body(
