@@ -50,6 +50,10 @@ pdfcraft-print = { path = "vendor/pdfcraft/crates/print" }
 pdfcraft-platform = { path = "vendor/pdfcraft/crates/platform" }
 craft-quit = { git = "https://github.com/storytold/craft-libs", rev = "c5a1cbfb5f9049f9270955caffb5bee5997aebf7", features = ["egui"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Already used by AccessKit. Detect the FileChooser interface after an empty native result.
+zbus = "5"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 fmv-macos-events = "=0.1.0"
 winit = { version = "0.30", default-features = false }

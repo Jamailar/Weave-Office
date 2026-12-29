@@ -4,6 +4,9 @@ use crate::dialog::{self, ButtonKind};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileDialogMode {
     Open { multiple: bool },
@@ -34,6 +37,8 @@ pub struct FileDialog {
     /// A native panel opens once, or after an explicit retry, never each frame.
     native_pending: bool,
     selected_path: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    fallback: Option<linux::Panel>,
 }
 
 impl FileDialog {
@@ -44,6 +49,8 @@ impl FileDialog {
             error: None,
             native_pending: true,
             selected_path: None,
+            #[cfg(target_os = "linux")]
+            fallback: None,
         }
     }
 
@@ -60,10 +67,26 @@ impl FileDialog {
         if self.error.is_some() {
             return self.show_error(ctx);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(panel) = &mut self.fallback {
+            let result = panel.show(ctx, self.mode, &self.options)?;
+            self.fallback = None;
+            return Some(match result {
+                FileDialogResult::Selected(paths) => self.receive_native_result(Some(paths)),
+                FileDialogResult::Cancelled => FileDialogResult::Cancelled,
+            });
+        }
         if !self.native_pending {
             return None;
         }
         self.native_pending = false;
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("WEAVE_FILE_DIALOG").as_deref() == Some(std::ffi::OsStr::new("builtin"))
+        {
+            self.fallback = Some(linux::Panel::builtin(ctx, self.mode, &self.options));
+            ctx.request_repaint();
+            return None;
+        }
         let dialog = self.native_dialog();
         let paths = crate::native_file_panel::with_file_panel_menu(ctx, || match self.mode {
             FileDialogMode::Open { multiple: true } => dialog.pick_files(),
@@ -72,6 +95,13 @@ impl FileDialog {
             FileDialogMode::Folder => dialog.pick_folder().map(|path| vec![path]),
         });
         ctx.request_repaint();
+        #[cfg(target_os = "linux")]
+        if paths.is_none()
+            && let Some(panel) = linux::Panel::after_empty_result(ctx)
+        {
+            self.fallback = Some(panel);
+            return None;
+        }
         Some(self.receive_native_result(paths))
     }
 

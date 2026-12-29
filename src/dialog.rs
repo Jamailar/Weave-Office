@@ -1,5 +1,5 @@
 //! Shared surfaces and action hierarchy for application dialogs.
-//! File and folder panels remain owned by the operating system.
+//! Native file and folder panels are preferred when available.
 use eframe::egui::{self, Color32, Response, RichText, Stroke};
 
 #[derive(Clone, Copy)]

@@ -82,6 +82,34 @@ pub fn tr(text: &str) -> &str {
         "选择文件" => "Choose File",
         "保存文件" => "Save File",
         "选择文件夹" => "Choose Folder",
+        "主目录" => "Home Folder",
+        "上一级文件夹" => "Parent Folder",
+        "刷新" => "Refresh",
+        "没有可显示的项目" => "No items to show",
+        "无法列出文件" => "Could not list files",
+        "显示隐藏文件" => "Show hidden files",
+        "显示所有类型" => "All file types",
+        "已选 {count} 个文件" => "Files selected ({count})",
+        "文件名或完整路径" => "File name or full path",
+        "输入路径，留空选择当前文件夹" => {
+            "Enter a path or leave blank to use this folder"
+        }
+        "部分项目未列出，可输入完整路径" => {
+            "Some items are hidden. You can enter a full path."
+        }
+        "文件不存在或不可读" => "File is missing or unreadable",
+        "请输入文件名或路径" => "Enter a file name or path",
+        "找不到这个文件夹" => "Folder not found",
+        "请选择已有的文件夹并输入文件名" => {
+            "Choose an existing folder and enter a file name"
+        }
+        "请使用以下扩展名" => "Use one of these file extensions",
+        "保存目标必须是普通文件" => "Choose a regular file as the destination",
+        "替换已有文件？" => "Replace existing file?",
+        "目标文件已变化，请重新核对" => {
+            "The destination changed. Check the file and try again."
+        }
+        "替换" => "Replace",
         "打开文件" => "Open File",
         "无法打开文件" => "Could not open file",
         "办公文件" => "Office files",

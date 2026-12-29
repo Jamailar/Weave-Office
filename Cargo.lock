@@ -8092,6 +8092,7 @@ dependencies = [
  "wordcraft-fonts",
  "wordcraft-metafile",
  "wordcraft-ui-egui",
+ "zbus",
 ]
 
 [[package]]
