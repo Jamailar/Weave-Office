@@ -491,7 +491,17 @@ impl Editor {
                 .unwrap_or_else(|| "PDF".into());
             return Self::generated_pdf(&name, bytes, None);
         }
-        let mut editor = Self::create(kind, Some(copy), clipboard)?;
+        let limit = crate::recovery::MAX_COPY;
+        let mut editor = match kind {
+            DocumentKind::PlainText | DocumentKind::Markdown => Self::text_app(
+                weave_text_editor::TextApp::open_recovery(text_kind(kind), copy, limit)?,
+            ),
+            DocumentKind::RichText => Self::rich_app(
+                weave_rich_editor::RichApp::open_recovery(copy, limit)?,
+                clipboard,
+            ),
+            _ => Self::create(kind, Some(copy), clipboard)?,
+        };
         let origin_text = origin.and_then(Path::to_str).map(str::to_owned);
         match &mut editor {
             Self::Word(app) => app.session.path = origin.map(Path::to_path_buf),

@@ -3979,6 +3979,43 @@ mod tests {
     }
 
     #[test]
+    fn a_utf16_draft_that_outgrew_the_open_limit_is_still_recoverable() {
+        use std::io::Write;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("1.md");
+        let mut file = std::fs::File::create(&path).unwrap();
+        // 32 MiB of ASCII becomes just over 64 MiB including the UTF-16 BOM.
+        file.write_all(b"\xff\xfe").unwrap();
+        let block = b"a\0".repeat(32 * 1024);
+        let limit = weave_text_editor::file::MAX_BYTES;
+        for _ in 0..limit / block.len() {
+            file.write_all(&block).unwrap();
+        }
+        drop(file);
+        let mut host = Host::default();
+        let kind = DocumentKind::Markdown;
+        assert!(
+            weave_text_editor::TextApp::open(weave_text_editor::Kind::Markdown, &path).is_err()
+        );
+        let restored = host.restore(kind, "recovered", &path, None).unwrap();
+        assert!(host.dirty(restored));
+        assert!(host.path(restored).is_none());
+        let crate::editor::Editor::TextFile(app) = &host.documents[&restored].editor else {
+            panic!("expected a text draft");
+        };
+        assert_eq!(app.text().len(), limit / 2);
+        assert!(app.text().bytes().all(|b| b == b'a'));
+        // Never read past the budget of the recovery writer.
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(crate::recovery::MAX_COPY as u64 + 1)
+            .unwrap();
+        assert!(host.restore(kind, "too large", &path, None).is_err());
+    }
+
+    #[test]
     fn every_editor_s_recovery_copy_reopens() {
         let directory = tempfile::tempdir().unwrap();
         for kind in kinds() {

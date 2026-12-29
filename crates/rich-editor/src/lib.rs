@@ -113,6 +113,10 @@ impl RichApp {
         Self::open_with_bytes(path).map(|(editor, _)| editor)
     }
 
+    pub fn open_recovery(path: &Path, limit: usize) -> Result<Self, String> {
+        TextApp::open_recovery(TextKind::PlainText, path, limit).map(Self::with_source)
+    }
+
     /// Return the source bytes before decoding or normalizing line endings.
     pub fn open_with_bytes(path: &Path) -> Result<(Self, Vec<u8>), String> {
         let (source, bytes) = TextApp::open_with_bytes(TextKind::PlainText, path)?;

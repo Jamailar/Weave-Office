@@ -4,7 +4,7 @@ use std::path::Path;
 pub use weave_text_format::{
     Format, LineEnding, MAX_BYTES, TextEncoding, decode, encode, looks_like_text,
 };
-pub(crate) use weave_text_format::{MixedLines, decode_source, encode_with_lines};
+pub(crate) use weave_text_format::{MixedLines, decode_source_with_limit, encode_with_lines};
 
 /// Enforce the size limit before allocating and while reading. Skip special
 /// files such as pipes rather than waiting for a writer on the UI thread.

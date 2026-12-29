@@ -170,7 +170,16 @@ impl TextApp {
 
     /// A document read from `bytes`; `name` (a file name) picks the language.
     pub fn from_bytes(kind: Kind, name: &str, bytes: &[u8]) -> Result<Self, String> {
-        let (text, format, mixed) = file::decode_source(bytes)?;
+        Self::from_bounded_bytes(kind, name, bytes, file::MAX_BYTES)
+    }
+
+    fn from_bounded_bytes(
+        kind: Kind,
+        name: &str,
+        bytes: &[u8],
+        limit: usize,
+    ) -> Result<Self, String> {
+        let (text, format, mixed) = file::decode_source_with_limit(bytes, limit)?;
         let mut app = Self::new(kind);
         if kind == Kind::PlainText {
             app.language = Language::for_path(name);
@@ -202,13 +211,23 @@ impl TextApp {
     /// Return the exact input alongside the editor so a host can record the
     /// disk version without a second, potentially inconsistent read.
     pub fn open_with_bytes(kind: Kind, path: &Path) -> Result<(Self, Vec<u8>), String> {
-        let bytes = file::read_bounded(path, file::MAX_BYTES)
+        Self::read_document(kind, path, file::MAX_BYTES)
+    }
+
+    /// Only the recovery host supplies the larger budget used to write
+    /// snapshots. Ordinary opens retain the editor's input limit.
+    pub fn open_recovery(kind: Kind, path: &Path, limit: usize) -> Result<Self, String> {
+        Self::read_document(kind, path, limit).map(|(editor, _)| editor)
+    }
+
+    fn read_document(kind: Kind, path: &Path, limit: usize) -> Result<(Self, Vec<u8>), String> {
+        let bytes = file::read_bounded(path, limit)
             .map_err(|error| format!("无法打开 {}:{error}", path.display()))?;
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let mut app = Self::from_bytes(kind, &name, &bytes)?;
+        let mut app = Self::from_bounded_bytes(kind, &name, &bytes, limit)?;
         app.path = Some(path.to_path_buf());
         Ok((app, bytes))
     }

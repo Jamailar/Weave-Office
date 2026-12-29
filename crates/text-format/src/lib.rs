@@ -117,11 +117,20 @@ pub fn decode(bytes: &[u8]) -> Result<(String, Format), String> {
 /// Return a separator map for mixed sources. Use it with `encode_with_lines`
 /// when saving edits. Retain the original bytes for untouched legacy inputs.
 pub fn decode_source(bytes: &[u8]) -> Result<(String, Format, Option<MixedLines>), String> {
-    if bytes.len() > MAX_BYTES {
+    decode_source_with_limit(bytes, MAX_BYTES)
+}
+
+/// The recovery store has a separate byte budget. A draft may expand
+/// past the normal open limit after editing or switching to UTF-16.
+pub fn decode_source_with_limit(
+    bytes: &[u8],
+    limit: usize,
+) -> Result<(String, Format, Option<MixedLines>), String> {
+    if bytes.len() > limit {
         return Err(format!(
             "文件太大({} MB),文本编辑器最多打开 {} MB",
             bytes.len() / (1024 * 1024),
-            MAX_BYTES / (1024 * 1024)
+            limit / (1024 * 1024)
         ));
     }
     let (text, encoding, bom) = decode_raw(bytes)?;
