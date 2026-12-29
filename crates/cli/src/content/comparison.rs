@@ -19,6 +19,18 @@ pub struct Field {
 }
 
 impl Field {
+    fn grid_key(&self) -> Option<(usize, super::CellRef, bool)> {
+        match &self.location {
+            Location::Cell {
+                sheet,
+                cell,
+                formula,
+                ..
+            } => Some((*sheet, *cell, *formula)),
+            _ => None,
+        }
+    }
+
     /// Navigating from a comparison must never replace the inspected
     /// paragraph on the next keystroke. Validate the complete field but leave
     /// only a caret where free text is editable.
@@ -135,12 +147,8 @@ impl Fields {
     /// Left document order, followed by additions in right document order.
     /// A moved shape ID or block index is not part of a public path.
     pub fn compare(self, other: Self, limit: usize) -> Report {
-        let mut pending: HashMap<_, _> = other
-            .0
-            .iter()
-            .enumerate()
-            .map(|(i, item)| (item.location.address(), i))
-            .collect();
+        let grid = self.0.first().and_then(Field::grid_key).is_some()
+            && other.0.first().and_then(Field::grid_key).is_some();
         let mut right: Vec<_> = other.0.into_iter().map(Some).collect();
         let mut report = Report {
             total: 0,
@@ -155,11 +163,43 @@ impl Fields {
                 report.changes.push(Change { before, after });
             }
         };
-        for item in self.0 {
-            let after = pending
-                .remove(&item.location.address())
-                .and_then(|i| right[i].take());
-            record(Some(item), after);
+        if grid {
+            // Both workbooks visit populated cells in (sheet, row, column)
+            // order, including spill results. Leave skipped additions for the
+            // final pass. Never allocate a path or a hash entry per cell.
+            let mut cursor = 0;
+            for item in self.0 {
+                let key = item.grid_key();
+                let mut after = None;
+                while let Some(Some(next)) = right.get(cursor) {
+                    let next_key = next.grid_key();
+                    if next_key > key {
+                        break;
+                    }
+                    cursor += 1;
+                    if next_key == key {
+                        after = right[cursor - 1].take();
+                        break;
+                    }
+                }
+                record(Some(item), after);
+            }
+        } else if right.is_empty() {
+            for item in self.0 {
+                record(Some(item), None);
+            }
+        } else if !self.0.is_empty() {
+            let mut pending: HashMap<_, _> = right
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| Some((item.as_ref()?.location.address(), i)))
+                .collect();
+            for item in self.0 {
+                let after = pending
+                    .remove(&item.location.address())
+                    .and_then(|i| right[i].take());
+                record(Some(item), after);
+            }
         }
         for item in right.into_iter().flatten() {
             record(None, Some(item));

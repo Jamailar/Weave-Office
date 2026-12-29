@@ -116,6 +116,38 @@ fn compares_csv_as_typed_display_literal_fields_or_source_and_bounds_output() {
 }
 
 #[test]
+fn sparse_cell_additions_remain_in_their_own_order_after_changes_and_removals() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("a.csv"), ",same,,old\nabsent,,\nlast\n").unwrap();
+    fs::write(d.join("b.csv"), "first,same,mid,new\n,extra,\nlast,more\n").unwrap();
+    let result = ok(d, &["diff", "a.csv", "b.csv"]);
+    let path_and_op: Vec<_> = result["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["path"].as_str().unwrap(), c["op"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        path_and_op,
+        [
+            ("/sheet[1]/D1", "change"),
+            ("/sheet[1]/A2", "remove"),
+            ("/sheet[1]/A1", "add"),
+            ("/sheet[1]/C1", "add"),
+            ("/sheet[1]/B2", "add"),
+            ("/sheet[1]/B3", "add"),
+        ]
+    );
+    let limited = ok(d, &["diff", "a.csv", "b.csv", "--limit=3"]);
+    assert_eq!(limited["total"], 6);
+    assert_eq!(
+        limited["changes"].as_array().unwrap(),
+        &result["changes"].as_array().unwrap()[..3]
+    );
+}
+
+#[test]
 fn reports_word_cell_text_slide_notes_and_pdf_pages_at_their_document_paths() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();

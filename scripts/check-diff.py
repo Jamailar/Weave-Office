@@ -104,10 +104,12 @@ def check_csv(binary, rng, root):
     b, new = write("修改.csv", [rng.choices(values, k=5) for _ in range(10)])
     reply = invoke(binary, a, b, "--csv-as-text")
     expected = {
-        path: (old.get(path), new.get(path)) for path in old.keys() | new.keys()
+        path: (old.get(path), new.get(path)) for path in old | new
         if old.get(path) != new.get(path)
     }
     actual = {c["path"]: (c["before"], c["after"]) for c in reply["changes"]}
+    if list(actual) != list(expected):
+        raise ValueError("expected changes in original order, then additions in new sheet order")
     if actual != expected or len(expected) != reply["total"] or reply["equal"] != (old == new):
         raise ValueError(f"unmatched CSV cells: {actual.items() ^ expected.items()}")
     return len(actual)
