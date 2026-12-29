@@ -9,6 +9,33 @@ enum Decision {
     Replace,
 }
 
+/// Keep names such as `Makefile` and `.env` intact. Only a new untitled
+/// plain-text document needs the default .txt extension.
+fn suggested_name(
+    kind: DocumentKind,
+    title: &str,
+    existing: bool,
+    copy: bool,
+) -> (String, Option<&str>) {
+    let name = Path::new(title);
+    let ext = name
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|_| kind.can_save_to(name))
+        .or_else(|| (kind != DocumentKind::PlainText || !existing).then(|| extension(kind)));
+    let stem = name.file_stem().and_then(|s| s.to_str()).unwrap_or(title);
+    let mut file_name = if copy {
+        tr("{stem} - 副本").replace("{stem}", stem)
+    } else {
+        stem.to_owned()
+    };
+    if let Some(ext) = ext {
+        file_name.push('.');
+        file_name.push_str(ext);
+    }
+    (file_name, ext.filter(|_| kind != DocumentKind::PlainText))
+}
+
 impl WeaveApp {
     pub(super) fn save(&mut self, id: TabId, save_as: bool) -> Result<bool, String> {
         if !self.receive_sheet_transfers() {
@@ -24,21 +51,8 @@ impl WeaveApp {
 
     fn pick_save_path(&mut self, id: TabId, copy: bool) -> Result<(), String> {
         let tab = self.host.workspace.tab(id).ok_or("标签不存在")?;
-        let name = Path::new(&tab.title);
-        let ext = name
-            .extension()
-            .and_then(|e| e.to_str())
-            .filter(|_| tab.kind == DocumentKind::PlainText || tab.kind.can_save_to(name))
-            .unwrap_or(extension(tab.kind));
-        let stem = name
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&tab.title);
-        let file_name = if copy {
-            format!("{}.{ext}", tr("{stem} - 副本").replace("{stem}", stem))
-        } else {
-            format!("{stem}.{ext}")
-        };
+        let source = tab.path.as_deref().or(self.host.origin(id));
+        let (file_name, filter) = suggested_name(tab.kind, &tab.title, source.is_some(), copy);
         let options = FileDialogOptions {
             title: {
                 let title = tr(if copy { "另存副本" } else { "保存文件" });
@@ -54,16 +68,11 @@ impl WeaveApp {
                 }
             },
             file_name,
-            directory: tab
-                .path
-                .as_deref()
-                .or(self.host.origin(id))
-                .and_then(|path| path.parent().map(Path::to_path_buf)),
-            filters: if tab.kind == DocumentKind::PlainText {
-                Vec::new()
-            } else {
-                vec![(ext.to_uppercase(), vec![ext.into()])]
-            },
+            directory: source.and_then(|path| path.parent().map(Path::to_path_buf)),
+            filters: filter
+                .into_iter()
+                .map(|ext| (ext.to_uppercase(), vec![ext.into()]))
+                .collect(),
         };
         self.choose_file(FileDialogMode::Save, options, FilePurpose::Save(id));
         Ok(())
@@ -199,6 +208,76 @@ mod tests {
     use crate::app::tests::test_app;
     use std::fs;
     use weave_text_editor::edit::{Edit, Selection};
+
+    #[test]
+    fn save_suggestions_preserve_existing_plain_names_and_use_supported_extensions() {
+        use DocumentKind::*;
+        language::set_current(UiLanguage::ZhHans);
+        for name in [
+            "Makefile",
+            ".env",
+            ".gitignore",
+            "Dockerfile",
+            "说明",
+            "build.config.js",
+            "data.json",
+        ] {
+            assert_eq!(
+                suggested_name(PlainText, name, true, false),
+                (name.into(), None)
+            );
+        }
+        for (kind, name, existing, copy, expected, filter) in [
+            (PlainText, "Makefile", true, true, "Makefile - 副本", None),
+            (PlainText, ".env", true, true, ".env - 副本", None),
+            (
+                PlainText,
+                "未命名文本1",
+                false,
+                false,
+                "未命名文本1.txt",
+                None,
+            ),
+            (
+                PlainText,
+                "未命名文本2.json",
+                false,
+                false,
+                "未命名文本2.json",
+                None,
+            ),
+            (Text, "来函.DOCX", true, false, "来函.DOCX", Some("DOCX")),
+            (
+                Spreadsheet,
+                "part.2.csv",
+                true,
+                false,
+                "part.2.xlsx",
+                Some("xlsx"),
+            ),
+            (
+                Markdown,
+                "记录.mdx",
+                true,
+                true,
+                "记录 - 副本.mdx",
+                Some("mdx"),
+            ),
+            (
+                RichText,
+                "page.HTM",
+                true,
+                true,
+                "page - 副本.HTM",
+                Some("HTM"),
+            ),
+        ] {
+            assert_eq!(
+                suggested_name(kind, name, existing, copy),
+                (expected.into(), filter)
+            );
+        }
+    }
 
     fn draft(path: &Path) -> (WeaveApp, TabId) {
         fs::write(path, "original").unwrap();
