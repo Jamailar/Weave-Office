@@ -42,7 +42,7 @@ fn too_large() -> CliError {
     )
 }
 
-fn model(path: &Path) -> Option<Kind> {
+pub(super) fn model(path: &Path) -> Option<Kind> {
     match Kind::from_path(path).ok()? {
         Kind::Word
             if weave_workspace::DocumentKind::PlainText.can_save_to(path)

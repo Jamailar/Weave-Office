@@ -157,6 +157,14 @@ impl<'a> Target<'a> {
     }
 
     fn publish<T>(self, write: impl FnOnce(&Path) -> Result<T, CliError>) -> Result<T, CliError> {
+        self.publish_checked(write, || Ok(()))
+    }
+
+    fn publish_checked<T>(
+        self,
+        write: impl FnOnce(&Path) -> Result<T, CliError>,
+        check: impl FnOnce() -> Result<(), CliError>,
+    ) -> Result<T, CliError> {
         let path = self.requested;
         let name = path
             .file_name()
@@ -183,6 +191,7 @@ impl<'a> Target<'a> {
         }
         file.sync_all()?;
         drop(file);
+        check()?;
         // Encoding and syncing may take a while. Recheck as late as possible.
         if let Some(expected) = &self.original {
             let written = DiskVersion::read(staged)?;
@@ -378,6 +387,29 @@ fn published_paths(value: &mut Value, staged: &str, path: &str) {
 /// Atomically replace a file with bytes.
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
     target(path, true)?.publish(|staged| Ok(std::fs::write(staged, bytes)?))
+}
+
+/// Never offer --force for a merge. Validate the input revisions after
+/// syncing the staged result, then publish without replacing any file.
+pub(super) fn create_merged(
+    path: &Path,
+    bytes: &[u8],
+    dry_run: bool,
+    check: impl FnOnce() -> Result<(), CliError>,
+) -> Result<(), CliError> {
+    let result = target(path, false).and_then(|target| {
+        if dry_run {
+            return check();
+        }
+        target.publish_checked(|staged| Ok(std::fs::write(staged, bytes)?), check)
+    });
+    result.map_err(|error| {
+        if error.code == "exists" {
+            error.suggest("choose a new output file for the merged copy")
+        } else {
+            error
+        }
+    })
 }
 
 #[cfg(test)]

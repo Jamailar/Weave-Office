@@ -8,6 +8,7 @@ use super::*;
 mod delimited;
 mod diff;
 mod find;
+mod merge;
 mod word_tables;
 
 #[test]

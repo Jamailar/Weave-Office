@@ -12,6 +12,7 @@ pub mod engines;
 pub mod error;
 mod find;
 mod input;
+mod merge;
 pub mod save;
 pub mod suggest;
 pub mod view;
@@ -28,8 +29,8 @@ use error::CliError;
 
 /// The verbs the CLI answers. `weave-office <verb>` runs the CLI instead of the app.
 pub const VERBS: &[&str] = &[
-    "help", "create", "info", "view", "find", "diff", "get", "set", "add", "remove", "commands",
-    "run", "batch", "export",
+    "help", "create", "info", "view", "find", "diff", "merge", "get", "set", "add", "remove",
+    "commands", "run", "batch", "export",
 ];
 
 /// The guide for AI agents (`weave-office help agent`).
@@ -45,6 +46,7 @@ Reading
   view     <file> cells [path]          Populated cells only. Optional sheet or range path
   find     <file> <query>               Search literal text and print paths for get (help find)
   diff     <before> <after>             Compare source lines or text at document paths (help diff)
+  merge    <base> <local> <other>       Review a three-way text merge. --out creates a new file
   get      <file> <path>                One node: /body/p[3]  /Sheet1/A1:C5  /slide[2]/shape[1]  /page[4]
 
 Changing
@@ -68,13 +70,14 @@ Discovering
 Options
   --json          Answer in JSON: {\"ok\":true,\"data\":…} or {\"ok\":false,\"error\":{code,message,suggestion}}
   --out FILE      set/add/remove/run/batch: save to FILE instead of changing the original
+                  merge: write a conflict-free result to a new FILE only
   --dry-run       Run edits without saving. Check output paths and formats
   --csv-as-text   Read CSV or TSV fields as text, including long identifiers and leading zeros
   --match-case    find: distinguish uppercase and lowercase letters
   --whole-word    find: reject matches touching a letter, number or underscore
   --formulas      find/diff: inspect spreadsheet formulas instead of displayed cells
   --source        find/diff: read text, code or markup directly, including CSV
-  --limit N       find/diff: return up to N matches or changes (default 100, maximum 10000)
+  --limit N       find/diff/merge: return up to N matches or changes (default 100, maximum 10000)
   --keep-going    batch: run every command even after one fails (still writes nothing on failure)
   --save          run/batch: write the file even when the commands changed nothing
   --password PW   Open a password-protected file
@@ -498,6 +501,7 @@ impl Opts {
         }
         let edits = matches!(verb, "add" | "set" | "remove" | "run" | "batch");
         let diff = verb == "diff";
+        let merge = verb == "merge";
         if self.csv_as_text
             && (!(edits || diff || matches!(verb, "info" | "view" | "find" | "get" | "export"))
                 || !self
@@ -513,12 +517,16 @@ impl Opts {
         }
         let position = !matches!(self.position, edit::Position::End);
         for (used, valid, flag) in [
-            (self.out.is_some(), edits, "--out"),
+            (self.out.is_some(), edits || merge, "--out"),
             (self.match_case, verb == "find", "--match-case"),
             (self.whole_word, verb == "find", "--whole-word"),
             (self.formulas, diff || verb == "find", "--formulas"),
             (self.source, diff || verb == "find", "--source"),
-            (self.limit.is_some(), diff || verb == "find", "--limit"),
+            (
+                self.limit.is_some(),
+                diff || merge || verb == "find",
+                "--limit",
+            ),
             (self.save, edits, "--save"),
             (self.force, verb == "create", "--force"),
             (self.template.is_some(), verb == "create", "--template"),
@@ -533,7 +541,11 @@ impl Opts {
                 matches!(verb, "add" | "set" | "run"),
                 "--params",
             ),
-            (self.password.is_some(), verb != "create", "--password"),
+            (
+                self.password.is_some(),
+                verb != "create" && !merge,
+                "--password",
+            ),
         ] {
             if used && !valid {
                 return Err(CliError::usage(format!(
@@ -629,6 +641,7 @@ fn dispatch(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
         "view" => view_cmd(o),
         "find" => find::command(o),
         "diff" => diff::command(o),
+        "merge" => merge::command(o),
         "get" => {
             let mut doc = open(o, 1)?;
             let path = o.arg(2, "path (e.g. /body/p[1]; `weave-office help paths`)")?;
@@ -683,6 +696,7 @@ fn help(o: &Opts) -> Result<Reply, CliError> {
         Some("paths" | "path") => PATHS_HELP.to_string(),
         Some("find") => find::HELP.to_string(),
         Some("diff") => diff::HELP.to_string(),
+        Some("merge") => merge::HELP.to_string(),
         Some("props" | "properties" | "set" | "add") => edit::PROPS_HELP.to_string(),
         Some(verb) if VERBS.contains(&verb) => {
             let lines: Vec<&str> = USAGE

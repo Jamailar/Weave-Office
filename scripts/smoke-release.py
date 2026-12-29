@@ -179,6 +179,23 @@ def check(binary, folder):
     changes = run("diff", note.name, other.name)
     if not changes["equal"] or changes["byteEqual"] or note.read_bytes() != saved:
         raise ValueError(("Normalized and binary equality must be separate", changes))
+    base = folder / "初稿.md"
+    base.write_bytes("开头\n保留🐦\n".encode())
+    other.write_bytes(b"\xfe\xff" + "开头\n补充🐦\n".encode("utf-16-be"))
+    merged = folder / "合并.md"
+    inputs = [base.name, note.name, other.name]
+    reply = run("merge", *inputs, "--out", merged.name, "--limit=1")
+    expected = "已编辑\r\n补充🐦\r\n".encode()
+    if (not reply["written"] or not reply["truncated"] or reply["total"] != 2
+            or merged.read_bytes() != expected or note.read_bytes() != saved):
+        raise ValueError(("Merge truncated a change or lost a line ending", reply))
+    if run("merge", *inputs, "--out", merged.name, expect=1)["code"] != "exists":
+        raise ValueError("Merge failed to protect an existing copy")
+    other.write_bytes("冲突\n保留🐦\n".encode())
+    conflict = run("merge", *inputs, "--out", "conflict.md", expect=1)
+    if (conflict["code"] != "merge_conflict" or conflict["details"]["conflicts"] != 1
+            or (folder / "conflict.md").exists() or merged.read_bytes() != expected):
+        raise ValueError(("Merge wrote an unresolved conflict", conflict))
     marker = run("set", note.name, "/body/p[1]", "text=\ufeffABC", expect=1)
     if marker["code"] != "encoding" or note.read_bytes() != saved:
         raise ValueError("Saving a character that would become a BOM changed the original file")
@@ -274,7 +291,7 @@ def check(binary, folder):
     run("export", "Example.pdf", book.name, expect=1)
     if book.read_bytes() != before:
         raise ValueError("Failed export changed an existing workbook")
-    print("Passed XLSX, DOCX, UTF-16, PPTX, PDF, search, diff, JSON pipe, writer lock and rollback checks.")
+    print("Passed XLSX, DOCX, UTF-16, PPTX, PDF, search, diff, merge, JSON pipe, writer lock and rollback checks.")
 
 
 if __name__ == "__main__":
