@@ -24,6 +24,10 @@ WORKLOADS = {
         "ASCII / short repeated prefix", "ASCII / long repeated prefix",
         "ASCII / rare match", "ASCII / whole word rejected",
     ],
+    "folder": [
+        "results / first frame", "results / scroll", "folder / missing Latin",
+        "folder / missing CJK", "folder / two hits", "folder / 2000 rows",
+    ],
     "tabs": ["4", "36", "240"],
 }
 
@@ -60,6 +64,9 @@ def report(mode, samples, rounds, cpu):
     if mode == "tabs":
         metadata = dict(unit="us/frame", profile="test", screen=[1280, 860],
                         warmup_frames=12, frames=100)
+    elif mode == "folder":
+        metadata = dict(unit="us", example="folder_perf", screen=[1024, 720],
+                        visible_frames=6, scroll_frames=31, search_samples=9)
     else:
         metadata = dict(unit="us", example=f"{mode}_perf", inner_samples=9)
     return dict(mode=mode, cpu=cpu, **metadata, warmup_rounds=1, rounds=rounds,
