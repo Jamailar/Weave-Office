@@ -125,7 +125,7 @@ impl Geometry {
             band.bytes.end = range.end;
             return None;
         }
-        if range.contains(&band.view.caret)
+        if (range.start..=range.end).contains(&band.view.caret)
             || self.unit == 0.0
             || text.is_empty()
             || text.len() > MAX_COLUMNS

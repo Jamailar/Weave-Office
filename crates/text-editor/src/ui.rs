@@ -7,7 +7,7 @@ use crate::edit::{self, Selection};
 use crate::layout::{self, BOLD_FAMILY, MONO_FAMILY, Palette, Reveal, Style};
 use crate::markdown::{self, Decoration, Parsed};
 use crate::paragraphs::{Code, Viewport};
-use crate::syntax::{self, Language, Token};
+use crate::syntax::{self, Highlighting, Language};
 use crate::{Kind, TextApp, View};
 use egui::text::{CCursor, Galley};
 use egui::{
@@ -35,7 +35,7 @@ struct Target<'a> {
 pub struct Cache {
     language: &'static str,
     kind: Option<Kind>,
-    tokens: Vec<(Range<usize>, Token)>,
+    tokens: Highlighting,
     parsed: Option<Parsed>,
     layout: Option<Layout>,
     paragraphs: crate::paragraphs::Paragraphs,
@@ -142,27 +142,28 @@ impl Cache {
         if self.kind == Some(kind) && self.language == language.name && self.renders(text) {
             return;
         }
+        let previous = self.layout.take();
         self.kind = Some(kind);
-        self.layout = None;
         self.anchor = None;
         self.language = language.name;
-        self.tokens.clear();
         self.parsed = None;
         match kind {
-            Kind::Markdown => self.parsed = Some(markdown::parse(text)),
-            Kind::PlainText => {
-                if text.len() <= HIGHLIGHT_LIMIT {
-                    syntax::highlight(language, text, 0, &mut self.tokens);
-                    self.tokens.sort_by_key(|(range, _)| range.start);
-                }
+            Kind::Markdown => {
+                self.tokens.clear();
+                self.parsed = Some(markdown::parse(text));
             }
+            Kind::PlainText if text.len() <= HIGHLIGHT_LIMIT => {
+                self.tokens
+                    .reset(language, text, previous.as_ref().map(|l| l.galley.text()))
+            }
+            Kind::PlainText => self.tokens.clear(),
         }
     }
 
     pub(super) fn release_layout(&mut self) {
-        self.layout = None;
-        self.anchor = None;
-        self.paragraphs = Default::default();
+        // An inactive tab has no galley to validate cached byte ranges
+        // against. Release potentially large token and Markdown vectors too.
+        *self = Self::default();
     }
 
     fn layout(
@@ -197,14 +198,14 @@ impl Cache {
         } else if let Some(view) = target.viewport {
             code = Some(Code {
                 view,
-                tokens: &self.tokens,
+                tokens: &mut self.tokens,
                 style: &style,
             });
             // Preserve the full source for TextEdit. Apply syntax colors
             // while building each paragraph that actually needs glyphs.
             layout::code_job(text, &[], &style)
         } else {
-            layout::code_job(text, &self.tokens, &style)
+            layout::code_job(text, self.tokens.through(text, text.len()), &style)
         };
         let galley = self.paragraphs.layout(ui, job, code);
         let mut offset = 0;
@@ -2334,6 +2335,9 @@ mod tests {
         assert_eq!(app.cache.layout.as_ref().unwrap().tables.len(), 1);
         app.hosted_deactivate(&ctx).unwrap();
         assert!(app.cache.layout.is_none());
+        assert!(app.cache.parsed.is_none());
+        draw(&mut app, 500.0);
+        assert_eq!(app.cache.layout.as_ref().unwrap().tables.len(), 1);
     }
 
     #[test]

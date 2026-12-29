@@ -6,7 +6,7 @@
 mod window;
 
 use crate::layout::{self, Style};
-use crate::syntax::Token;
+use crate::syntax::Highlighting;
 use egui::epaint::text::TextDirection;
 use egui::text::{Galley, LayoutJob};
 use std::ops::Range;
@@ -16,7 +16,7 @@ use window::{Band, Geometry};
 
 pub(super) struct Code<'a> {
     pub view: Viewport,
-    pub tokens: &'a [(Range<usize>, Token)],
+    pub tokens: &'a mut Highlighting,
     pub style: &'a Style,
 }
 
@@ -55,21 +55,25 @@ impl Paragraphs {
         &mut self,
         ui: &egui::Ui,
         mut job: LayoutJob,
-        code: Option<Code<'_>>,
+        mut code: Option<Code<'_>>,
     ) -> Arc<Galley> {
         self.band = code.as_ref().map(|c| Band::new(c.view));
         if !job.text.contains('\n') {
             self.rows.clear();
             if let Some(code) = code {
-                job = layout::code_job(&job.text, code.tokens, code.style);
+                let tokens = code.tokens.through(&job.text, job.text.len());
+                job = layout::code_job(&job.text, tokens, code.style);
             }
             return ui.fonts_mut(|fonts| fonts.layout_job(job));
         }
         // These jobs come from code_job and markdown_job. Match egui's
         // rounding so a fractional window width still hits the same cache.
         job.wrap.max_width = job.wrap.max_width.round();
+        // Keep a trailing empty line separate in windowed code. This lets
+        // the final nonempty line share geometry without lexing to EOF.
+        let trailing = code.is_some() && job.text.ends_with('\n');
         let count = memchr::memchr_iter(b'\n', job.text.as_bytes()).count()
-            + usize::from(!job.text.ends_with('\n'));
+            + usize::from(!job.text.ends_with('\n') || trailing);
         let previous = std::mem::replace(&mut self.rows, Vec::with_capacity(count));
         let mut start = 0;
         let mut section = 0;
@@ -80,11 +84,12 @@ impl Paragraphs {
                 .band
                 .as_ref()
                 .map(|_| Geometry::new(fonts, job.sections[0].format.font_id.clone()));
-            for (i, raw) in job.text.split_inclusive('\n').enumerate() {
+            let parts = job.text.split_inclusive('\n').chain(trailing.then_some(""));
+            for (i, raw) in parts.enumerate() {
                 // Galley::concat restores the newline between paragraphs.
                 // A final trailing newline belongs to the last paragraph.
                 let next = start + raw.len();
-                let end = next - usize::from(next < job.text.len());
+                let end = next - usize::from(i + 1 < count);
                 let text = &job.text[start..end];
                 let mut direction = TextDirection::default();
                 // Directionless lines (numbers, punctuation, blank lines)
@@ -101,7 +106,6 @@ impl Paragraphs {
                 }
                 if !rtl
                     && i != 0
-                    && next < job.text.len()
                     && let Some(geom) = &mut geometry
                     && let Some(band) = &mut self.band
                     && let Some(row) =
@@ -112,8 +116,13 @@ impl Paragraphs {
                     start = next;
                     continue;
                 }
-                let mut paragraph = if let Some(code) = &code {
-                    let mut fragment = layout::code_fragment(text, start, code.tokens, code.style);
+                let mut paragraph = if let Some(code) = &mut code {
+                    let tokens = if text.is_empty() {
+                        &[][..]
+                    } else {
+                        code.tokens.through(&job.text, end)
+                    };
+                    let mut fragment = layout::code_fragment(text, start, tokens, code.style);
                     fragment.wrap = job.wrap.clone();
                     fragment
                 } else {

@@ -35,6 +35,8 @@ fn scrolling_matches_full_geometry_and_paints_exact_visible_glyphs() {
         ctx.set_pixels_per_point(scale);
         ctx.run_ui(Default::default(), |ui| {
             let mut cache = Paragraphs::default();
+            let mut highlighting = Highlighting::default();
+            highlighting.reset(Language::for_path("test.rs"), &text, None);
             for width in [f32::INFINITY, 255.75, 153.2] {
                 let style = Style {
                     palette: Palette::new(false, Color32::BLACK),
@@ -57,7 +59,7 @@ fn scrolling_matches_full_geometry_and_paints_exact_visible_glyphs() {
                         job,
                         Some(Code {
                             view,
-                            tokens: &tokens,
+                            tokens: &mut highlighting,
                             style: &style,
                         }),
                     );
