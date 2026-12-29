@@ -157,6 +157,13 @@ def check(binary, folder):
         raise ValueError("Oversized TSV export created a file or reported the wrong error")
     find_one(sparse, "最后", "/sheet[1]/XFD1048576", "text")
     find_one(sparse, "=A1+2", "/sheet[1]/C1", "formula", "--formulas")
+    run("set", sparse, "/Sheet1/C1", "value==A1+3", "--out", "Revised.xlsx")
+    changes = run("diff", sparse, "Revised.xlsx", "--formulas")
+    if changes["changes"] != [{
+        "path": "/sheet[1]/C1", "field": "formula", "op": "change",
+        "before": "=A1+2", "after": "=A1+3",
+    }]:
+        raise ValueError(("Unexpected formula changes", changes))
 
     note = folder / "用户笔记.txt"
     note.write_bytes("开头\r\n保留🐦\r\n".encode("utf-8"))
@@ -167,6 +174,11 @@ def check(binary, folder):
     hit = find_one(note.name, "🐦", "/", "source", "--source")
     if (hit["line"], hit["column"], hit["startByte"]) != (2, 3, len("已编辑\r\n保留".encode())):
         raise ValueError(("Incorrect Unicode offset", hit))
+    other = folder / "副本.md"
+    other.write_bytes(b"\xfe\xff" + "已编辑\n保留🐦\n".encode("utf-16-be"))
+    changes = run("diff", note.name, other.name)
+    if not changes["equal"] or changes["byteEqual"] or note.read_bytes() != saved:
+        raise ValueError(("Normalized and binary equality must be separate", changes))
     marker = run("set", note.name, "/body/p[1]", "text=\ufeffABC", expect=1)
     if marker["code"] != "encoding" or note.read_bytes() != saved:
         raise ValueError("Saving a character that would become a BOM changed the original file")

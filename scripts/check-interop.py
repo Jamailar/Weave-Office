@@ -26,7 +26,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Pt
 from openpyxl import Workbook, load_workbook
 from openpyxl.comments import Comment
-from openpyxl.styles import Font, PatternFill
+from openpyxl.styles import Font, PatternFill, Protection
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.table import Table
 from pptx import Presentation
@@ -325,6 +325,33 @@ class Documents(unittest.TestCase):
         ])
         self.assertEqual(path.read_bytes(), before)
 
+    def test_diff_omits_hidden_sheets_and_protected_formula_text(self):
+        files = []
+        for name, secret in (("old", "RZ-0815"), ("new", "ZX-2016")):
+            path = self.folder / f"{name}.xlsx"
+            book = Workbook()
+            sheet = book.active
+            sheet["A1"] = f'=LEN("{secret}")'
+            sheet["A1"].protection = Protection(locked=True, hidden=True)
+            sheet["B1"] = f"={len(files) + 1}+2"
+            sheet.protection.sheet = True
+            archive = book.create_sheet("Archive")
+            archive.sheet_state = "hidden"
+            archive["A1"] = secret
+            archive["B2"] = f'=LEN("{secret}")'
+            book.save(path)
+            files.append(path)
+        before = [(p.read_bytes(), p.stat().st_mtime_ns) for p in files]
+        reply = self.cli("diff", *files, "--formulas")
+        self.assertEqual(reply["changes"], [{
+            "path": "/sheet[1]/B1", "field": "formula", "op": "change",
+            "before": "=1+2", "after": "=2+2",
+        }])
+        for result in [reply, self.cli("diff", *files)]:
+            for secret in ("RZ-0815", "ZX-2016", "/sheet[2]"):
+                self.assertNotIn(secret, json.dumps(result))
+        self.assertEqual(before, [(p.read_bytes(), p.stat().st_mtime_ns) for p in files])
+
     def test_pdf_search_respects_copy_permission(self):
         path = self.folder / "复制权限.pdf"
         for allow in [False, True]:
@@ -344,6 +371,12 @@ class Documents(unittest.TestCase):
                 else:
                     self.assertEqual(reply["code"], "permission_denied")
                     self.assertNotIn("RZ-0815", json.dumps(reply))
+                diff = self.cli("diff", path, path, "--password", "reader", success=allow)
+                if allow:
+                    self.assertTrue(diff["equal"])
+                else:
+                    self.assertEqual(diff["code"], "permission_denied")
+                self.assertNotIn("RZ-0815", json.dumps(diff))
                 for mode in ("text", "outline"):
                     page = self.cli("view", path, mode, "--password", "reader", success=allow)
                     self.assertEqual("RZ-0815" in json.dumps(page), allow)
