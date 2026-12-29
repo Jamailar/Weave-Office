@@ -1029,28 +1029,29 @@ impl TextApp {
 
     fn replace_all(&mut self) -> Result<usize, String> {
         self.refresh_matches();
-        if self.find.matches.is_empty() {
+        let Some(bounds) = self.find.matches.span() else {
             return Ok(0);
-        }
-        let bounds = self.search_bounds();
-        let mut out = String::with_capacity(bounds.len());
-        let mut at = bounds.start;
-        let mut count = 0;
+        };
         let limit = file::MAX_BYTES.max(self.text.len()) - (self.text.len() - bounds.len());
-        for m in self.find.matches.iter_from(0) {
-            let unchanged = &self.text[at..m.start];
-            if out.len() + unchanged.len() + self.find.replacement.len() > limit {
-                return Err(self.tr("替换结果过大，未修改文档").into());
-            }
-            out.push_str(unchanged);
-            out.push_str(&self.find.replacement);
-            count += 1;
-            at = m.end;
-        }
-        if out.len() + (bounds.end - at) > limit {
+        let count = self.find.matches.len();
+        let replacements = self.find.replacement.len().saturating_mul(count);
+        if replacements > limit {
             return Err(self.tr("替换结果过大，未修改文档").into());
         }
-        out.push_str(&self.text[at..bounds.end]);
+        let mut out = String::with_capacity(bounds.len().max(replacements));
+        let mut at = bounds.start;
+        let mut remaining = limit - replacements;
+        for m in self.find.matches.iter_from(0) {
+            let unchanged = &self.text[at..m.start];
+            if unchanged.len() > remaining {
+                return Err(self.tr("替换结果过大，未修改文档").into());
+            }
+            remaining -= unchanged.len();
+            out.push_str(unchanged);
+            out.push_str(&self.find.replacement);
+            at = m.end;
+        }
+        debug_assert_eq!(at, bounds.end);
         self.apply(Edit {
             selection: Selection::caret(bounds.start),
             range: bounds,
@@ -1637,6 +1638,36 @@ mod tests {
         app.clear_find_scope();
         app.refresh_matches();
         assert_eq!(app.find.matches.len(), 2);
+    }
+
+    #[test]
+    fn replace_all_limits_history_to_the_changed_span_and_keeps_the_outer_lines() {
+        let before = "head\r\n".repeat(10_000);
+        let after = "tail\n".repeat(10_000);
+        let source = format!("{before}a猫 left\r猫二\n{after}");
+        let mut app = TextApp::from_bytes(Kind::PlainText, "a.txt", source.as_bytes()).unwrap();
+        let start = app.text().find('猫').unwrap();
+        app.find.query = "猫".into();
+        app.find.replacement = "🐬".into();
+        assert_eq!(app.replace_all().unwrap(), 2);
+        assert_eq!(app.selection().range(), start..start);
+        assert_eq!(app.bytes().unwrap(), source.replace('猫', "🐬").as_bytes());
+        assert!(app.undo(false));
+        assert_eq!(app.selection().head, start + "猫 left\n猫".len());
+        assert_eq!(app.bytes().unwrap(), source.as_bytes());
+        assert!(!app.dirty());
+    }
+
+    #[test]
+    fn oversized_replacement_keeps_the_document_and_undo_stack_intact() {
+        let source = "a".repeat(65_537);
+        let mut app = TextApp::from_bytes(Kind::PlainText, "a.txt", source.as_bytes()).unwrap();
+        app.find.query = "a".into();
+        app.find.replacement = "b".repeat(1024);
+        assert!(app.replace_all().is_err());
+        assert_eq!(app.text(), source);
+        assert!(!app.dirty());
+        assert_eq!(app.undo_redo_available(), (false, false));
     }
 
     #[test]

@@ -134,6 +134,14 @@ impl Matches {
         self.len() == 0
     }
 
+    /// Smallest contiguous range containing every match. Use this as one
+    /// history entry without copying untouched lines at either end.
+    pub fn span(&self) -> Option<Range<usize>> {
+        let first = self.get(0)?;
+        let last = self.get(self.len() - 1)?;
+        Some(first.start..last.end)
+    }
+
     /// First match starting at or after the given caret.
     pub fn starting_at_or_after(&self, byte: usize) -> usize {
         let byte = byte.saturating_sub(self.origin);
