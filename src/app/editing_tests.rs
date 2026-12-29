@@ -624,6 +624,33 @@ fn wait_for_label(r: &mut Running, part: &str) {
 }
 
 #[test]
+fn blocked_editor_keeps_the_cached_galley_and_rejects_interaction() {
+    let ctx = egui::Context::default();
+    let mut expected = None;
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let text = ui.painter().layout_no_wrap(
+            "原稿".into(),
+            egui::FontId::proportional(15.0),
+            Color32::BLACK,
+        );
+        expected = Some(text.clone());
+        editor_surface(ui, true, |ui| {
+            assert!(!ui.is_enabled());
+            assert!(!ui.button("修改").enabled());
+            ui.painter()
+                .galley(egui::pos2(8.0, 80.0), text, Color32::BLACK);
+        });
+        assert!(ui.is_enabled());
+    });
+    output.textures_delta.clear();
+    assert!(output.shapes.iter().any(|shape| {
+        matches!(&shape.shape, egui::Shape::Text(text) if std::sync::Arc::ptr_eq(
+            &text.galley, expected.as_ref().unwrap()
+        ))
+    }));
+}
+
+#[test]
 fn using_one_change_can_be_cancelled_then_accepted_and_undone_once() {
     use crate::editor::Editor;
     use weave_text_editor::edit::{Edit, Selection};

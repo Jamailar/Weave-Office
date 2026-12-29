@@ -1914,7 +1914,7 @@ impl eframe::App for WeaveApp {
         let blocked = self.host_dialog_open();
         self.remember_dialog_focus(&ctx);
         let mut row_commands = Vec::new();
-        ui.add_enabled_ui(!self.blocking_dialog_open(), |ui| {
+        editor_surface(ui, self.blocking_dialog_open(), |ui| {
             if self.panes.is_split() {
                 row_commands = self.show_split(ui, blocked);
             } else if self.mounted != self.host.workspace.active() {
@@ -2064,6 +2064,21 @@ fn quiet_editor_input(ctx: &egui::Context, draw: impl FnOnce()) {
     draw();
     ctx.input_mut(|input| *input = original);
 }
+
+// The dialog already dims the entire window with a single backdrop. Keep
+// widgets disabled, but avoid applying an additional alpha to every shape.
+// In particular, tinting a shared text galley clones and recolors *all* of
+// its rows, including those well outside the document viewport.
+fn editor_surface(ui: &mut egui::Ui, blocked: bool, draw: impl FnOnce(&mut egui::Ui)) {
+    let opacity = ui.opacity();
+    ui.add_enabled_ui(!blocked, |ui| {
+        if blocked {
+            ui.set_opacity(opacity);
+        }
+        draw(ui);
+    });
+}
+
 fn frozen_editor_input(ctx: &egui::Context, draw: impl FnOnce()) {
     let options = ctx.options(|o| o.input_options);
     let original = ctx.input_mut(|input| {
