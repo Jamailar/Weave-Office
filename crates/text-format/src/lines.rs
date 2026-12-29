@@ -104,6 +104,21 @@ pub(super) fn inspect(text: &str) -> (LineEnding, Option<MixedLines>) {
 }
 
 impl MixedLines {
+    pub(crate) fn separators(&self) -> &[LineEnding] {
+        &self.breaks
+    }
+
+    pub(crate) fn from_separators(breaks: Vec<LineEnding>) -> Self {
+        let mut counts = [0; 3];
+        for &style in &breaks {
+            counts[style as usize] += 1;
+        }
+        Self {
+            counts,
+            breaks: Arc::new(breaks),
+        }
+    }
+
     fn splice(&mut self, range: Range<usize>, inserted: impl Iterator<Item = LineEnding>) {
         for &style in &self.breaks[range.clone()] {
             self.counts[style as usize] -= 1;
@@ -185,14 +200,7 @@ impl MixedLines {
             .unwrap_or(LineEnding::Lf);
         breaks.resize(count - suffix, fill);
         breaks.extend_from_slice(&old[old.len() - suffix..]);
-        let mut counts = [0; 3];
-        for &style in &breaks {
-            counts[style as usize] += 1;
-        }
-        Self {
-            counts,
-            breaks: Arc::new(breaks),
-        }
+        Self::from_separators(breaks)
     }
 
     /// A shortened file may no longer need a per-line map.

@@ -145,6 +145,19 @@ impl RichApp {
         self.source.text()
     }
 
+    pub fn saved_text(&self) -> &str {
+        self.source.saved_text()
+    }
+
+    /// Start in source view so the full merged markup is available to inspect.
+    pub fn merged_copy(&self, plan: &weave_text_editor::file::merge::Plan) -> Option<Self> {
+        let mut copy = Self::with_source(self.source.merged_copy(plan)?);
+        copy.view = View::Source;
+        copy.zh = self.zh;
+        copy.canvas = self.canvas;
+        Some(copy)
+    }
+
     /// A workspace search returns offsets in the original HTML, including
     /// markup that may have no visible counterpart in the design view.
     pub fn reveal_source_match(&mut self, range: std::ops::Range<usize>) {

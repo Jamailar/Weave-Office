@@ -2,7 +2,7 @@
 use std::path::Path;
 
 pub use weave_text_format::{
-    Format, LineEnding, MAX_BYTES, TextEncoding, decode, diff, encode, looks_like_text,
+    Format, LineEnding, MAX_BYTES, TextEncoding, decode, diff, encode, looks_like_text, merge,
 };
 pub(crate) use weave_text_format::{MixedLines, decode_source_with_limit, encode_with_lines};
 

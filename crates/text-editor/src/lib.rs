@@ -245,6 +245,39 @@ impl TextApp {
         &self.text
     }
 
+    /// The last successfully opened or saved source, before any live edits.
+    pub fn saved_text(&self) -> &str {
+        &self.saved.text
+    }
+
+    /// A new unsaved editor, with no file path, shared UI state or undo
+    /// history. The original buffer and its save point remain independent.
+    pub fn merged_copy(&self, plan: &file::merge::Plan) -> Option<Self> {
+        if !plan.matches(&self.saved.text, &self.text) {
+            return None;
+        }
+        let format = self.format();
+        let (text, mixed) = plan.resolve(self.mixed_lines(), format.line_ending)?;
+        let mut copy = Self::new(self.kind);
+        copy.language = self.language;
+        copy.wrap = self.wrap;
+        copy.indent = self.indent.clone();
+        copy.view = self.view;
+        copy.zh = self.zh;
+        copy.format = format;
+        copy.history.track(mixed.clone(), format.line_ending);
+        copy.history.mark_saved();
+        copy.saved = Saved {
+            text: text.clone(),
+            format,
+            mixed,
+            restored: true,
+            ..Default::default()
+        };
+        copy.text = text;
+        Some(copy)
+    }
+
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }

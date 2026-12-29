@@ -5,6 +5,7 @@
 
 pub mod diff;
 mod lines;
+pub mod merge;
 pub mod search;
 pub use lines::{LineChange, MixedLines, restore_line_endings};
 
