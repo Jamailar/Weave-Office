@@ -85,7 +85,11 @@ pub(super) fn command(o: &Opts) -> Result<Reply, CliError> {
         Reply::text(Value::Null, output)
     };
     if truncated {
-        reply = reply.note(format!("showing the first {limit} matches"));
+        reply = reply.note(if limit == 1 {
+            "showing the first match".into()
+        } else {
+            format!("showing the first {limit} matches")
+        });
     }
     Ok(reply)
 }

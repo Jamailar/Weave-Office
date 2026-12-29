@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use std::{fmt::Write, path::Path};
 use weave_text_format::diff::{MAX_BYTES, compare, lines};
 
+const PREVIEW_CHARS: usize = 240;
+
 pub(super) const HELP: &str = "\
 weave-office diff <before> <after> [--limit N] [--json]
   Compare two text files or two Office files of the same kind. Read only.
@@ -115,25 +117,41 @@ fn sources(o: &Opts, before: &Path, after: &Path, limit: usize) -> Result<Value,
     let left = lines(&left).ok_or_else(too_large)?;
     let right = lines(&right).ok_or_else(too_large)?;
     let ranges = compare(&left, &right);
+    // Text mode prints a bounded excerpt. Keep one extra scalar to decide
+    // whether to add an ellipsis, even for a multi-megabyte change.
+    let content = |lines: &[&str]| {
+        Value::String(if o.json {
+            lines.concat()
+        } else {
+            lines
+                .iter()
+                .flat_map(|line| line.chars())
+                .take(PREVIEW_CHARS + 1)
+                .collect()
+        })
+    };
     let changes: Vec<_> = ranges
         .iter()
         .take(limit)
         .map(|range| {
-            json!({
+            let mut item = json!({
                 "op": operation(range.local.is_empty(), range.disk.is_empty()),
                 "beforeLine": range.local.start + 1,
                 "beforeLines": range.local.len(),
-                "before": left[range.local.clone()].concat(),
                 "afterLine": range.disk.start + 1,
                 "afterLines": range.disk.len(),
-                "after": right[range.disk.clone()].concat(),
-            })
+            });
+            item["before"] = content(&left[range.local.clone()]);
+            item["after"] = content(&right[range.disk.clone()]);
+            item
         })
         .collect();
-    Ok(json!({
-        "kind": "source", "mode": "lines", "total": ranges.len(), "changes": changes,
+    let mut report = json!({
+        "kind": "source", "mode": "lines", "total": ranges.len(),
         "byteEqual": a == b, "beforeFormat": before_format, "afterFormat": after_format,
-    }))
+    });
+    report["changes"] = Value::Array(changes);
+    Ok(report)
 }
 
 fn collect(o: &Opts, at: usize) -> Result<Fields, CliError> {
@@ -173,17 +191,21 @@ fn fields(o: &Opts, kind: Kind, limit: usize) -> Result<Value, CliError> {
         .into_iter()
         .map(|c| {
             let (path, field) = c.location().address();
-            json!({
+            let mut item = json!({
                 "op": operation(c.before.is_none(), c.after.is_none()),
-                "path": path, "field": field, "before": c.before.map(|f| f.text),
-                "after": c.after.map(|f| f.text),
-            })
+                "path": path, "field": field,
+            });
+            item["before"] = c.before.map_or(Value::Null, |f| Value::String(f.text));
+            item["after"] = c.after.map_or(Value::Null, |f| Value::String(f.text));
+            item
         })
         .collect();
-    Ok(json!({
+    let mut data = json!({
         "kind": kind.name(), "mode": if o.formulas { "formulas" } else { "fields" },
-        "total": report.total, "changes": changes,
-    }))
+        "total": report.total,
+    });
+    data["changes"] = Value::Array(changes);
+    Ok(data)
 }
 
 fn describe(data: &Value) -> String {
@@ -192,7 +214,12 @@ fn describe(data: &Value) -> String {
         Some("formulas") => "visible formulas",
         _ => "text fields at document paths",
     };
-    let mut out = format!("{} changes in {basis}", data["total"]);
+    let noun = if data["total"] == 1 {
+        "change"
+    } else {
+        "changes"
+    };
+    let mut out = format!("{} {noun} in {basis}", data["total"]);
     if data["truncated"] == true {
         let _ = write!(out, " (showing {})", data["count"]);
     }
@@ -209,13 +236,16 @@ fn describe(data: &Value) -> String {
                 entry["beforeLine"], entry["beforeLines"], entry["afterLine"], entry["afterLines"]
             );
         }
-        for (marker, key) in [("\n- ", "before"), ("\n+ ", "after")] {
+        for (marker, key, lines) in [
+            ("\n- ", "before", "beforeLines"),
+            ("\n+ ", "after", "afterLines"),
+        ] {
             if let Some(value) = entry[key].as_str() {
-                if entry[format!("{key}Lines")] == 0 {
+                if entry[lines] == 0 {
                     continue;
                 }
                 out.push_str(marker);
-                if let Some((end, _)) = value.char_indices().nth(240) {
+                if let Some((end, _)) = value.char_indices().nth(PREVIEW_CHARS) {
                     find::write_preview(&mut out, &value[..end]);
                     out.push('…');
                 } else {

@@ -253,3 +253,32 @@ fn diff_output_escapes_control_codes_and_shows_byte_only_differences() {
     let out = run(&args, &mut std::io::empty());
     assert!(out.stdout.contains("Source bytes differ"));
 }
+
+#[test]
+fn only_the_terminal_preview_clips_large_source_replacements() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let left = "猫".repeat(240);
+    let right = "🐱".repeat(30000);
+    fs::write(d.join("before.txt"), &left).unwrap();
+    fs::write(d.join("after.txt"), &right).unwrap();
+    let out = run(
+        &[
+            "diff".to_owned(),
+            d.join("before.txt").display().to_string(),
+            d.join("after.txt").display().to_string(),
+        ],
+        &mut std::io::empty(),
+    );
+    assert_eq!(out.code, 0);
+    assert_eq!(
+        out.stdout,
+        format!(
+            "1 change in normalized source lines\n@@ -1,1 +1,1 @@\n- {left}\n+ {}…\n",
+            "🐱".repeat(240)
+        )
+    );
+    let data = ok(d, &["diff", "before.txt", "after.txt"]);
+    assert_eq!(data["changes"][0]["before"], left);
+    assert_eq!(data["changes"][0]["after"], right);
+}
