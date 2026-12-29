@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare editor_perf or tab_bar_benchmark builds and verify their raw samples."""
+"""Compare editor, search or tab bar builds and verify their raw samples."""
 
 import argparse
 import json
@@ -17,6 +17,12 @@ WORKLOADS = {
         "clean tab / dirty check", "toggle word wrap / 24k lines", "append + undo / 24k lines",
         "edit + idle / 1500 distinct lines", "redraw / 3000 lines of code",
         "redraw / 2000 task boxes", "redraw / 1000 table rows", "redraw / 2000 headings + outline",
+    ],
+    "search": [
+        "mixed / missing Latin", "mixed / missing CJK", "mixed / CJK hit",
+        "mixed / word boundary", "mixed / expanded case", "ASCII / common letter",
+        "ASCII / short repeated prefix", "ASCII / long repeated prefix",
+        "ASCII / rare match", "ASCII / whole word rejected",
     ],
     "tabs": ["4", "36", "240"],
 }
@@ -55,7 +61,7 @@ def report(mode, samples, rounds, cpu):
         metadata = dict(unit="us/frame", profile="test", screen=[1280, 860],
                         warmup_frames=12, frames=100)
     else:
-        metadata = dict(unit="us", example="editor_perf", inner_samples=9)
+        metadata = dict(unit="us", example=f"{mode}_perf", inner_samples=9)
     return dict(mode=mode, cpu=cpu, **metadata, warmup_rounds=1, rounds=rounds,
                 order=["before", "after"], summary=summary, samples=samples)
 
