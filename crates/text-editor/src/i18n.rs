@@ -137,8 +137,11 @@ pub fn tr(zh: bool, text: &str) -> &str {
         "重试" => "Retry",
         "按回车搜索" => "Press Enter to search",
         "没有结果" => "No results",
-        "{files} 个文件中有 {hits} 处结果" => "{hits} results in {files} files",
-        "结果过多，只显示前 2000 处" => "Too many results; showing the first 2000",
+        "{files} 个文件中有 {hits} 行匹配" => "{hits} matching lines in {files} files",
+        "只显示前 2000 个匹配行" => "Showing the first 2000 matching lines",
+        "目录超过 5000 项，只搜索已列出的文件" => {
+            "Over 5000 entries. Searched only the listed files."
+        }
         "文件夹里的笔记还没有 #标签" => "No #tags in this folder's notes yet",
         "还没有笔记链接到这里" => "No notes link here yet",
         "未知侧栏" => "Unknown sidebar pane",

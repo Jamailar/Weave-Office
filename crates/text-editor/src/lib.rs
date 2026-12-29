@@ -875,8 +875,9 @@ impl TextApp {
                 if let Some(query) = params.get("query").and_then(Value::as_str) {
                     sidebar::set_query(self, query.to_owned());
                 } else if !selection.is_empty()
-                    && let Some(selected) =
-                        text.get(selection.range()).filter(|t| !t.contains('\n'))
+                    && let Some(selected) = text
+                        .get(selection.range())
+                        .filter(|t| t.len() <= 4096 && !t.contains('\n'))
                 {
                     sidebar::set_query(self, selected.to_owned());
                 }

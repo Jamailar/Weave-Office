@@ -2297,6 +2297,69 @@ mod tests {
     }
 
     #[test]
+    fn folder_result_in_the_current_tab_stays_selected_after_pointer_release() {
+        use crate::sidebar::{self, Pane};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        let input = "start\n工单 Needle end\n";
+        std::fs::write(&path, input).unwrap();
+        let mut app = TextApp::open(Kind::PlainText, &path).unwrap();
+        let ctx = egui::Context::default();
+        let draw = |app: &mut TextApp, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(780., 450.))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                app.bind_context(ui.ctx());
+                sidebar::begin_frame(app);
+                // Supply a completed scan locally without changing shared pane
+                // preferences, starting a worker or relying on scheduling.
+                app.sidebar.pane = Some(Pane::Search);
+                app.sidebar.folder = Some(sidebar::scan(dir.path()));
+                app.sidebar.query = "needle".into();
+                app.sidebar.results = Some(sidebar::search(
+                    std::slice::from_ref(&path),
+                    "needle",
+                    false,
+                    None,
+                ));
+                side_panels(app, ui);
+                app.sidebar.pane = None;
+                egui::CentralPanel::no_frame().show(ui, |ui| editor(app, ui, Default::default()));
+            })
+        };
+        draw(&mut app, vec![]).drop_without_applying_deltas();
+        let output = draw(&mut app, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.job.text == "工单 Needle end" && t.pos.x < 280. => {
+                    Some(t.pos + vec2(4., 6.))
+                }
+                _ => None,
+            })
+            .expect("matching line in the search results");
+        output.drop_without_applying_deltas();
+        for pressed in [true, false] {
+            draw(
+                &mut app,
+                vec![egui::Event::PointerMoved(pos), primary_button(pos, pressed)],
+            )
+            .drop_without_applying_deltas();
+        }
+        for _ in 0..2 {
+            draw(&mut app, vec![]).drop_without_applying_deltas();
+            assert_eq!(&app.text()[app.selection().range()], "Needle");
+        }
+        assert_eq!(app.text(), input);
+        assert!(!app.dirty());
+    }
+
+    #[test]
     fn clicking_replace_in_selection_keeps_document_undo_available() {
         let source = "猫 top\n猫一\n猫二\n猫 end";
         let mut app = TextApp::from_bytes(Kind::PlainText, "scope.txt", source.as_bytes()).unwrap();

@@ -5,8 +5,9 @@
 //! Disk scans, searches and note indexing run off the UI thread and stop at fixed limits.
 
 mod background;
+mod results;
 
-use crate::{Kind, TextApp, file, markdown};
+use crate::{Kind, TextApp, edit, file, markdown, search::Matcher};
 use background::{Output, Worker};
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::json;
@@ -123,10 +124,13 @@ pub struct Sidebar {
     expanded: HashSet<PathBuf>,
     pub query: String,
     pub match_case: bool,
+    pub whole_word: bool,
     pub results: Option<SearchResults>,
     pub notes: Option<Notes>,
     /// Focus the search box on the next frame.
     focus_query: bool,
+    /// Apply after the sidebar's pointer release has left the event queue.
+    pending_jump: Option<Jump>,
     worker: Worker,
     wait_until: Option<Instant>,
     wait_for_enter: bool,
@@ -135,6 +139,7 @@ pub struct Sidebar {
 impl Sidebar {
     pub(super) fn reset_folder(&mut self) {
         self.worker.cancel(true);
+        self.pending_jump = None;
         self.folder = None;
         self.notes = None;
         self.results = None;
@@ -306,7 +311,8 @@ fn is_markdown(path: &Path) -> bool {
     })
 }
 
-/// A line around `range`, shortened to about 100 characters, with the range moved to match.
+/// A bounded preview. A pasted query or a Markdown link can itself span
+/// megabytes. Store only the visible part, with correct UTF-8 boundaries.
 fn excerpt(line: &str, range: std::ops::Range<usize>) -> (String, std::ops::Range<usize>) {
     // Whitespace can itself be a match. Only trim after the matched text.
     let start = if range.start > 60 {
@@ -314,10 +320,14 @@ fn excerpt(line: &str, range: std::ops::Range<usize>) -> (String, std::ops::Rang
     } else {
         0
     };
-    let end = line.ceil_char_boundary((start + 160).min(line.trim_end().len()).max(range.end));
+    let limit = line.floor_char_boundary(start + 320);
+    let end = line
+        .ceil_char_boundary((start + 160).min(line.trim_end().len()).max(range.end))
+        .min(limit);
     let lead = if start > 0 { "…" } else { "" };
-    let text = format!("{lead}{}", &line[start..end]);
-    let range = range.start - start + lead.len()..range.end - start + lead.len();
+    let tail = if end < range.end { "…" } else { "" };
+    let text = format!("{lead}{}{tail}", &line[start..end]);
+    let range = range.start - start + lead.len()..range.end.min(end) - start + lead.len();
     (text, range)
 }
 
@@ -329,39 +339,44 @@ pub fn search(
     match_case: bool,
     open: Option<(&Path, &str)>,
 ) -> SearchResults {
-    search_files(files, query, match_case, open)
+    search_files(files, query, match_case, false, open, None)
 }
 
 fn search_files<'a>(
     files: impl IntoIterator<Item = &'a PathBuf>,
     query: &str,
     match_case: bool,
+    whole_word: bool,
     open: Option<(&Path, &str)>,
+    cancelled: Option<&AtomicBool>,
 ) -> SearchResults {
     let mut results = SearchResults {
         query: query.to_owned(),
         ..Default::default()
     };
-    if query.is_empty() {
+    if query.is_empty() || query.contains('\n') {
         return results;
     }
-    let mut matcher = crate::search::Matcher::new(query, match_case, false);
+    let mut matcher = Matcher::new(query, match_case, whole_word);
     for path in files {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            break;
+        }
         let Some(text) = document(path, open) else {
             continue;
         };
         let mut hits = Vec::new();
-        for (number, line) in text.lines().enumerate() {
-            if let Some(range) = matcher.first(line) {
-                let (text, range) = excerpt(line, range);
-                hits.push((number, text, range));
-                results.total += 1;
-                if results.total >= MAX_HITS {
-                    results.truncated = true;
-                    break;
-                }
+        matching_lines(&text, &mut matcher, cancelled, |number, line, range| {
+            // Only report truncation if there really is another matching line.
+            if results.total == MAX_HITS {
+                results.truncated = true;
+                return false;
             }
-        }
+            let (text, range) = excerpt(line, range);
+            hits.push((number, text, range));
+            results.total += 1;
+            true
+        });
         if !hits.is_empty() {
             results.files.push(FileHits {
                 path: path.clone(),
@@ -373,6 +388,51 @@ fn search_files<'a>(
         }
     }
     results
+}
+
+/// Search blocks of complete lines. A file with no hits needs only a few
+/// scans even when it contains hundreds of thousands of short lines. Once a
+/// block has a hit, take only the first match per line for the sidebar.
+fn matching_lines(
+    mut text: &str,
+    matcher: &mut Matcher<'_>,
+    cancelled: Option<&AtomicBool>,
+    mut emit: impl FnMut(usize, &str, std::ops::Range<usize>) -> bool,
+) {
+    const BLOCK: usize = 32 << 10;
+    let mut number = 0;
+    while !text.is_empty() {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            break;
+        }
+        let bytes = text.as_bytes();
+        let len = bytes
+            .get(BLOCK..)
+            .and_then(|rest| memchr::memchr(b'\n', rest))
+            .map_or(text.len(), |end| BLOCK + end + 1);
+        let (block, rest) = text.split_at(len);
+        text = rest;
+        let Some(first) = matcher.first(block) else {
+            number += memchr::memchr_iter(b'\n', block.as_bytes()).count();
+            continue;
+        };
+        let before = &block.as_bytes()[..first.start];
+        let start = memchr::memrchr(b'\n', before).map_or(0, |at| at + 1);
+        number += memchr::memchr_iter(b'\n', before).count();
+        for (i, line) in block[start..].lines().enumerate() {
+            let range = if i == 0 && first.end <= start + line.len() {
+                Some(first.start - start..first.end - start)
+            } else {
+                matcher.first(line)
+            };
+            if let Some(range) = range
+                && !emit(number, line, range)
+            {
+                return;
+            }
+            number += 1;
+        }
+    }
 }
 
 /// The note a link target names, reduced for comparison: its file name without `.md`,
@@ -490,13 +550,55 @@ pub fn new_note_path(dir: &Path, stem: &str) -> PathBuf {
 // sidebar shows (it stays put as you move between notes, as in Obsidian), and a line to jump to
 // once a file opened from search or backlinks shows up in its tab.
 
+#[derive(Clone)]
+struct Query {
+    text: String,
+    match_case: bool,
+    whole_word: bool,
+}
+
+impl From<&Sidebar> for Query {
+    fn from(sidebar: &Sidebar) -> Self {
+        Self {
+            text: sidebar.query.clone(),
+            match_case: sidebar.match_case,
+            whole_word: sidebar.whole_word,
+        }
+    }
+}
+
+struct Jump {
+    line: usize,
+    search: Option<Query>,
+}
+
+impl Jump {
+    fn apply(&self, app: &mut TextApp) {
+        // A different open tab may have unsaved edits. Re-check the actual
+        // line instead of applying byte offsets from the old disk copy.
+        if let Some(q) = &self.search
+            && self.line < app.lines().len()
+        {
+            let start = app.lines().line_start(&app.text, self.line);
+            let end = edit::line_end(&app.text, start);
+            let mut matcher = Matcher::new(&q.text, q.match_case, q.whole_word);
+            if let Some(hit) = matcher.first(&app.text[start..end]) {
+                app.select(edit::Selection::new(start + hit.start, start + hit.end));
+                app.focus_text = true;
+                return;
+            }
+        }
+        app.jump_to_line(self.line);
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     /// `None` until a tab with a window has chosen.
     pane: Option<Option<Pane>>,
-    jump: Option<(PathBuf, usize)>,
-    /// The search query and its case option, so search results follow you to the next tab.
-    query: Option<(String, bool)>,
+    jump: Option<(PathBuf, Jump)>,
+    /// Search results follow you to the next tab.
+    query: Option<Query>,
 }
 
 static SHARED: std::sync::Mutex<Shared> = std::sync::Mutex::new(Shared {
@@ -534,21 +636,31 @@ pub fn toggle_pane(app: &mut TextApp, pane: Pane) {
     set_pane(app, next);
 }
 
-/// Open `path` in a tab (the host reuses an open one) and put the caret on `line` there.
-fn open_at(app: &mut TextApp, path: &Path, line: Option<usize>) {
+/// Open `path` in a tab (the host reuses an open one) and reveal the result.
+fn open_at(app: &mut TextApp, path: &Path, jump: Option<Jump>) {
     if app.path.as_deref() == Some(path) {
-        if let Some(line) = line {
-            app.jump_to_line(line);
+        if let Some(jump) = jump {
+            if let Some(ctx) = &app.ctx {
+                // TextEdit sees this click outside the document and would
+                // collapse the selection again before it becomes visible.
+                app.sidebar.pending_jump = Some(jump);
+                ctx.request_repaint();
+            } else {
+                jump.apply(app);
+            }
         }
         return;
     }
-    shared().jump = line.map(|line| (path.to_path_buf(), line));
+    shared().jump = jump.map(|jump| (path.to_path_buf(), jump));
     app.host_commands
         .push(("file.open".into(), json!({"path": path})));
 }
 
 /// Take the shared pane choice, and a jump another tab left for this file.
 pub fn begin_frame(app: &mut TextApp) {
+    if let Some(jump) = app.sidebar.pending_jump.take() {
+        jump.apply(app);
+    }
     app.sidebar.poll(app.path.as_deref());
     let mut shared = shared();
     match shared.pane {
@@ -560,21 +672,24 @@ pub fn begin_frame(app: &mut TextApp) {
         Some(_) => {}
         None => shared.pane = Some(app.sidebar.pane),
     }
-    if let Some((query, match_case)) = &shared.query
-        && (query != &app.sidebar.query || *match_case != app.sidebar.match_case)
+    if let Some(query) = &shared.query
+        && (query.text != app.sidebar.query
+            || query.match_case != app.sidebar.match_case
+            || query.whole_word != app.sidebar.whole_word)
     {
-        app.sidebar.query = query.clone();
-        app.sidebar.match_case = *match_case;
+        app.sidebar.query.clone_from(&query.text);
+        app.sidebar.match_case = query.match_case;
+        app.sidebar.whole_word = query.whole_word;
         app.sidebar.query_changed(false);
     }
-    if let Some((path, line)) = shared.jump.clone()
+    if let Some((path, _)) = &shared.jump
         && let Some(own) = &app.path
-        && (own == &path
+        && (own == path
             || matches!((own.canonicalize(), path.canonicalize()), (Ok(a), Ok(b)) if a == b))
+        && let Some((_, jump)) = shared.jump.take()
     {
-        shared.jump = None;
         drop(shared);
-        app.jump_to_line(line);
+        jump.apply(app);
     }
 }
 
@@ -941,78 +1056,56 @@ fn tree(
     }
 }
 
-fn hit_list(ui: &mut Ui, files: &[FileHits], root: Option<&Path>) -> Option<(PathBuf, usize)> {
-    let mut chosen = None;
-    let visuals = ui.visuals().clone();
-    for hits in files {
-        let name = root
-            .and_then(|r| hits.path.strip_prefix(r).ok())
-            .unwrap_or(&hits.path)
-            .to_string_lossy()
-            .into_owned();
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&name).strong().size(12.5));
-            ui.weak(hits.lines.len().to_string());
-        });
-        for (line, text, range) in &hits.lines {
-            let mut job = egui::text::LayoutJob::default();
-            let font = FontId::proportional(12.5);
-            let plain = egui::TextFormat::simple(font.clone(), visuals.text_color());
-            let mut found = plain.clone();
-            found.background = Color32::from_rgba_unmultiplied(250, 200, 40, 110);
-            let range = range.start.min(text.len())..range.end.min(text.len());
-            job.append(&text[..range.start], 0.0, plain.clone());
-            job.append(&text[range.clone()], 0.0, found);
-            job.append(&text[range.end..], 0.0, plain);
-            job.wrap.max_rows = 2;
-            job.wrap.max_width = ui.available_width() - 12.0;
-            let response = ui
-                .add(
-                    egui::Label::new(job)
-                        .sense(Sense::click())
-                        .selectable(false),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if response.hovered() {
-                ui.painter().rect_stroke(
-                    response.rect.expand(2.0),
-                    3,
-                    Stroke::new(1.0, visuals.widgets.hovered.bg_stroke.color),
-                    egui::StrokeKind::Outside,
-                );
-            }
-            if response.clicked() {
-                chosen = Some((hits.path.clone(), *line));
-            }
-        }
-    }
-    chosen
-}
-
 fn search_pane(app: &mut TextApp, ui: &mut Ui) {
-    header(app, ui, tr(app, "搜索"), &mut |_| {});
+    let mut refresh = false;
+    let refresh_hint = tr(app, "刷新");
+    header(app, ui, tr(app, "搜索"), &mut |ui| {
+        refresh = small_button(ui, "⟳", refresh_hint)
+    });
+    if refresh {
+        app.sidebar.reset_folder();
+        app.sidebar.query_changed(false);
+    }
     if app.path.is_none() {
         loading(app, ui);
         return;
     }
     let hint = tr(app, "在文件夹中搜索");
+    let id = app.id.with("folder-query");
+    if std::mem::take(&mut app.sidebar.focus_query) {
+        let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(app.sidebar.query.chars().count()),
+            )));
+        state.store(ui.ctx(), id);
+        ui.memory_mut(|m| m.request_focus(id));
+    }
     let response = ui.add(
         egui::TextEdit::singleline(&mut app.sidebar.query)
+            .id(id)
             .hint_text(hint)
             .desired_width(f32::INFINITY),
     );
-    if std::mem::take(&mut app.sidebar.focus_query) {
-        response.request_focus();
-    }
     let case_label = tr(app, "区分大小写");
-    let case_changed = ui
-        .checkbox(&mut app.sidebar.match_case, case_label)
-        .changed();
+    let word_label = tr(app, "全词匹配");
+    let options_changed = ui
+        .horizontal_wrapped(|ui| {
+            let case = ui
+                .checkbox(&mut app.sidebar.match_case, case_label)
+                .changed();
+            let word = ui
+                .checkbox(&mut app.sidebar.whole_word, word_label)
+                .changed();
+            case || word
+        })
+        .inner;
     let submitted = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    if response.changed() || case_changed || submitted {
-        shared().query = Some((app.sidebar.query.clone(), app.sidebar.match_case));
-        app.sidebar.query_changed(!submitted && !case_changed);
+    if response.changed() || options_changed || submitted {
+        shared().query = Some(Query::from(&app.sidebar));
+        app.sidebar.query_changed(!submitted && !options_changed);
     }
     if app.sidebar.query.is_empty() {
         return;
@@ -1036,22 +1129,28 @@ fn search_pane(app: &mut TextApp, ui: &mut Ui) {
         let summary = if results.total == 0 {
             tr(app, "没有结果").to_owned()
         } else {
-            tr(app, "{files} 个文件中有 {hits} 处结果")
+            tr(app, "{files} 个文件中有 {hits} 行匹配")
                 .replace("{files}", &results.files.len().to_string())
                 .replace("{hits}", &results.total.to_string())
         };
         ui.weak(summary);
         if results.truncated {
-            ui.weak(tr(app, "结果过多，只显示前 2000 处"));
+            ui.weak(tr(app, "只显示前 2000 个匹配行"));
+        }
+        if app
+            .sidebar
+            .folder
+            .as_ref()
+            .is_some_and(|folder| folder.truncated)
+        {
+            ui.weak(tr(app, "目录超过 5000 项，只搜索已列出的文件"));
         }
     }
     let root = app.sidebar.folder.as_ref().map(|f| f.root.clone());
-    let chosen = egui::ScrollArea::vertical()
-        .auto_shrink(false)
-        .show(ui, |ui| hit_list(ui, &results.files, root.as_deref()))
-        .inner;
+    let chosen = results::show(ui, &results.files, root.as_deref());
     if let Some((path, line)) = chosen {
-        open_at(app, &path, Some(line));
+        let search = Some(Query::from(&app.sidebar));
+        open_at(app, &path, Some(Jump { line, search }));
     }
 }
 
@@ -1062,15 +1161,22 @@ fn start_content_job(app: &mut TextApp, ctx: &egui::Context, searching: bool) {
     let files = folder.files.clone();
     let path = path.clone();
     let text = app.text.clone();
-    let query = searching.then(|| (app.sidebar.query.clone(), app.sidebar.match_case));
+    let query = searching.then(|| Query::from(&app.sidebar));
     app.sidebar.worker.start(ctx, false, move |cancelled| {
-        let files = files
-            .iter()
-            .take_while(|_| !cancelled.load(Ordering::Relaxed));
         let open = Some((path.as_path(), text.as_str()));
-        Some(if let Some((query, case)) = query {
-            Output::Search(search_files(files, &query, case, open))
+        Some(if let Some(query) = query {
+            Output::Search(search_files(
+                &files,
+                &query.text,
+                query.match_case,
+                query.whole_word,
+                open,
+                Some(cancelled),
+            ))
         } else {
+            let files = files
+                .iter()
+                .take_while(|_| !cancelled.load(Ordering::Relaxed));
             Output::Notes(index_files(files, Some(&path), open))
         })
     });
@@ -1137,10 +1243,10 @@ fn tags_pane(app: &mut TextApp, ui: &mut Ui) {
 
 /// Search the folder for `query` (shared with the other text tabs) when the search pane shows.
 pub fn set_query(app: &mut TextApp, query: String) {
-    if app.ctx.is_some() {
-        shared().query = Some((query.clone(), app.sidebar.match_case));
-    }
     app.sidebar.query = query;
+    if app.ctx.is_some() {
+        shared().query = Some(Query::from(&app.sidebar));
+    }
     app.sidebar.query_changed(false);
 }
 
@@ -1168,12 +1274,9 @@ fn backlinks_pane(app: &mut TextApp, ui: &mut Ui) {
         return;
     }
     let root = app.sidebar.folder.as_ref().map(|f| f.root.clone());
-    let chosen = egui::ScrollArea::vertical()
-        .auto_shrink(false)
-        .show(ui, |ui| hit_list(ui, backlinks, root.as_deref()))
-        .inner;
+    let chosen = results::show(ui, backlinks, root.as_deref());
     if let Some((path, line)) = chosen {
-        open_at(app, &path, Some(line));
+        open_at(app, &path, Some(Jump { line, search: None }));
     }
 }
 
@@ -1315,6 +1418,95 @@ mod tests {
             Some((&target, "unsaved words")),
         );
         assert_eq!(unsaved.total, 1);
+    }
+
+    #[test]
+    fn folder_blocks_match_individual_lines_across_boundaries_and_long_lines() {
+        let text = format!(
+            "{}cat cat\r\n\n{}#猫 cat cat🧰\n{} CAT\n\nİ K catfish\n猫",
+            "提前\n".repeat(6000),
+            "a".repeat(90_000),
+            "ab\n".repeat(18_000),
+        );
+        for query in ["猫", "Cat", "cat", "i\u{307}", "k", "not there", " "] {
+            for case in [false, true] {
+                for word in [false, true] {
+                    let mut matcher = Matcher::new(query, case, word);
+                    let expected: Vec<_> = text
+                        .lines()
+                        .enumerate()
+                        .filter_map(|(n, s)| matcher.first(s).map(|r| (n, r)))
+                        .collect();
+                    let mut actual = vec![];
+                    matching_lines(&text, &mut matcher, None, |n, line, r| {
+                        assert!(line.get(r.clone()).is_some());
+                        actual.push((n, r));
+                        true
+                    });
+                    assert_eq!(actual, expected, "{query:?} {case} {word}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn folder_counts_matching_lines_and_only_warns_if_more_exist() {
+        let files = [PathBuf::from("current.txt")];
+        let search =
+            |text: &str| search_files(&files, "CAT", false, true, Some((&files[0], text)), None);
+        let mut text = "catfish\nCat cat\r\n".repeat(MAX_HITS);
+        let exact = search(&text);
+        assert_eq!(exact.total, MAX_HITS);
+        assert!(!exact.truncated);
+        assert_eq!(exact.files[0].lines.last().unwrap().0, MAX_HITS * 2 - 1);
+        text.push_str("🍵cat");
+        let more = search(&text);
+        assert!(more.truncated);
+        assert_eq!(more.total, MAX_HITS);
+        assert_eq!(more.files[0].lines, exact.files[0].lines);
+        let stopped = AtomicBool::new(true);
+        matching_lines(
+            &text,
+            &mut Matcher::new("cat", false, false),
+            Some(&stopped),
+            |_, _, _| panic!("cancelled"),
+        );
+    }
+
+    #[test]
+    fn opening_a_result_selects_the_first_current_match_or_just_the_line() {
+        let input = "猫\r\n先 catfish 然后 CaT cat\r\n无匹配\r\n";
+        let mut app = TextApp::from_bytes(Kind::PlainText, "a.txt", input.as_bytes()).unwrap();
+        let mut jump = Jump {
+            line: 1,
+            search: Some(Query {
+                text: "cat".into(),
+                match_case: false,
+                whole_word: true,
+            }),
+        };
+        jump.apply(&mut app);
+        assert_eq!(&app.text()[app.selection().range()], "CaT");
+        jump.line = 2;
+        jump.apply(&mut app);
+        assert_eq!(
+            app.selection(),
+            edit::Selection::caret(app.text().find('无').unwrap())
+        );
+        jump.line = 55;
+        jump.apply(&mut app);
+        assert!(app.selection().is_empty());
+        assert!(!app.dirty());
+        assert_eq!(app.bytes().unwrap(), input.as_bytes());
+    }
+
+    #[test]
+    fn excerpts_bound_even_a_very_long_match_at_a_unicode_boundary() {
+        let line = format!("{}{}", "🐱".repeat(40), "猫".repeat(5000));
+        let (text, range) = excerpt(&line, 160..line.len());
+        assert!(text.len() <= 326);
+        assert!(text.starts_with('…') && text.ends_with('…'));
+        assert!(text[range].chars().all(|c| c == '猫'));
     }
 
     #[test]
