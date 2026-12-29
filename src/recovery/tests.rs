@@ -125,6 +125,59 @@ fn copies_wait_for_a_pause_and_an_edit_and_are_spaced_out() {
 }
 
 #[test]
+fn continuous_typing_cannot_starve_the_first_or_a_later_recovery_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let mut run = Recovery::open(root.path()).unwrap();
+    let id = tabs(1)[0];
+    let start = Instant::now();
+    for (round, content) in [b"one", b"two"].into_iter().enumerate() {
+        let changed = start + (INTERVAL * 2) * round as u32;
+        for second in 0..INTERVAL.as_secs() {
+            let now = changed + Duration::from_secs(second);
+            run.touch(id);
+            let Err(Some(delay)) = run.due(id, true, now, now) else {
+                panic!("missing wakeup at {second}s");
+            };
+            assert!(delay > Duration::ZERO && now + delay <= changed + INTERVAL);
+        }
+        let limit = changed + INTERVAL;
+        run.touch(id);
+        assert_eq!(run.due(id, true, limit, limit), Ok(()));
+        run.copy(
+            id,
+            DocumentKind::PlainText,
+            "text",
+            None,
+            bytes(content),
+            limit,
+        );
+        run.flush();
+        assert_eq!(run.due(id, true, limit + INTERVAL, limit), Err(None));
+    }
+    run.crash();
+    let next = Recovery::open(root.path()).unwrap();
+    assert_eq!(next.found().len(), 1);
+    assert_eq!(std::fs::read(&next.found()[0].file).unwrap(), b"two");
+}
+
+#[test]
+fn active_input_elsewhere_does_not_delay_an_older_tab_and_saving_resets_the_deadline() {
+    let root = tempfile::tempdir().unwrap();
+    let mut run = Recovery::open(root.path()).unwrap();
+    let ids = tabs(2);
+    let start = Instant::now();
+    for &id in &ids {
+        assert_eq!(run.due(id, true, start, start), Err(Some(IDLE)));
+    }
+    let later = start + INTERVAL;
+    assert_eq!(run.due(ids[1], false, later, later), Err(None));
+    run.touch(ids[1]);
+    assert_eq!(run.due(ids[1], true, later, later), Err(Some(IDLE)));
+    assert_eq!(run.due(ids[0], true, later, later), Ok(()));
+    assert_eq!(run.due(ids[1], true, later + IDLE, later), Ok(()));
+}
+
+#[test]
 fn slow_snapshots_keep_a_wakeup_and_do_not_queue_a_second_document() {
     for (success, edited) in [(true, true), (true, false), (false, false)] {
         let root = tempfile::tempdir().unwrap();

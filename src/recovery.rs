@@ -20,10 +20,10 @@ use std::{
 };
 use weave_workspace::{DocumentKind, FileStamp, TabId};
 
-/// How long the person must pause before a copy is written, so writing never competes with
-/// typing.
+/// Prefer taking snapshots during a pause in typing.
 pub const IDLE: Duration = Duration::from_secs(2);
-/// The shortest time between two copies of one document.
+/// Space out consecutive attempts. A continuous stream of edits must not
+/// postpone recovery indefinitely, even if the user never pauses.
 pub const INTERVAL: Duration = Duration::from_secs(30);
 /// Documents whose saved form is larger than this are not copied.
 pub const MAX_COPY: usize = 256 << 20;
@@ -103,6 +103,9 @@ struct TabState {
     kind: Option<DocumentKind>,
     /// A change or a failed write needs another attempt.
     touched: bool,
+    /// First observed change not included in the last submitted copy.
+    /// Further input, including typing in another tab, cannot reset it.
+    waiting_since: Option<Instant>,
     /// At most one autosave snapshot per tab waits on the worker. A late
     /// result for a closed or replaced tab is dropped with its receiver.
     pending: Option<mpsc::Receiver<Result<(), String>>>,
@@ -285,9 +288,9 @@ impl Recovery {
         self.tabs.entry(tab).or_default().touched = true;
     }
 
-    /// Whether `tab` needs a copy now: it is dirty, was edited since its last copy (or has none),
-    /// the person has paused for [`IDLE`] and the last copy is [`INTERVAL`] old. Otherwise how
-    /// long until it may (`Err`), or `Err(None)` when nothing is waiting.
+    /// A dirty tab with a new edit prefers an idle period, but waits at most
+    /// one interval for a pause. A running save must finish before another
+    /// can begin. Return `Err(None)` when nothing needs a wakeup.
     pub fn due(
         &mut self,
         tab: TabId,
@@ -300,6 +303,9 @@ impl Recovery {
             return Err(None);
         }
         let state = self.tabs.entry(tab).or_default();
+        if state.last.is_none() || state.touched {
+            state.waiting_since.get_or_insert(now);
+        }
         let interval_left = state.last.map_or(Duration::ZERO, |last| {
             INTERVAL.saturating_sub(now.saturating_duration_since(last))
         });
@@ -320,7 +326,9 @@ impl Recovery {
             return Err(None);
         }
         let idle_left = IDLE.saturating_sub(now.saturating_duration_since(last_input));
-        let wait = idle_left.max(interval_left);
+        let since = *state.waiting_since.get_or_insert(now);
+        let deadline_left = INTERVAL.saturating_sub(now.saturating_duration_since(since));
+        let wait = idle_left.min(deadline_left).max(interval_left);
         if wait.is_zero() {
             Ok(())
         } else {
@@ -343,6 +351,7 @@ impl Recovery {
         state.pending = Some(pending);
         state.kind = Some(kind);
         state.touched = false;
+        state.waiting_since = None;
         state.last = Some(now);
         let manifest = Manifest {
             kind: kind_key(kind).into(),

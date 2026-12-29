@@ -298,7 +298,7 @@ impl WeaveApp {
             }
         }
     }
-    /// Copy each unsaved document the person has changed since its last copy, once they pause.
+    /// Copy unsaved changes on a pause or after a full interval of continuous input.
     fn autosave(&mut self, ctx: &egui::Context) {
         let Some(recovery) = self.recovery.as_mut() else {
             return;
