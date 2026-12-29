@@ -9,6 +9,8 @@ pub(crate) struct Highlighting {
     spans: Vec<(Range<usize>, Token)>,
     language: Option<&'static Language>,
     cursor: Cursor,
+    independent: Option<bool>,
+    row: Vec<(Range<usize>, Token)>,
 }
 
 impl Highlighting {
@@ -16,6 +18,8 @@ impl Highlighting {
         self.spans.clear();
         self.cursor = Cursor::default();
         self.language = None;
+        self.independent = None;
+        self.row.clear();
     }
 
     pub fn reset(&mut self, language: &'static Language, text: &str, previous: Option<&str>) {
@@ -32,6 +36,7 @@ impl Highlighting {
             _ => (0, 0),
         };
         self.language = Some(language);
+        self.independent = None;
         self.spans.truncate(keep);
         self.cursor = Cursor {
             byte,
@@ -80,6 +85,47 @@ impl Highlighting {
         }
         &self.spans
     }
+
+    /// For a distant visible row we can start at the row itself when this
+    /// file contains no constructs that could cross a newline. Keep these
+    /// temporary ranges separate from the full-document lexer cursor.
+    pub fn row(&mut self, text: &str, range: Range<usize>) -> &[(Range<usize>, Token)] {
+        if range.is_empty() {
+            return &[];
+        }
+        if let Some(language) = self.language
+            && *self
+                .independent
+                .get_or_insert_with(|| independent_lines(language, text))
+        {
+            self.row.clear();
+            let start = range.start;
+            let line = &text[range];
+            code(
+                language,
+                line,
+                start,
+                &mut self.row,
+                &mut Cursor::default(),
+                line.len(),
+            );
+            return &self.row;
+        }
+        self.through(text, range.end)
+    }
+}
+
+/// Keep this conservative and in sync with the multiline paths in `code`.
+/// A delimiter inside a comment or string can cause an extra prefix scan.
+fn independent_lines(language: &Language, text: &str) -> bool {
+    let has = |s: &str| memchr::memmem::find(text.as_bytes(), s.as_bytes()).is_some();
+    !(language.block_comment.is_some_and(|(open, _)| has(open))
+        || has("\\\n")
+        || (language.quotes.contains('`') && text.contains('`'))
+        || (language.triple_quotes && (has("\"\"\"") || has("'''")))
+        || (language.meta_prefix == Some('#') && (has("#[") || has("#![")))
+        || (language.dollar_variables && has("${"))
+        || (language.name == "Rust" && text.contains('\'')))
 }
 
 #[cfg(test)]
@@ -92,6 +138,61 @@ mod tests {
         highlight(language, text, 0, &mut spans);
         spans.sort_by_key(|(range, _)| range.start);
         spans
+    }
+
+    #[test]
+    fn jump_to_an_independent_line_skips_the_prefix_and_resets_after_an_edit() {
+        let lang = Language::for_path("demo.rs");
+        let prefix = "let amount = 21;\n".repeat(12_000);
+        let last = "let 合计 = sum(amount);";
+        let text = format!("{prefix}{last}");
+        let mut colors = Highlighting::default();
+        colors.reset(lang, &text, None);
+        let row = colors.row(&text, prefix.len()..text.len());
+        assert_eq!(row[0], (prefix.len()..prefix.len() + 3, Token::Keyword));
+        assert_eq!(colors.cursor.byte, 0);
+        let changed = format!("{prefix}/*\n{last}");
+        colors.reset(lang, &changed, Some(&text));
+        let row = colors.row(&changed, prefix.len() + 3..changed.len());
+        assert_eq!(
+            row.last(),
+            Some(&(prefix.len()..changed.len(), Token::Comment))
+        );
+        assert_eq!(colors.cursor.byte, changed.len());
+    }
+
+    #[test]
+    fn check_all_multiline_delimiters_and_line_local_tokens() {
+        for (file, text) in [
+            ("a.rs", "#![\nderive(Clone)]"),
+            ("a.c", "/*\n*/"),
+            ("a.lua", "--[[\n]]"),
+            ("a.py", "'''\n'''"),
+            ("a.py", "\"\"\"\n\"\"\""),
+            ("a.js", "`\n`"),
+            ("a.cpp", "\"a\\\nb\""),
+            ("a.sh", "${a\n}"),
+            ("a.rs", "'\\\n'"),
+        ] {
+            assert!(!independent_lines(Language::for_path(file), text), "{file}");
+        }
+        let text = "  #include <a.h>\nlet 价格 = item(3); // foobar\n{\"key\": 42}\n";
+        for lang in LANGUAGES {
+            if !matches!(lang.family, Family::Code | Family::Json) {
+                continue;
+            }
+            assert!(independent_lines(lang, text));
+            let mut cache = Highlighting::default();
+            cache.reset(lang, text, None);
+            let mut rows = vec![];
+            let mut at = 0;
+            for line in text.split_inclusive('\n') {
+                rows.extend_from_slice(cache.row(text, at..at + line.len() - 1));
+                at += line.len();
+            }
+            assert_eq!(rows, complete(lang, text), "{}", lang.name);
+            assert_eq!(cache.through(text, text.len()), rows);
+        }
     }
 
     #[test]

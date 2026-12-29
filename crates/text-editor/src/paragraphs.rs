@@ -117,11 +117,7 @@ impl Paragraphs {
                     continue;
                 }
                 let mut paragraph = if let Some(code) = &mut code {
-                    let tokens = if text.is_empty() {
-                        &[][..]
-                    } else {
-                        code.tokens.through(&job.text, end)
-                    };
+                    let tokens = code.tokens.row(&job.text, start..end);
                     let mut fragment = layout::code_fragment(text, start, tokens, code.style);
                     fragment.wrap = job.wrap.clone();
                     fragment
