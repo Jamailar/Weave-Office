@@ -95,6 +95,43 @@ fn verbs_run_the_cli_but_files_named_like_verbs_open_the_app() {
 }
 
 #[test]
+fn literal_file_names_preserve_parameters_and_cannot_reenable_writes() {
+    let parse =
+        |args: &[&str]| Opts::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let options = parse(&[
+        "--json",
+        "set",
+        "--dry-run",
+        "--",
+        "--订单=1.csv",
+        "/Sheet1/A1",
+        "text=001",
+    ])
+    .unwrap();
+    assert!(options.json && options.dry_run);
+    assert_eq!(options.positional, ["set", "--订单=1.csv", "/Sheet1/A1"]);
+    assert_eq!(options.params["text"], "001");
+    assert!(parse(&["get", "--订单.csv", "/Sheet1/A1"]).is_err());
+    assert!(parse(&["set", "--out", "--", "--a.csv", "/Sheet1/A1"]).is_err());
+    assert!(parse(&["set", "--", "--a.csv", "/Sheet1/A1", "text=a", "text=b"]).is_err());
+    for late in [
+        "--dry-run",
+        "--out=copy.csv",
+        "-o=copy.csv",
+        "--force",
+        "--save",
+    ] {
+        let options = parse(&["set", "--", "a.csv", "/Sheet1/A1", "value=1", late]).unwrap();
+        assert!(options.no_more(3).is_err());
+        assert!(!options.force && !options.save && options.out.is_none());
+    }
+    let flags = parse(&["info", "--", "--help"]).unwrap();
+    assert_eq!(flags.positional, ["info", "--help"]);
+    assert!(requests_json(&["--json", "get", "--", "file"]));
+    assert!(!requests_json(&["info", "--", "--json"]));
+}
+
+#[test]
 fn document_create_batch_view_and_get() {
     let d = tempfile::tempdir().unwrap();
     let d = d.path();

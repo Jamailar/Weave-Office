@@ -4,6 +4,11 @@ Create, read and change documents (.docx .odt .rtf .md .txt), spreadsheets (.xls
 presentations (.pptx .odp) and PDFs with `weave-office <command>`. No window opens. The
 commands drive the same engines as the editors, so files look exactly as they will in the app.
 
+To work with a name that starts with a dash, put all options before a standalone
+`--` and the file name after it. For example, run
+`weave-office get --json --csv-as-text -- --orders.csv '/sheet[1]/A1'`.
+Use `--out=--copy.csv` for an option value starting with a dash.
+
 ## Rules
 
 1. **Add `--json`** to every call. Success: `{"ok":true,"data":…}`. Failure (exit code 1, or 2

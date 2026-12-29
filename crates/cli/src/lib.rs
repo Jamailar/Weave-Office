@@ -13,7 +13,7 @@ pub mod save;
 pub mod suggest;
 pub mod view;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -68,6 +68,7 @@ Options
   --keep-going    batch: run every command even after one fails (still writes nothing on failure)
   --save          run/batch: write the file even when the commands changed nothing
   --password PW   Open a password-protected file
+  --              End options after the command. Example: get -- --orders.csv '/sheet[1]/A1'
 
 Parameters: key=value gives numbers and true/false as such and everything else as text
 (text, input, name, title, color and other text keys always stay text); key:=JSON passes any
@@ -123,6 +124,12 @@ pub fn main(args: &[OsString]) -> i32 {
     out.code
 }
 
+fn requests_json<T: AsRef<OsStr>>(args: &[T]) -> bool {
+    args.iter()
+        .take_while(|a| a.as_ref() != "--")
+        .any(|a| a.as_ref() == "--json")
+}
+
 // Every engine command is represented as Unicode. A lossy conversion here
 // can silently point at a *different* file whose name contains U+FFFD.
 fn run_os(args: &[OsString], input: &mut dyn Read) -> Outcome {
@@ -131,7 +138,7 @@ fn run_os(args: &[OsString], input: &mut dyn Read) -> Outcome {
         let Some(text) = arg.to_str() else {
             return failure(
                 &CliError::usage(format!("argument {} is not valid Unicode", index + 1)),
-                args.iter().any(|a| a == "--json"),
+                requests_json(args),
             );
         };
         parsed.push(text.to_owned());
@@ -143,7 +150,7 @@ fn run_os(args: &[OsString], input: &mut dyn Read) -> Outcome {
 pub fn run(args: &[String], input: &mut dyn Read) -> Outcome {
     let opts = match Opts::parse(args) {
         Ok(o) => o,
-        Err(e) => return failure(&e, args.iter().any(|a| a == "--json")),
+        Err(e) => return failure(&e, requests_json(args)),
     };
     let json_mode = opts.json;
     match dispatch(&opts, input) {
@@ -320,6 +327,12 @@ impl Opts {
         // An omitted value must never consume another switch (especially --dry-run).
         // The inline form also lets callers pass a literal starting with "--".
         while let Some(arg) = it.next() {
+            if arg == "--" {
+                for literal in it {
+                    o.argument(literal)?;
+                }
+                break;
+            }
             let (a, inline) = match arg.split_once('=') {
                 Some((key, v)) if key.starts_with("--") || matches!(key, "-t" | "-i" | "-o") => {
                     (key, Some(v))
@@ -386,17 +399,25 @@ impl Opts {
                 flag if flag.starts_with("--") => {
                     return Err(CliError::usage(format!("unknown option `{flag}`")));
                 }
-                word if o.takes_params() && is_param(word) => {
-                    let (k, v) = parse_param(word)?;
-                    if o.params.insert(k.clone(), v).is_some() {
-                        return Err(CliError::usage(format!("give parameter `{k}` only once")));
-                    }
-                }
-                word => o.positional.push(word.to_string()),
+                word => o.argument(word)?,
             }
         }
         o.validate()?;
         Ok(o)
+    }
+
+    fn argument(&mut self, word: &str) -> Result<(), CliError> {
+        // Keep key=value edits after a literal target. A misplaced option
+        // such as --out=copy.xlsx must still be an unexpected argument.
+        if self.takes_params() && !word.starts_with('-') && is_param(word) {
+            let (k, v) = parse_param(word)?;
+            if self.params.insert(k.clone(), v).is_some() {
+                return Err(CliError::usage(format!("give parameter `{k}` only once")));
+            }
+        } else {
+            self.positional.push(word.to_owned());
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<(), CliError> {

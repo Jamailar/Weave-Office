@@ -17,8 +17,9 @@ import zipfile
 
 def check(binary, folder):
     def run(*args, steps=None, expect=0):
+        command = ["--json", *args] if "--" in args else [*args, "--json"]
         result = subprocess.run(
-            [str(binary), *args, "--json"],
+            [str(binary), *command],
             input=json.dumps(steps, ensure_ascii=False).encode("utf-8") if steps else b"",
             capture_output=True,
             timeout=90,
@@ -95,6 +96,19 @@ def check(binary, folder):
     expected_csv = 'id,amount,note\r\n0007,4.00,"new;""item"""\r\n0009,2.10,"two\nlines"\r\n'
     if (folder / "normalized.CSV").read_bytes() != expected_csv.encode():
         raise ValueError("CSV export changed quoting, multiline fields or typed values")
+
+    literal = "--订单=2026.csv"
+    original = "001,王\r\n".encode()
+    (folder / literal).write_bytes(original)
+    if run("get", "--csv-as-text", "--", literal, "/sheet[1]/A1")["input"] != "001":
+        raise ValueError("An option-like file name did not open literally")
+    run("set", "--dry-run", "--", literal, "/sheet[1]/B1", "text=draft")
+    run("set", "--", literal, "/sheet[1]/B1", "text=draft", "--dry-run", expect=2)
+    run("set", "--", literal, "/sheet[1]/B1", "text=draft", "--out=copy.csv", expect=2)
+    run("set", "--out=--copy.csv", "--", literal, "/sheet[1]/B1", "text=张")
+    if ((folder / literal).read_bytes() != original or (folder / "copy.csv").exists()
+            or (folder / "--copy.csv").read_bytes() != "001,张\r\n".encode()):
+        raise ValueError("Literal paths or misplaced options changed the wrong CSV")
 
     sparse = "Sparse.xlsx"
     run("create", sparse)

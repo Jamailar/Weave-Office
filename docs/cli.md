@@ -4,6 +4,19 @@ Weave Office 的可执行文件本身就是命令行工具:第一个参数是下
 
 给 AI 读的完整说明随程序发布,运行 `weave-office help agent` 即可打印(源文件 [crates/cli/AGENT.md](../crates/cli/AGENT.md))。
 
+## 特殊文件名
+
+文件名以 `-` 开头或与命令重名时，使用 `--` 结束选项。直接在程序名后加 `--` 会在窗口中打开后面的文件。命令行模式下，把 `--` 放在动词和全部选项之后，文件名之前。`set`、`add` 和 `run` 的 `key=value` 参数仍然有效。
+
+```sh
+weave-office -- --version help --订单.csv
+weave-office get --json --csv-as-text -- --订单.csv '/sheet[1]/A1'
+weave-office set --json --dry-run -- --订单.csv '/sheet[1]/B1' text=王
+weave-office set --json --out=--副本.csv -- --订单.csv '/sheet[1]/B1' text=王
+```
+
+需要以 `--` 开头的选项值时，用 `--out=--副本.csv` 这样的紧连写法。`--dry-run`、`--out` 和 `--json` 放在分隔符之后会被当成普通参数。
+
 ## 命令
 
 | 命令 | 作用 |
