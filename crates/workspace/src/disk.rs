@@ -152,17 +152,35 @@ impl DiskVersion {
     /// Follow existing links, but retain the resolved name as part of the
     /// comparison. Retargeting a link is significant even for identical bytes.
     pub fn read(path: &Path) -> io::Result<Self> {
-        Ok(Self::inspect(path, false)?.version)
+        Ok(Self::inspect(path, false, None)?.version)
+    }
+
+    /// Return a bounded copy of this exact revision, e.g. for a preview in
+    /// a save conflict dialog. Never show bytes from a substituted file.
+    pub fn snapshot(&self, limit: usize) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let checked = Self::inspect(&self.path, false, Some((&mut bytes, limit)))?;
+        if checked.version != *self {
+            return Err(io::Error::other(ChangedWhileReading));
+        }
+        Ok(bytes)
     }
 
     /// Recheck an existing file immediately before replacing it. Never wait
     /// for a busy writer on the UI thread or lock during document encoding.
     pub fn before_replace(path: &Path) -> io::Result<CheckedTarget> {
-        Self::inspect(path, true)
+        Self::inspect(path, true, None)
     }
 
-    fn inspect(requested: &Path, replacing: bool) -> io::Result<CheckedTarget> {
+    fn inspect(
+        requested: &Path,
+        replacing: bool,
+        snapshot: Option<(&mut Vec<u8>, usize)>,
+    ) -> io::Result<CheckedTarget> {
         let path = requested.canonicalize()?;
+        if snapshot.is_some() && path != requested {
+            return Err(io::Error::other(ChangedWhileReading));
+        }
         if !path.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -191,11 +209,27 @@ impl DiskVersion {
                 Err(TryLockError::Error(e)) => return Err(e),
             }
         }
-        Self::read_opened(requested, path, file)
+        Self::read_opened(requested, path, file, snapshot)
     }
 
-    fn read_opened(requested: &Path, path: PathBuf, mut file: File) -> io::Result<CheckedTarget> {
+    fn read_opened(
+        requested: &Path,
+        path: PathBuf,
+        mut file: File,
+        snapshot: Option<(&mut Vec<u8>, usize)>,
+    ) -> io::Result<CheckedTarget> {
         let before = FileStamp::from_file(&file)?;
+        let mut capture = if let Some((bytes, limit)) = snapshot {
+            if before.size > limit as u64 {
+                return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+            }
+            bytes
+                .try_reserve_exact(before.size as usize)
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            Some(bytes)
+        } else {
+            None
+        };
         let mut hasher = Sha256::new();
         let mut buf = [0_u8; 32768];
         let mut size = 0;
@@ -211,6 +245,9 @@ impl DiskVersion {
                 return Err(io::Error::other(ChangedWhileReading));
             }
             hasher.update(&buf[..n]);
+            if let Some(bytes) = &mut capture {
+                bytes.extend_from_slice(&buf[..n]);
+            }
         }
         // A sync client can replace the name with an equal-length file and
         // restore its mtime. Our checksum would describe the old open handle.
@@ -301,6 +338,44 @@ mod tests {
     }
 
     #[test]
+    fn a_bounded_snapshot_contains_only_the_expected_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("memo.txt");
+        fs::write(&file, "abcde").unwrap();
+        let version = DiskVersion::read(&file).unwrap();
+        assert_eq!(version.snapshot(5).unwrap(), b"abcde");
+        assert_eq!(
+            version.snapshot(4).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        fs::write(&file, "other").unwrap();
+        assert!(DiskVersion::is_read_conflict(
+            &version.snapshot(5).unwrap_err()
+        ));
+        fs::write(&file, "").unwrap();
+        assert!(DiskVersion::read(&file)
+            .unwrap()
+            .snapshot(0)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_does_not_follow_a_retargeted_path_even_for_identical_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.txt");
+        let other = dir.path().join("moved.txt");
+        fs::write(&path, b"data").unwrap();
+        let version = DiskVersion::read(&path).unwrap();
+        fs::rename(&path, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(DiskVersion::is_read_conflict(
+            &version.snapshot(4).unwrap_err()
+        ));
+    }
+
+    #[test]
     fn same_size_and_time_substitution_after_open_is_detected() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("notes.txt");
@@ -314,7 +389,7 @@ mod tests {
         fs::rename(&path, dir.path().join("archived.txt")).unwrap();
         drop(other.persist(&path).unwrap());
         assert_eq!(path.metadata().unwrap().modified().unwrap(), original_time);
-        let error = DiskVersion::read_opened(&path, path.clone(), opened).unwrap_err();
+        let error = DiskVersion::read_opened(&path, path.clone(), opened, None).unwrap_err();
         assert!(DiskVersion::is_read_conflict(&error));
         assert_eq!(fs::read(&path).unwrap(), b"other");
     }
@@ -329,7 +404,7 @@ mod tests {
         fs::write(&path, "content").unwrap();
         let file = File::open(&path).unwrap();
         fs::rename(&path, dir.path().join("elsewhere.txt")).unwrap();
-        let error = DiskVersion::read_opened(&path, path.clone(), file).unwrap_err();
+        let error = DiskVersion::read_opened(&path, path.clone(), file, None).unwrap_err();
         assert!(DiskVersion::is_read_conflict(&error));
         assert!(!DiskVersion::is_read_conflict(&io::Error::other(
             "file changed while reading"
