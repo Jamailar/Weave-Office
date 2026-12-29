@@ -106,10 +106,26 @@ impl WeaveApp {
             return false;
         };
         let (back, jump) = match &mut view.view {
-            View::Source(preview) => {
-                let (close, line) = preview.modal(ctx, None, Some(&view.sides));
-                (close, line.map(|(id, n)| (id, Action::RevealLine(id, n))))
-            }
+            View::Source(preview) => match preview.modal(ctx, None, Some(&view.sides)) {
+                Choice::Stay => (false, None),
+                Choice::Back => (true, None),
+                Choice::Jump(id, n) => (false, Some((id, Action::RevealLine(id, n)))),
+                Choice::Apply => {
+                    let ids = [view.sides[0].id, view.sides[1].id];
+                    let applied = preview
+                        .0
+                        .as_ref()
+                        .ok()
+                        .filter(|v| v.confirming && self.mounted == Some(ids[0]))
+                        .and_then(|v| v.apply_right(&mut self.host, ids));
+                    if let Some(n) = applied {
+                        (false, Some((ids[0], Action::RevealLine(ids[0], n))))
+                    } else {
+                        self.error = Some(tr("标签或内容已经变化。请重新对比。").into());
+                        (true, None)
+                    }
+                }
+            },
             View::Fields(viewer) => {
                 let (close, hit) = viewer.show(ctx, &self.host, &view.sides);
                 (

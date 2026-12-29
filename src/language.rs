@@ -230,6 +230,25 @@ pub fn tr(text: &str) -> &str {
         }
         "覆盖磁盘版本" => "Overwrite",
         "对比文本" => "Compare Text",
+        "采用右侧改动…" => "Use right side…",
+        "将这处改动应用到左侧？" => "Apply this change to the left tab?",
+        "应用改动" => "Apply change",
+        "左侧目标" => "Target on the left",
+        "右侧来源" => "Source on the right",
+        "从第 {start} 行起插入 {new} 行。" => "Insert {new} at line {start}.",
+        "从第 {start} 行起删除 {old} 行。" => "Delete {old} starting at line {start}.",
+        "从第 {start} 行起，将 {old} 行替换为右侧的 {new} 行。" => {
+            "Starting at line {start}, replace {old} with {new} from the right."
+        }
+        "将应用完整的行，包括预览中省略的内容。" => {
+            "Entire lines will be used, including text omitted from the preview."
+        }
+        "只修改左侧标签，可一步撤销。两个文件都不会自动保存。" => {
+            "Only the left tab changes. You can undo in one step. Neither file will be saved automatically."
+        }
+        "标签或内容已经变化。请重新对比。" => {
+            "The tabs or their contents changed. Compare again."
+        }
         "与当前标签对比" => "Compare with Active Tab",
         "与另一标签对比" => "Compare with Other Tab",
         "对比文档内容" => "Compare Content",

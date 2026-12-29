@@ -1,6 +1,7 @@
-//! Read-only comparisons of two text buffers or a verified save conflict.
-//! Only the open-tab view offers navigation. The conflict view always
-//! returns to the pending overwrite choice.
+//! Only the open-tab view offers navigation and applying an individual
+//! text change. Save conflicts stay read-only until the user returns to
+//! the pending overwrite choice.
+mod apply;
 mod lines;
 mod office;
 mod open;
@@ -25,11 +26,19 @@ const INVALID: &str = "无法读取文本，请另存副本后对比。";
 
 pub(super) struct Preview(Result<Comparison, &'static str>);
 
+enum Choice {
+    Stay,
+    Back,
+    Jump(TabId, usize),
+    Apply,
+}
+
 struct Comparison {
     docs: [lines::Document; 2],
     groups: Vec<lines::Group>,
     scroll: scroll::Position,
     index: usize,
+    confirming: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -294,7 +303,7 @@ impl Preview {
 
     /// True returns to the conflict dialog, never to a save action.
     pub(super) fn show(&mut self, ctx: &egui::Context, path: &Path) -> bool {
-        self.modal(ctx, Some(path), None).0
+        matches!(self.modal(ctx, Some(path), None), Choice::Back)
     }
 
     fn modal(
@@ -302,7 +311,13 @@ impl Preview {
         ctx: &egui::Context,
         path: Option<&Path>,
         sides: Option<&[Side; 2]>,
-    ) -> (bool, Option<(TabId, usize)>) {
+    ) -> Choice {
+        if let Some(sides) = sides
+            && let Ok(view) = &mut self.0
+            && view.confirming
+        {
+            return view.confirm(ctx, sides);
+        }
         let mut back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         let mut jump = None;
         let id = egui::Id::unique("weave-text-preview").with(sides.map(|s| (s[0].id, s[1].id)));
@@ -333,8 +348,22 @@ impl Preview {
                         ButtonKind::Primary,
                     );
                     back |= button.clicked();
+                    if sides.is_some()
+                        && let Ok(view) = &mut self.0
+                        && !view.groups.is_empty()
+                        && dialog::button(ui, "采用右侧改动…", ButtonKind::Secondary).clicked()
+                    {
+                        view.confirming = true;
+                        ctx.request_repaint();
+                    }
                 });
             });
-        (back, jump)
+        if back {
+            Choice::Back
+        } else if let Some((id, line)) = jump {
+            Choice::Jump(id, line)
+        } else {
+            Choice::Stay
+        }
     }
 }

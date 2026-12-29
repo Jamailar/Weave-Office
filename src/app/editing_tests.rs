@@ -624,6 +624,71 @@ fn wait_for_label(r: &mut Running, part: &str) {
 }
 
 #[test]
+fn using_one_change_can_be_cancelled_then_accepted_and_undone_once() {
+    use crate::editor::Editor;
+    use weave_text_editor::edit::{Edit, Selection};
+    let (mut r, left) = Running::after(&[DocumentKind::PlainText], DocumentKind::PlainText);
+    let right = r.app.host.workspace.tabs()[0].id;
+    let old = "第一处\n不动\n第二处\n结尾";
+    let new = "一\n不动\n二\n补充\n结尾";
+    for (id, text) in [(left, old), (right, new)] {
+        let Editor::TextFile(doc) = r.editor(id) else {
+            panic!()
+        };
+        doc.apply(Edit {
+            range: 0..0,
+            text: text.into(),
+            selection: Selection::caret(0),
+        });
+    }
+    r.idle(3);
+    let click = |r: &mut Running, label: &str| {
+        let p = r
+            .widget(label)
+            .unwrap_or_else(|| panic!("{label} missing from {:?}", r.labels()));
+        r.click(p.center());
+    };
+    let content = |r: &mut Running, id| {
+        let Editor::TextFile(doc) = r.editor(id) else {
+            panic!()
+        };
+        doc.text().to_owned()
+    };
+    compare_from_tab_menu(&mut r);
+    press(&mut r, Key::ArrowRight);
+    click(&mut r, "采用右侧改动…");
+    assert!(r.widget("应用改动").is_some());
+    press(&mut r, Key::Escape);
+    assert!(r.app.open_comparison.is_some());
+    assert!(r.widget("应用改动").is_none());
+    assert_eq!(content(&mut r, left), old);
+    click(&mut r, "采用右侧改动…");
+    click(&mut r, "应用改动");
+    r.idle(5);
+    assert!(r.app.open_comparison.is_none() && r.app.error.is_none());
+    assert_eq!(r.app.mounted, Some(left));
+    assert_eq!(content(&mut r, left), "第一处\n不动\n二\n补充\n结尾");
+    assert_eq!(content(&mut r, right), new);
+    let Editor::TextFile(doc) = r.editor(left) else {
+        panic!()
+    };
+    assert_eq!(
+        doc.selection(),
+        Selection::caret(old.find("第二处").unwrap())
+    );
+    r.pass(vec![egui::Event::Key {
+        key: Key::Z,
+        physical_key: Some(Key::Z),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    }]);
+    r.idle(4);
+    assert_eq!(content(&mut r, left), old);
+    assert_eq!(content(&mut r, right), new);
+}
+
+#[test]
 fn source_comparison_scrolls_both_sides_and_jumps_to_a_specific_line() {
     use crate::editor::Editor;
     use weave_text_editor::edit::{Edit, Selection};

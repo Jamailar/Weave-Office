@@ -98,6 +98,7 @@ impl Comparison {
             groups,
             index: 0,
             scroll: Default::default(),
+            confirming: false,
         })
     }
 
