@@ -45,6 +45,7 @@
 
 - **一条文件标签栏**：合同、报价表、路演稿、发票 PDF、笔记和配置文件可以混排在同一行，同类文件也能开多个；切走再切回，光标、选区、滚动、缩放、撤销历史和未保存内容都还在。
 - **搜索标签和最近文件**　点标题栏放大镜或按 `Ctrl+Shift+O`（macOS 用 `⇧⌘O`）。输入文件名或目录片段，按 Tab 切换列表，用 ↑、↓ 选择，按回车打开，按 Esc 返回编辑。可查找尚未保存的标签，也能按所在目录区分同名文件。首页和文件菜单也能打开最近文件。搜索不会扫描文件夹。
+- **跨文档查找**　在标签搜索框按 `Shift+Tab` 切到“正文”。输入关键词，按 ↑、↓ 和回车定位到段落、单元格、幻灯片、PDF 页或源码行。搜索从当前标签开始，包含已写入编辑器的未保存修改，最多列出 200 处。只查打开的文档，不读取最近文件的内容。
 - **管理本机记录**　最多可固定 16 个文件，也能逐项移除。在“设置 → 常规”中可清除记录或关闭最近文件和已关闭标签的记录。两种操作都会保留固定项和磁盘上的文件。要去掉固定项，可取消固定或从列表移除。崩溃恢复副本由程序单独管理。
 - **重新打开关闭的标签**　按 `Ctrl+Shift+R`（macOS 用 `⇧⌘R`），或使用文件菜单、标签右键菜单。当前会话保留最近 16 份已关闭文件的路径和原标签位置，重开时读取磁盘上的最新内容。已放弃的修改不会恢复。
 - **整理标签**　拖到另一个标签的左半边或右半边，将文件排在它之前或之后。按住拖到标签栏边缘可以继续滚动，也可直接在标签栏上滚动鼠标滚轮。中键关闭单个标签，右键可关闭一侧的标签或复制文件路径。关闭有修改的文件时仍会询问是否保存。
@@ -133,12 +134,14 @@ weave-office create 报价.xlsx
 weave-office set 报价.xlsx /Sheet1/B2 value=1280
 weave-office view 报价.xlsx cells --json
 weave-office add 合同.docx /body --type paragraph text="甲乙双方……"
+weave-office find 合同.docx 甲乙双方 --json
 weave-office view 路演.pptx outline
 weave-office export 合同.docx 合同.pdf
 weave-office help agent      # 打印给 AI 读的完整使用说明
 ```
 
-- 动词：`create` `info` `view` `get` `set` `add` `remove` `commands` `run` `batch` `export` `help`。
+- 可用命令包括 `create` `info` `view` `find` `get` `set` `add` `remove` `commands` `run` `batch` `export` `help`。
+- [查找文本](docs/cli.md#查找文本)可以返回文档路径、行列号、字节范围和带有匹配位置的摘要。用 `--formulas` 搜工作表公式，或用 `--source` 直接搜源码和标记。
 - 支持按路径读写正文、[Word 表格](docs/cli.md#读写-word-表格)、工作表、幻灯片和 PDF，例如 `/body/table[1]/row[2]/cell[3]` 和 `/Sheet1/A1:C10`。
 - `--json` 输出统一的 `{"ok":…,"data"|"error":…}` 信封，错误带错误码、修改建议和最相近的候选命令。
 - 稀疏表格可用 `view 报价.xlsx cells --json` 读取实际有值的单元格。用 `'values:=[[1,2],[3,4]]'` 写入时，单格地址是起始位置，显式区域限定写入边界。

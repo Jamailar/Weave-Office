@@ -43,6 +43,7 @@ enum Action {
     /// confirmed save/export requests behind the deferred open.
     OpenExternal(PathBuf),
     Activate(TabId),
+    RevealMatch(TabId, Box<weave_cli::content::Hit>),
     SaveAll,
     Save(TabId, bool),
     SaveTo(TabId, PathBuf),
@@ -694,6 +695,19 @@ impl WeaveApp {
             let Some(action) = self.actions.pop_front() else {
                 break;
             };
+            if self.dialog_focus.is_some()
+                && matches!(
+                    action,
+                    Action::Activate(_) | Action::Open(_) | Action::RevealMatch(..)
+                )
+            {
+                // Let the originating editor render once without the modal
+                // before parking its widget memory. Otherwise the stale layer
+                // consumes focus on return, or collapses a same-tab selection.
+                self.actions.push_front(action);
+                ctx.request_repaint();
+                break;
+            }
             if matches!(action, Action::OpenExternal(_) | Action::ReopenClosed)
                 && (self.blocking_dialog_open() || self.editor_blocks_host_navigation())
             {
@@ -738,6 +752,18 @@ impl WeaveApp {
                     self.reveal_tab = Some(id);
                     self.panes.present(Some(id));
                     Ok(())
+                }
+                Action::RevealMatch(id, hit) => {
+                    // Activation may have failed because the previous tab
+                    // rejected an edit. Never select text in its place.
+                    if self.mounted == Some(id)
+                        && self.host.workspace.active() == Some(id)
+                        && let Some(doc) = self.host.documents.get_mut(&id)
+                    {
+                        tab_search::reveal(&mut doc.editor, &hit)
+                    } else {
+                        Ok(())
+                    }
                 }
                 Action::SaveAll => self.begin_save_all(),
                 Action::Save(id, save_as) => self.save(id, save_as).map(|_| ()),

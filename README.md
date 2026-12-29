@@ -45,6 +45,7 @@ Most of us bounce between a word processor, a spreadsheet, a slide tool, a PDF r
 
 - **One row of file tabs.** A contract, a quote, a pitch deck, a PDF invoice, your notes and a config file sit side by side, and you can open several of the same kind. Switch away and back, and the caret, selection, scroll position, zoom, undo history and unsaved changes are all still there.
 - **Search tabs and recent files** with `Ctrl+Shift+O` on Windows or Linux and `⇧⌘O` on macOS. Type part of a filename or folder, press Tab to change lists, then use ↑, ↓ and Enter. Esc returns to your edit. Open Tabs includes unsaved documents. Recent Files also works from the File menu and start page. Searching the list never scans a folder.
+- **Search across open documents.** Press `Shift+Tab` in the tab finder to search content. Type a phrase, then use ↑, ↓ and Enter to jump to a paragraph, cell, slide, PDF page or line of source. Search starts in the active tab and includes unsaved changes in the document model. It lists up to 200 hits and never reads files from history.
 - **Manage local history.** Pin up to 16 files or remove individual entries. Settings → General lets you clear history or stop recording recent files and closed tabs. Both choices keep your pins and all files on disk. Unpin a file or remove its entry to take it off the pinned list. Crash recovery has separate storage.
 - **Reopen a closed tab** with `Ctrl+Shift+R` on Windows or Linux and `⇧⌘R` on macOS. The File and tab menus offer the same command. During this session you can reopen up to 16 saved files at their former tab positions. Reopening reads the current file on disk. Discarded edits stay discarded.
 - **Arrange tabs.** Drop a tab on the left or right half of another to move it before or after that file. Hold it near either end of the strip to scroll. You can also use the mouse wheel over the tabs. Middle-click to close one tab, or right-click to close tabs on one side or copy the file path. You still get a prompt for unsaved changes.
@@ -133,12 +134,14 @@ weave-office create quote.xlsx
 weave-office set quote.xlsx /Sheet1/B2 value=1280
 weave-office view quote.xlsx cells --json
 weave-office add contract.docx /body --type paragraph text="Both parties agree…"
+weave-office find contract.docx "both parties" --json
 weave-office view pitch.pptx outline
 weave-office export contract.docx contract.pdf
 weave-office help agent      # prints the full guide written for AI agents
 ```
 
-- Verbs: `create` `info` `view` `get` `set` `add` `remove` `commands` `run` `batch` `export` `help`.
+- Available commands include `create` `info` `view` `find` `get` `set` `add` `remove` `commands` `run` `batch` `export` `help`.
+- Use `find` to locate text by document path, line, column and UTF-8 byte range. Use `--formulas` for spreadsheet formulas or `--source` to search code and markup directly.
 - Use paths such as `/body/p[3]`, `/body/table[1]/row[2]/cell[3]`, `/Sheet1/A1:C10`, `/slide[2]/shape[1]` and `/page[4]`.
 - `--json` returns one envelope, `{"ok":…,"data"|"error":…}`; errors carry a code, a suggested fix and the closest matching commands.
 - Read distant populated cells with `view quote.xlsx cells --json`. When writing a matrix with `'values:=[[1,2],[3,4]]'`, a single address is the origin and an explicit range bounds the write.

@@ -406,6 +406,7 @@ pub(super) fn document_caption(
     label: &str,
     location: &str,
     selected: bool,
+    highlight: Option<std::ops::Range<usize>>,
 ) -> bool {
     use crate::icons;
     use egui::{FontId, Rect, vec2};
@@ -439,16 +440,47 @@ pub(super) fn document_caption(
     let elided = title.elided;
     let top = rect.center().y - 8.5 - title.size().y * 0.5;
     clip.galley(egui::pos2(left, top), title, color);
-    // Keep the immediate parent visible for same-named files under long prefixes.
     let font = FontId::proportional(12.0);
-    let galley = clip.layout_no_wrap(location.to_owned(), font, detail);
     let path_rect = Rect::from_min_max(
         egui::pos2(left, rect.top()),
         rect.right_bottom() - vec2(8.0, 0.0),
     );
-    let x = left.min(path_rect.right() - galley.size().x);
+    // In a narrow picker, keep the match in view. For file paths, show
+    // the end of the path so the immediate parent remains visible.
+    let (galley, x) = if let Some(span) = highlight {
+        use egui::{
+            Color32, TextFormat,
+            text::{CCursor, LayoutJob},
+        };
+        let normal = TextFormat::simple(font, detail);
+        let mark = TextFormat {
+            background: Color32::from_rgb(255, 222, 122),
+            color: Color32::from_rgb(42, 34, 8),
+            ..normal.clone()
+        };
+        let prefix = &location[..span.start];
+        let matched = &location[span.clone()];
+        let mut job = LayoutJob::default();
+        job.append(prefix, 0.0, normal.clone());
+        job.append(matched, 0.0, mark);
+        job.append(&location[span.end..], 0.0, normal);
+        let galley = clip.layout_job(job);
+        let at = |i| galley.pos_from_cursor(CCursor::new(i)).left();
+        let start = prefix.chars().count();
+        let width = path_rect.width().max(1.0);
+        let mid = (at(start) + at(start + matched.chars().count())) * 0.5;
+        let offset = (mid - width * 0.5)
+            .min(at(start))
+            .clamp(0.0, (galley.size().x - width).max(0.0));
+        (galley, left - offset)
+    } else {
+        let galley = clip.layout_no_wrap(location.to_owned(), font, detail);
+        let x = left.min(path_rect.right() - galley.size().x);
+        (galley, x)
+    };
+    let clipped = galley.size().x > path_rect.width();
     let y = rect.center().y + 9.0 - galley.size().y * 0.5;
     clip.with_clip_rect(path_rect)
         .galley(egui::pos2(x, y), galley, detail);
-    x < left || elided
+    clipped || elided
 }

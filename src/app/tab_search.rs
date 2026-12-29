@@ -1,6 +1,9 @@
 //! Search open tabs (including unsaved documents) and local file history.
 //! Filter in memory. Only opening an explicit recent result can read a file.
 
+mod content;
+pub(super) use content::reveal;
+
 use super::recent::Change;
 use super::*;
 use crate::icons::{self, Icon};
@@ -18,18 +21,21 @@ pub(super) struct Search {
     reveal: bool,
     composing: bool,
     previous_focus: Option<egui::Id>,
+    contents: content::Contents,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scope {
     Tabs,
     Recent,
+    Contents,
 }
 
 #[derive(Debug, Hash)]
 enum Target {
     Tab(TabId),
     File(PathBuf),
+    Hit(usize, std::ops::Range<usize>),
 }
 
 struct Entry {
@@ -113,11 +119,20 @@ impl WeaveApp {
             search.restore_focus(ctx);
             return false;
         }
-        match search.show(ctx) {
+        match search.show(ctx, &self.host) {
             Choice::Open(id) if self.host.workspace.tab(id).is_some() => {
                 self.actions.push_front(Action::Activate(id));
             }
             Choice::File(path) => self.actions.push_front(Action::Open(path)),
+            Choice::Hit(index) => {
+                if let Some(row) = search.contents.rows.get(index)
+                    && self.host.workspace.tab(row.tab).is_some()
+                {
+                    self.actions
+                        .push_front(Action::RevealMatch(row.tab, Box::new(row.hit.clone())));
+                    self.actions.push_front(Action::Activate(row.tab));
+                }
+            }
             Choice::Edit(change) => {
                 self.change_history(change);
                 if self.error.is_none() {
@@ -134,6 +149,9 @@ impl WeaveApp {
             _ => {}
         }
         search.restore_focus(ctx);
+        // The modal layer still owns this pass. Restore the original focus
+        // once more after the editor can accept it (also covers Escape).
+        self.dialog_focus = self.mounted.map(|tab| (tab, search.previous_focus));
         ctx.request_repaint();
         true
     }
@@ -143,6 +161,7 @@ impl WeaveApp {
 enum Choice {
     Open(TabId),
     File(PathBuf),
+    Hit(usize),
     Edit(Change),
     Pending,
     Cancel,
@@ -188,6 +207,7 @@ impl Search {
             reveal: true,
             composing: false,
             previous_focus,
+            contents: content::Contents::default(),
         }
     }
 
@@ -225,9 +245,16 @@ impl Search {
     }
 
     fn filter(&mut self) {
+        self.contents
+            .reset(self.scope == Scope::Contents && !self.query.is_empty());
+        self.rows.clear();
+        self.highlighted = 0;
+        self.reveal = true;
+        if self.scope == Scope::Contents {
+            return;
+        }
         let folded = self.query.to_lowercase();
         let words: Vec<_> = folded.split_whitespace().collect();
-        self.rows.clear();
         for (i, entry) in self.entries.iter().enumerate() {
             if self.scope != entry.scope() {
                 continue;
@@ -247,8 +274,14 @@ impl Search {
                 .filter(|word| !self.entries[i].name_folded.contains(**word))
                 .count()
         });
-        self.highlighted = 0;
-        self.reveal = true;
+    }
+
+    fn entry(&self, index: usize) -> &Entry {
+        if self.scope == Scope::Contents {
+            &self.contents.rows[index].entry
+        } else {
+            &self.entries[self.rows[index]]
+        }
     }
 
     fn keys(&mut self, input: &mut egui::InputState) -> (bool, bool, bool, bool) {
@@ -263,12 +296,12 @@ impl Search {
         if ime {
             return (false, false, false, false);
         }
-        if input.consume_key(Modifiers::NONE, Key::Tab)
-            || input.consume_key(Modifiers::SHIFT, Key::Tab)
-        {
-            self.switch(match self.scope {
-                Scope::Tabs => Scope::Recent,
-                Scope::Recent => Scope::Tabs,
+        let backwards = input.consume_key(Modifiers::SHIFT, Key::Tab);
+        if backwards || input.consume_key(Modifiers::NONE, Key::Tab) {
+            self.switch(match (self.scope, backwards) {
+                (Scope::Tabs, false) | (Scope::Contents, true) => Scope::Recent,
+                (Scope::Recent, false) | (Scope::Tabs, true) => Scope::Contents,
+                (Scope::Contents, false) | (Scope::Recent, true) => Scope::Tabs,
             });
         }
         (
@@ -301,6 +334,7 @@ impl Search {
                     .hint_text(match self.scope {
                         Scope::Tabs => tr("搜索已打开的文件名或目录…"),
                         Scope::Recent => tr("搜索最近的文件名或目录…"),
+                        Scope::Contents => tr("搜索所有打开的文档内容…"),
                     })
                     .font(FontId::proportional(15.0))
                     .frame(egui::Frame::NONE)
@@ -322,7 +356,7 @@ impl Search {
         ui.separator();
     }
 
-    fn show(&mut self, ctx: &egui::Context) -> Choice {
+    fn show(&mut self, ctx: &egui::Context, host: &Host) -> Choice {
         let id = egui::Id::unique("weave-search-open-tabs");
         let (up, down, enter, cancel) = ctx.input_mut(|input| self.keys(input));
         if cancel {
@@ -345,10 +379,11 @@ impl Search {
             )
             .show(ctx, |ui| {
                 ui.set_width(width);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (scope, label) in [
                         (Scope::Tabs, tr("已打开的标签")),
                         (Scope::Recent, tr("最近文件")),
+                        (Scope::Contents, tr("正文")),
                     ] {
                         if ui
                             .selectable_label(self.scope == scope, label)
@@ -360,14 +395,45 @@ impl Search {
                     }
                 });
                 self.field(ui);
-                let count = self.rows.len();
+                let content = self.scope == Scope::Contents;
+                let count = if content {
+                    ui.horizontal_wrapped(|ui| {
+                        let case = ui.checkbox(&mut self.contents.match_case, tr("区分大小写"));
+                        let word = ui.checkbox(&mut self.contents.whole_word, tr("全词匹配"));
+                        if case.changed() || word.changed() {
+                            self.filter();
+                        }
+                    });
+                    if !self.composing {
+                        if enter {
+                            self.contents.submit();
+                        }
+                        self.contents.tick(ctx, host, &self.query);
+                    }
+                    self.contents.status(ui);
+                    self.contents.rows.len()
+                } else {
+                    self.rows.len()
+                };
+                let enter = if content {
+                    !self.composing && self.contents.take_submit()
+                } else {
+                    enter
+                };
                 if count == 0 {
+                    if content && self.contents.busy() {
+                        return;
+                    }
                     ui.weak(match self.scope {
                         Scope::Tabs => tr("没有匹配的标签"),
                         Scope::Recent if self.history_off && self.query.is_empty() => {
                             tr("未记录最近文件")
                         }
                         Scope::Recent => tr("没有匹配的文件"),
+                        Scope::Contents if self.query.is_empty() => {
+                            tr("输入要查找的文字。只搜索打开的文档，包含未保存的修改。")
+                        }
+                        Scope::Contents => tr("没有匹配的内容"),
                     });
                     return;
                 }
@@ -376,8 +442,13 @@ impl Search {
                     self.reveal = true;
                 }
                 if enter {
-                    choice = self.entries[self.rows[self.highlighted]].open();
+                    choice = self.entry(self.highlighted).open();
                 }
+                let max_height = if content {
+                    (max_height - 76.0).max(ROW)
+                } else {
+                    max_height
+                };
                 let mut list = egui::ScrollArea::vertical()
                     .max_height(max_height)
                     .animated(false);
@@ -390,7 +461,7 @@ impl Search {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 list.show_rows(ui, ROW, count, |ui, visible| {
                     for row in visible {
-                        let entry = &self.entries[self.rows[row]];
+                        let entry = self.entry(row);
                         let picked = entry.button(ui, row == self.highlighted);
                         if picked != Choice::Pending {
                             choice = picked;
@@ -403,6 +474,7 @@ impl Search {
                         RichText::new(match self.scope {
                             Scope::Tabs => tr("↑ ↓ 选择    Enter 切换    Esc 取消"),
                             Scope::Recent => tr("↑ ↓ 选择    Enter 打开    Esc 取消"),
+                            Scope::Contents => tr("↑ ↓ 选择    Enter 定位    Esc 取消"),
                         })
                         .small()
                         .weak(),
@@ -448,6 +520,7 @@ impl Entry {
         match self.target {
             Target::File(_) => Scope::Recent,
             Target::Tab(_) => Scope::Tabs,
+            Target::Hit(..) => Scope::Contents,
         }
     }
 
@@ -455,6 +528,7 @@ impl Entry {
         match &self.target {
             Target::Tab(id) => Choice::Open(*id),
             Target::File(path) => Choice::File(path.clone()),
+            Target::Hit(index, _) => Choice::Hit(*index),
         }
     }
 
@@ -530,15 +604,26 @@ impl Entry {
             };
             ui.painter().rect_filled(rect.shrink(1.0), 5, fill);
         }
-        let response =
-            if tabs::document_caption(ui, rect, self.kind, &label, &self.location, selected) {
-                response.on_hover_ui(|ui| {
-                    ui.label(&self.title);
-                    ui.weak(&self.location);
-                })
-            } else {
-                response
-            };
+        let highlight = match &self.target {
+            Target::Hit(_, span) => Some(span.clone()),
+            _ => None,
+        };
+        let response = if tabs::document_caption(
+            ui,
+            rect,
+            self.kind,
+            &label,
+            &self.location,
+            selected,
+            highlight,
+        ) {
+            response.on_hover_ui(|ui| {
+                ui.label(&self.title);
+                ui.weak(&self.location);
+            })
+        } else {
+            response
+        };
         if response.clicked() {
             self.open()
         } else {
@@ -624,7 +709,7 @@ mod tests {
         };
         let mut result = Choice::Pending;
         ctx.run_ui(input, |ui| {
-            let choice = search.show(ui.ctx());
+            let choice = search.show(ui.ctx(), &Host::default());
             if choice != Choice::Pending {
                 result = choice;
             }

@@ -310,7 +310,7 @@ fn draft_row(ui: &mut egui::Ui, meta: &Manifest, mut selected: Option<&mut bool>
                 *checked = !*checked;
             }
         }
-        if tabs::document_caption(ui, rect, kind, &meta.title, &location, false) {
+        if tabs::document_caption(ui, rect, kind, &meta.title, &location, false, None) {
             row.on_hover_ui(|ui| {
                 ui.label(&meta.title);
                 ui.weak(&location);

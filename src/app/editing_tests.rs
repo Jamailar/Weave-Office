@@ -508,3 +508,201 @@ fn a_spreadsheets_ribbon_takes_clicks_after_switching_back_from_a_new_presentati
     running.click(button.center());
     assert!(running.editor(sheet).history_available().0);
 }
+
+fn open_content_search(r: &mut Running) {
+    let key = |key, modifiers| egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let command = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+    r.pass(vec![key(Key::O, command)]);
+    r.idle(3);
+    assert!(r.app.tab_search.is_some());
+    r.pass(vec![key(Key::Tab, egui::Modifiers::SHIFT)]);
+    r.idle(2);
+}
+
+/// Exercise the live modal and the following editor frames. A selection
+/// applied while egui is still blocking the editor disappears one pass later.
+fn choose_match(r: &mut Running, query: &str, snippet: &str) {
+    open_content_search(r);
+    r.type_text(query);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let rect = loop {
+        r.idle(2);
+        let label = r.labels().into_iter().find(|s| s.contains(snippet));
+        if let Some(label) = label
+            && let Some(rect) = r.widget(&label)
+        {
+            break rect;
+        }
+        assert!(std::time::Instant::now() < deadline, "{:?}", r.labels());
+        std::thread::yield_now();
+    };
+    r.click(rect.center());
+    r.idle(4);
+    assert!(r.app.tab_search.is_none());
+}
+
+#[test]
+fn typing_and_pressing_enter_together_waits_for_the_first_content_match() {
+    use crate::editor::Editor;
+    let (mut r, id) = Running::new(DocumentKind::PlainText);
+    r.type_text("前面 Atlas 后面 Atlas");
+    open_content_search(&mut r);
+    r.pass(vec![
+        egui::Event::Text("atlas".into()),
+        egui::Event::Key {
+            key: Key::Enter,
+            physical_key: Some(Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while r.app.tab_search.is_some() {
+        r.idle(1);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    r.idle(5);
+    let Editor::TextFile(doc) = r.editor(id) else {
+        panic!()
+    };
+    let start = doc.text().find("Atlas").unwrap();
+    assert_eq!(doc.selection().range(), start..start + 5);
+}
+
+#[test]
+fn choosing_a_content_match_in_the_active_tab_accepts_the_next_paste() {
+    use crate::editor::Editor;
+    let (mut r, id) = Running::new(DocumentKind::PlainText);
+    r.type_text("前面 Atlas 标记");
+    choose_match(&mut r, "Atlas", "前面 Atlas 标记");
+    let Editor::TextFile(doc) = &r.app.host.documents[&id].editor else {
+        panic!()
+    };
+    assert_eq!(&doc.text()[doc.selection().range()], "Atlas");
+    r.pass(vec![egui::Event::Paste("核对".into())]);
+    r.idle(3);
+    let Editor::TextFile(doc) = &r.app.host.documents[&id].editor else {
+        panic!()
+    };
+    assert_eq!(doc.text(), "前面 核对 标记");
+}
+
+#[test]
+fn returning_to_the_origin_of_a_content_jump_accepts_the_first_paste() {
+    use crate::editor::Editor;
+    use weave_text_editor::edit::{Edit, Selection};
+    let (mut r, origin) = Running::after(&[DocumentKind::PlainText], DocumentKind::PlainText);
+    let first = r.app.host.workspace.tabs()[0].id;
+    let Editor::TextFile(other) = r.editor(first) else {
+        panic!()
+    };
+    other.apply(Edit {
+        range: 0..0,
+        text: "合同 Atlas 核对".into(),
+        selection: Selection::caret(0),
+    });
+    r.type_text("原稿");
+    choose_match(&mut r, "Atlas", "合同 Atlas 核对");
+    assert_eq!(r.app.mounted, Some(first));
+    let Editor::TextFile(other) = r.editor(first) else {
+        panic!()
+    };
+    assert_eq!(&other.text()[other.selection().range()], "Atlas");
+    r.app.actions.push_back(Action::Activate(origin));
+    r.idle(8);
+    assert_eq!(r.app.mounted, Some(origin));
+    r.pass(vec![egui::Event::Paste("已审核".into())]);
+    r.idle(3);
+    let Editor::TextFile(source) = r.editor(origin) else {
+        panic!()
+    };
+    assert_eq!(source.text(), "原稿已审核");
+}
+
+#[test]
+fn choosing_a_pdf_hit_selects_only_the_matched_glyphs_on_the_right_page() {
+    use crate::editor::Editor;
+    use weave_cli::engines::{Doc, Kind};
+    let mut fixture = Doc::blank(Kind::Pdf, None).unwrap();
+    fixture
+        .execute("page_insert_blank", json!({"at":2}))
+        .unwrap();
+    fixture
+        .execute(
+            "page_add_text",
+            json!({"page":2,"text":"Atlas Launchpad summary","at":[50,690]}),
+        )
+        .unwrap();
+    let Doc::Pdf { automation, .. } = fixture else {
+        panic!()
+    };
+    let bytes = automation.session().docs()[0].bytes.as_ref().clone();
+    let (mut r, source) = Running::new(DocumentKind::PlainText);
+    let id = r
+        .app
+        .host
+        .open_generated_pdf("Samples.pdf", bytes.clone(), None)
+        .unwrap();
+    r.idle(8);
+    r.app.actions.push_back(Action::Activate(source));
+    r.idle(5);
+    choose_match(&mut r, "launchpad", "Atlas Launchpad summary");
+    assert_eq!(r.app.mounted, Some(id));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        r.idle(2);
+        let Editor::Pdf(app) = r.editor(id) else {
+            panic!()
+        };
+        let (index, key) = app.active_ids().unwrap();
+        let view = &app.views[index];
+        if let Some(selected) = view.selected_text() {
+            assert_eq!(selected, "Launchpad");
+            assert_eq!(view.current, 1);
+            assert_eq!(app.session.get(key).unwrap().bytes.as_ref(), &bytes);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "PDF selection did not appear"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn choosing_a_content_match_in_a_distant_cell_scrolls_both_axes_into_view() {
+    use crate::editor::Editor;
+    use gridcraft_engine::core::CellRef;
+    let (mut r, id) = Running::new(DocumentKind::Spreadsheet);
+    r.editor(id)
+        .command(
+            "cell.set",
+            serde_json::json!({"cell":"BZ153","input":"Atlas 资金"}),
+        )
+        .unwrap();
+    r.editor(id)
+        .command("selection.set", serde_json::json!({"cell":"A1"}))
+        .unwrap();
+    r.idle(3);
+    let visible = |editor: &Editor| {
+        let Editor::Sheet(app) = editor else { panic!() };
+        let model = app.session.active().unwrap().wb.active().unwrap();
+        let geo = app.grid.geo.as_ref().unwrap();
+        geo.cells.contains(
+            geo.cell_rect(model, CellRef::parse("BZ153").unwrap())
+                .center(),
+        )
+    };
+    assert!(!visible(r.editor(id)));
+    choose_match(&mut r, "资金", "Atlas 资金");
+    assert!(visible(r.editor(id)));
+}

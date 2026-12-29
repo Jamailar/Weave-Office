@@ -150,6 +150,29 @@ pub fn tr(text: &str) -> &str {
         "新建文件" => "New File",
         "最近文件" => "Recent Files",
         "已打开的标签" => "Open Tabs",
+        "正文" => "Contents",
+        "搜索所有打开的文档内容…" => "Search inside open documents…",
+        "区分大小写" => "Match case",
+        "全词匹配" => "Whole word",
+        "正在搜索打开的文档…" => "Searching open documents…",
+        "找到后将定位到首处匹配，按 Esc 取消。" => {
+            "Opening the first match when ready. Press Esc to cancel."
+        }
+        "只显示前 200 处匹配，请缩小搜索范围。" => {
+            "Showing the first 200 matches. Refine your search for more."
+        }
+        "有 1 份文档未能完整搜索。" => "1 document could not be fully searched.",
+        "有 {} 份文档未能完整搜索。" => "{} documents could not be fully searched.",
+        "输入要查找的文字。只搜索打开的文档，包含未保存的修改。" => {
+            "Search inside open documents, including unsaved changes."
+        }
+        "没有匹配的内容" => "No matching content",
+        "↑ ↓ 选择    Enter 定位    Esc 取消" => {
+            "↑ ↓ Select    Enter Go to match    Esc Cancel"
+        }
+        "文档内容已变化，请重新搜索。" => {
+            "The document changed. Please search again."
+        }
         "固定到列表顶部" => "Pin to top",
         "取消固定" => "Unpin",
         "从列表移除" => "Remove from list",
