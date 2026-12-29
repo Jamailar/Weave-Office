@@ -58,11 +58,26 @@ impl<'a> Matcher<'a> {
     }
 
     /// Stop as soon as the consumer returns false, without materializing every hit.
-    pub(crate) fn visit(&mut self, text: &str, mut emit: impl FnMut(Range<usize>) -> bool) {
+    pub(crate) fn visit(&mut self, text: &str, emit: impl FnMut(Range<usize>) -> bool) {
+        self.visit_range(text, 0..text.len(), emit);
+    }
+
+    /// Emit offsets relative to the requested slice. Word boundaries always
+    /// see the original neighboring characters, even outside the selection.
+    pub(crate) fn visit_range(
+        &mut self,
+        source: &str,
+        bounds: Range<usize>,
+        mut emit: impl FnMut(Range<usize>) -> bool,
+    ) {
         if self.query.is_empty() {
             return;
         }
-        let accept = |range: &Range<usize>| !self.whole_word || word_boundaries(text, range);
+        let base = bounds.start;
+        let text = &source[bounds];
+        let accept = |range: &Range<usize>| {
+            !self.whole_word || word_boundaries(source, &(base + range.start..base + range.end))
+        };
         let n = self.needle.len();
         if n == 0 {
             for (at, s) in text.match_indices(self.query) {
@@ -73,8 +88,15 @@ impl<'a> Matcher<'a> {
             }
             return;
         }
-        let Some(resume) = self.filter_initial(text, &mut emit) else {
-            return;
+        let resume = if self.whole_word && text.len() != source.len() {
+            // The short-query filter checks boundaries within its input.
+            // Use the full boundary predicate above for partial words.
+            0
+        } else {
+            let Some(resume) = self.filter_initial(text, &mut emit) else {
+                return;
+            };
+            resume
         };
         let mut matched = 0;
         if text[resume..].is_ascii() {

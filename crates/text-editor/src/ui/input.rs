@@ -201,8 +201,13 @@ pub(super) fn collect(app: &mut TextApp, ui: &Ui) -> (Passes, Batch) {
     }
     let mut passes = Passes::default();
     let markdown = app.kind == Kind::Markdown;
-    let editable =
-        !(markdown && app.view == View::Reading) && ui.memory(|m| m.has_focus(app.text_id()));
+    let reading = markdown && app.view == View::Reading;
+    let focused = ui.memory(|m| m.focused());
+    let editable = !reading && focused == Some(app.text_id());
+    // Clicking a Replace button leaves neither the document nor an input
+    // field focused. Only in that gap should the document get undo/redo.
+    // A focused search, replacement or sidebar field owns its own history.
+    let find_history = !reading && app.find.open && app.find.goto.is_none() && focused.is_none();
     let code = editable && !markdown && !app.language.is_plain();
     if !editable {
         // Preedit in a search field must not suppress Return in the document.
@@ -242,7 +247,12 @@ pub(super) fn collect(app: &mut TextApp, ui: &Ui) -> (Passes, Batch) {
                     modifiers,
                     pressed: true,
                     ..
-                } => binding(*key, *modifiers, editable, markdown),
+                } => binding(
+                    *key,
+                    *modifiers,
+                    editable || (find_history && matches!(key, Key::Z | Key::Y)),
+                    markdown,
+                ),
                 Event::Text(text) if code && !app.cache.composing => bracket(text),
                 _ => None,
             };

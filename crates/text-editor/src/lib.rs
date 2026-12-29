@@ -26,6 +26,7 @@ mod ui;
 use edit::{Edit, Selection};
 use egui::text::{CCursor, CCursorRange};
 use serde_json::{Value, json};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 pub use file::Format;
@@ -50,6 +51,14 @@ pub enum View {
     Reading,
 }
 
+struct Searched {
+    generation: u64,
+    query: String,
+    match_case: bool,
+    whole_word: bool,
+    bounds: Range<usize>,
+}
+
 #[derive(Default)]
 struct Find {
     open: bool,
@@ -58,11 +67,12 @@ struct Find {
     replacement: String,
     match_case: bool,
     whole_word: bool,
+    in_selection: bool,
     /// Matches in the current text (byte ranges), and which one is selected.
     matches: matches::Matches,
     current: Option<usize>,
     /// The text and options the matches were computed for.
-    searched: Option<(u64, String, bool, bool)>,
+    searched: Option<Searched>,
     focus: bool,
     goto: Option<String>,
 }
@@ -561,14 +571,27 @@ impl TextApp {
             }
             "edit.selectAll" => self.select(Selection::new(0, self.text.len())),
             "edit.find" => {
+                let range = selection.range();
+                let current = self.find.current.and_then(|i| self.find.matches.get(i));
+                // Switching between Find and Replace must not narrow the
+                // original scope to the match selected by the search bar.
+                let keep = self.find.open
+                    && self.find.goto.is_none()
+                    && (self.find.in_selection || current.as_ref() == Some(&range));
+                if !keep {
+                    self.find.in_selection = false;
+                    let selected = &self.text[range.clone()];
+                    self.history
+                        .set_bookmark((!range.is_empty()).then_some(range));
+                    // Avoid putting a whole file in a single-line field.
+                    if !selected.is_empty() && selected.len() <= 4096 && !selected.contains('\n') {
+                        self.find.query = selected.to_owned();
+                    }
+                }
                 self.find.open = true;
                 self.find.replace = false;
                 self.find.goto = None;
                 self.find.focus = true;
-                let selected = &self.text[selection.range()];
-                if !selected.is_empty() && !selected.contains('\n') {
-                    self.find.query = selected.to_owned();
-                }
             }
             "edit.replace" => {
                 self.command("edit.find", json!({}))?;
@@ -582,6 +605,7 @@ impl TextApp {
                     let column = params.get("column").and_then(Value::as_u64).unwrap_or(1);
                     self.jump_to_position(index(line), index(column));
                 } else {
+                    self.clear_find_scope();
                     self.find.open = true;
                     self.find.goto = Some(String::new());
                     self.find.focus = true;
@@ -934,31 +958,53 @@ impl TextApp {
         self.select(Selection::new(m.start, m.end));
     }
 
+    fn clear_find_scope(&mut self) {
+        self.history.set_bookmark(None);
+        self.find.in_selection = false;
+        self.find.matches = Default::default();
+        self.find.current = None;
+        self.find.searched = None;
+    }
+
+    fn search_bounds(&self) -> Range<usize> {
+        if self.find.in_selection {
+            // A collapsed or missing range must never turn Replace All into
+            // a whole-document edit.
+            self.history.bookmark().unwrap_or_default()
+        } else {
+            0..self.text.len()
+        }
+    }
+
     fn refresh_matches(&mut self) {
+        let bounds = self.search_bounds();
         let find = &mut self.find;
-        if find
-            .searched
-            .as_ref()
-            .is_some_and(|(generation, query, case, word)| {
-                *generation == self.generation
-                    && query == &find.query
-                    && *case == find.match_case
-                    && *word == find.whole_word
-            })
-        {
+        if find.searched.as_ref().is_some_and(|last| {
+            last.generation == self.generation
+                && last.query == find.query
+                && last.match_case == find.match_case
+                && last.whole_word == find.whole_word
+                && last.bounds == bounds
+        }) {
             return;
         }
         // Release the previous index before building another large one.
         find.matches = Default::default();
-        find.matches =
-            matches::Matches::search(&self.text, &find.query, find.match_case, find.whole_word);
-        find.current = None;
-        find.searched = Some((
-            self.generation,
-            find.query.clone(),
+        find.matches = matches::Matches::search(
+            &self.text,
+            bounds.clone(),
+            &find.query,
             find.match_case,
             find.whole_word,
-        ));
+        );
+        find.current = None;
+        find.searched = Some(Searched {
+            generation: self.generation,
+            query: find.query.clone(),
+            match_case: find.match_case,
+            whole_word: find.whole_word,
+            bounds,
+        });
     }
 
     fn replace_current(&mut self) {
@@ -986,10 +1032,11 @@ impl TextApp {
         if self.find.matches.is_empty() {
             return Ok(0);
         }
-        let mut out = String::with_capacity(self.text.len());
-        let mut at = 0;
+        let bounds = self.search_bounds();
+        let mut out = String::with_capacity(bounds.len());
+        let mut at = bounds.start;
         let mut count = 0;
-        let limit = file::MAX_BYTES.max(self.text.len());
+        let limit = file::MAX_BYTES.max(self.text.len()) - (self.text.len() - bounds.len());
         for m in self.find.matches.iter_from(0) {
             let unchanged = &self.text[at..m.start];
             if out.len() + unchanged.len() + self.find.replacement.len() > limit {
@@ -1000,14 +1047,14 @@ impl TextApp {
             count += 1;
             at = m.end;
         }
-        if out.len() + (self.text.len() - at) > limit {
+        if out.len() + (bounds.end - at) > limit {
             return Err(self.tr("替换结果过大，未修改文档").into());
         }
-        out.push_str(&self.text[at..]);
+        out.push_str(&self.text[at..bounds.end]);
         self.apply(Edit {
-            range: 0..self.text.len(),
+            selection: Selection::caret(bounds.start),
+            range: bounds,
             text: out,
-            selection: Selection::caret(0),
         });
         Ok(count)
     }
@@ -1536,6 +1583,60 @@ mod tests {
         assert_eq!(app.text(), "one two");
         assert!(app.undo(true));
         assert_eq!(app.text(), "one two!?");
+    }
+
+    #[test]
+    fn scoped_replace_updates_only_the_selection_in_a_mixed_ending_document() {
+        let input = "猫 before\r\n猫一\n猫二\r猫 after";
+        let mut app = TextApp::from_bytes(Kind::PlainText, "scope.txt", input.as_bytes()).unwrap();
+        let start = app.text().find("猫一").unwrap();
+        let end = app.text().find("\n猫 after").unwrap();
+        app.select(Selection::new(end, start));
+        app.command("edit.replace", Value::Null).unwrap();
+        app.find.in_selection = true;
+        app.find.query = "猫".into();
+        app.find.replacement = "海豚🐬".into();
+        app.find_step(true);
+        assert_eq!(app.find.matches.len(), 2);
+        assert_eq!(app.selection().range(), start..start + 3);
+        app.command("edit.find", Value::Null).unwrap();
+        assert_eq!(app.search_bounds(), start..end);
+        app.replace_current();
+        assert_eq!(app.find.matches.len(), 1);
+        assert_eq!(&app.text()[app.search_bounds()], "海豚🐬一\n猫二");
+        assert_eq!(app.replace_all().unwrap(), 1);
+        let expected = "猫 before\r\n海豚🐬一\n海豚🐬二\r猫 after";
+        assert_eq!(app.bytes().unwrap(), expected.as_bytes());
+        assert_eq!(app.replace_all().unwrap(), 0);
+        for _ in 0..2 {
+            assert!(app.undo(false));
+        }
+        assert!(!app.dirty());
+        assert_eq!(app.search_bounds(), start..end);
+        assert_eq!(app.bytes().unwrap(), input.as_bytes());
+        for _ in 0..2 {
+            assert!(app.undo(true));
+        }
+        assert_eq!(app.bytes().unwrap(), expected.as_bytes());
+        assert_eq!(&app.text()[app.search_bounds()], "海豚🐬一\n海豚🐬二");
+    }
+
+    #[test]
+    fn empty_scope_never_expands_to_the_whole_document() {
+        let mut app = TextApp::from_bytes(Kind::Markdown, "doc.md", b"x xxx x").unwrap();
+        app.select(Selection::new(2, 5));
+        app.command("edit.replace", Value::Null).unwrap();
+        app.find.in_selection = true;
+        app.find.query = "x".into();
+        assert_eq!(app.replace_all().unwrap(), 3);
+        assert_eq!(app.text(), "x  x");
+        assert_eq!(app.search_bounds(), 2..2);
+        assert_eq!(app.replace_all().unwrap(), 0);
+        app.history.set_bookmark(None);
+        assert_eq!(app.replace_all().unwrap(), 0);
+        app.clear_find_scope();
+        app.refresh_matches();
+        assert_eq!(app.find.matches.len(), 2);
     }
 
     #[test]

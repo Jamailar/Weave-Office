@@ -52,6 +52,11 @@ pub fn tr(zh: bool, text: &str) -> &str {
         "查找" => "Find",
         "替换" => "Replace",
         "全部替换" => "Replace All",
+        "仅选区" => "Selection only",
+        "替换选区内全部" => "Replace All in Selection",
+        "只在打开查找时所选的文字中查找和替换" => {
+            "Find and replace only in the text selected when you opened Find"
+        }
         "转到行" => "Go to Line",
         "代码块" => "Code block",
         "表格" => "Table",

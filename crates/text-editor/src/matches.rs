@@ -79,19 +79,31 @@ impl Positions {
 
 #[derive(Default)]
 pub(super) struct Matches {
+    /// Keep the dense index local even for a selection near the end of a
+    /// large file. Public lookups use document offsets.
+    origin: usize,
     sparse: Vec<Range<usize>>,
     starts: Positions,
     last_bytes: Positions,
 }
 
 impl Matches {
-    pub fn search(text: &str, query: &str, match_case: bool, whole_word: bool) -> Self {
-        let mut hits = Self::default();
+    pub fn search(
+        text: &str,
+        bounds: Range<usize>,
+        query: &str,
+        match_case: bool,
+        whole_word: bool,
+    ) -> Self {
+        let mut hits = Self {
+            origin: bounds.start,
+            ..Default::default()
+        };
         // Keep short lists cheap. Switch representations when a vector of
         // ranges would cost at least as much as both position indexes.
-        let blocks = text.len().div_ceil(BLOCK);
+        let blocks = bounds.len().div_ceil(BLOCK);
         let limit = (2 * blocks * size_of::<Block>() / size_of::<Range<usize>>()).max(256);
-        Matcher::new(query, match_case, whole_word).visit(text, |hit| {
+        Matcher::new(query, match_case, whole_word).visit_range(text, bounds, |hit| {
             if hits.starts.count == 0 {
                 if hits.sparse.len() < limit {
                     hits.sparse.push(hit);
@@ -124,6 +136,7 @@ impl Matches {
 
     /// First match starting at or after the given caret.
     pub fn starting_at_or_after(&self, byte: usize) -> usize {
+        let byte = byte.saturating_sub(self.origin);
         if self.starts.count == 0 {
             self.sparse.partition_point(|m| m.start < byte)
         } else {
@@ -133,6 +146,7 @@ impl Matches {
 
     /// Count matches ending at or before the given caret.
     pub fn ended_by(&self, byte: usize) -> usize {
+        let byte = byte.saturating_sub(self.origin);
         if self.starts.count == 0 {
             self.sparse.partition_point(|m| m.end <= byte)
         } else {
@@ -151,7 +165,11 @@ impl Matches {
             .iter_from_rank(index)
             .zip(self.last_bytes.iter_from_rank(index))
             .map(|(start, last)| start..last + 1);
-        sparse.iter().cloned().chain(dense)
+        sparse
+            .iter()
+            .cloned()
+            .chain(dense)
+            .map(|r| self.origin + r.start..self.origin + r.end)
     }
 }
 
@@ -159,13 +177,50 @@ impl Matches {
 mod tests {
     use super::*;
 
+    #[test]
+    fn scoped_matches_keep_word_boundaries_and_can_start_inside_a_prior_hit() {
+        for case in [false, true] {
+            let s = "catalog cat bobcat";
+            assert!(Matches::search(s, 0..3, "cat", case, true).is_empty());
+            assert!(Matches::search(s, 15..18, "cat", case, true).is_empty());
+            assert_eq!(
+                Matches::search(s, 8..11, "cat", case, true).get(0),
+                Some(8..11)
+            );
+            assert_eq!(
+                Matches::search("aaa", 1..3, "aa", case, false).get(0),
+                Some(1..3)
+            );
+            let s = "前猫 猫 后猫猫";
+            assert!(Matches::search(s, 3..6, "猫", case, true).is_empty());
+            assert_eq!(
+                Matches::search(s, 7..10, "猫", case, true).get(0),
+                Some(7..10)
+            );
+        }
+    }
+
+    #[test]
+    fn dense_scope_allocates_for_selection_and_reports_absolute_document_ranges() {
+        let offset = 1 << 20;
+        let s = "a".repeat(offset) + &"KK".repeat(800) + "kk";
+        let hits = Matches::search(&s, offset..offset + 3200, "k", false, false);
+        assert_eq!(hits.len(), 1600);
+        assert_eq!(hits.starts.blocks.len(), 3200usize.div_ceil(BLOCK));
+        assert_eq!(hits.ended_by(offset - 9), 0);
+        assert_eq!(hits.ended_by(offset + 5), 3);
+        assert_eq!(hits.starting_at_or_after(offset + 4), 2);
+        assert_eq!(hits.get(1599), Some(offset + 3197..offset + 3200));
+        assert_eq!(hits.ended_by(s.len()), hits.len());
+    }
+
     fn compare(text: &str, query: &str, case: bool, whole: bool, dense: bool) {
         let mut expected = Vec::new();
         Matcher::new(query, case, whole).visit(text, |hit| {
             expected.push(hit);
             true
         });
-        let hits = Matches::search(text, query, case, whole);
+        let hits = Matches::search(text, 0..text.len(), query, case, whole);
         assert_eq!(!hits.starts.blocks.is_empty(), dense);
         assert_eq!(hits.len(), expected.len());
         assert!(hits.iter_from(0).eq(expected.iter().cloned()));
@@ -210,7 +265,7 @@ mod tests {
     #[test]
     fn a_million_single_byte_hits_need_two_bitmaps() {
         let text = "x".repeat(1_048_576);
-        let hits = Matches::search(&text, "x", false, false);
+        let hits = Matches::search(&text, 0..text.len(), "x", false, false);
         assert_eq!(hits.len(), text.len());
         assert_eq!(hits.sparse.capacity(), 0);
         assert_eq!(hits.get(1_048_575), Some(1_048_575..1_048_576));

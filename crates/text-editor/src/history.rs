@@ -16,6 +16,68 @@ struct Change {
     removed: String,
     inserted: String,
     lines: Option<Box<LineChange>>,
+    bookmark: Option<Bookmark>,
+}
+
+/// A range the user wants to keep while the widget selection moves from
+/// match to match. An edit crossing a boundary only leaves the untouched
+/// part inside the range. A replacement wholly inside remains in scope.
+#[derive(Clone)]
+struct Bookmark {
+    id: u64,
+    range: Range<usize>,
+}
+
+impl Bookmark {
+    fn adjust(&mut self, edit: &Range<usize>, added: usize) {
+        let span = &mut self.range;
+        if span.start <= edit.start && edit.end <= span.end {
+            span.end = span.end - edit.len() + added;
+        } else if edit.end <= span.start {
+            span.start = span.start - edit.len() + added;
+            span.end = span.end - edit.len() + added;
+        } else if edit.start < span.start {
+            let remainder = span.end.saturating_sub(edit.end);
+            span.start = edit.start + added;
+            span.end = span.start + remainder;
+        } else if edit.start < span.end {
+            span.end = edit.start;
+        }
+    }
+}
+
+impl Change {
+    fn apply(
+        &mut self,
+        text: &mut String,
+        index: &mut OnceCell<LineIndex>,
+        bookmark: &mut Option<Bookmark>,
+        forward: bool,
+    ) -> usize {
+        let (old, new) = if forward {
+            (&self.removed, &self.inserted)
+        } else {
+            (&self.inserted, &self.removed)
+        };
+        let range = self.at..self.at + old.len();
+        if let Some(lines) = index.get_mut() {
+            lines.replace(text, range.clone(), new);
+        }
+        if let Some(active) = bookmark {
+            // A deletion can collapse a boundary. Swap the exact endpoints
+            // back on undo/redo, even for a selection made after this edit.
+            if let Some(other) = &mut self.bookmark
+                && other.id == active.id
+            {
+                std::mem::swap(&mut active.range, &mut other.range);
+            } else {
+                self.bookmark = Some(active.clone());
+                active.adjust(&range, new.len());
+            }
+        }
+        text.replace_range(range, new);
+        self.at + new.len()
+    }
 }
 
 /// Only documents opened with mixed separators need this map. A deletion
@@ -41,6 +103,8 @@ pub(super) struct History {
     /// The widget can delete and insert in a single pass. Keep its
     /// byte/character mapping current between those operations too.
     index: OnceCell<LineIndex>,
+    bookmark: Option<Bookmark>,
+    next_bookmark: u64,
     /// Number of retained steps preceding the saved text, if that point is
     /// still reachable. A different branch at the same depth is not a match.
     saved_step: Option<usize>,
@@ -49,6 +113,18 @@ pub(super) struct History {
 }
 
 impl History {
+    pub fn bookmark(&self) -> Option<Range<usize>> {
+        self.bookmark.as_ref().map(|b| b.range.clone())
+    }
+
+    pub fn set_bookmark(&mut self, range: Option<Range<usize>>) {
+        self.next_bookmark = self.next_bookmark.wrapping_add(1);
+        self.bookmark = range.map(|range| Bookmark {
+            id: self.next_bookmark,
+            range,
+        });
+    }
+
     pub fn index(&self, text: &str) -> &LineIndex {
         self.index.get_or_init(|| LineIndex::new(text))
     }
@@ -123,8 +199,9 @@ impl History {
             .undo
             .back_mut()
             .expect("a change always starts or joins a step");
-        let change = Change {
+        let mut change = Change {
             at: range.start,
+            bookmark: None,
             lines: self.lines.as_mut().and_then(|lines| {
                 lines
                     .map
@@ -138,7 +215,7 @@ impl History {
             + change.inserted.capacity()
             + size_of::<Change>()
             + change.lines.as_deref().map_or(0, LineChange::storage_bytes);
-        replace_range(text, &mut self.index, range, &change.inserted);
+        change.apply(text, &mut self.index, &mut self.bookmark, true);
         step.changes.push(change);
         step.bytes += size;
         self.bytes += size;
@@ -156,50 +233,26 @@ impl History {
         self.finish_typing();
         let mut caret = 0;
         if redo {
-            let step = self.redo.pop()?;
-            for c in &step.changes {
+            let mut step = self.redo.pop()?;
+            for c in &mut step.changes {
                 if let (Some(lines), Some(delta)) = (&mut self.lines, &c.lines) {
                     delta.apply(&mut lines.map, true);
                 }
-                replace_range(
-                    text,
-                    &mut self.index,
-                    c.at..c.at + c.removed.len(),
-                    &c.inserted,
-                );
-                caret = c.at + c.inserted.len();
+                caret = c.apply(text, &mut self.index, &mut self.bookmark, true);
             }
             self.undo.push_back(step);
         } else {
-            let step = self.undo.pop_back()?;
-            for c in step.changes.iter().rev() {
+            let mut step = self.undo.pop_back()?;
+            for c in step.changes.iter_mut().rev() {
                 if let (Some(lines), Some(delta)) = (&mut self.lines, &c.lines) {
                     delta.apply(&mut lines.map, false);
                 }
-                replace_range(
-                    text,
-                    &mut self.index,
-                    c.at..c.at + c.inserted.len(),
-                    &c.removed,
-                );
-                caret = c.at + c.removed.len();
+                caret = c.apply(text, &mut self.index, &mut self.bookmark, false);
             }
             self.redo.push(step);
         }
         Some(caret)
     }
-}
-
-fn replace_range(
-    text: &mut String,
-    index: &mut OnceCell<LineIndex>,
-    range: Range<usize>,
-    inserted: &str,
-) {
-    if let Some(lines) = index.get_mut() {
-        lines.replace(text, range.clone(), inserted);
-    }
-    text.replace_range(range, inserted);
 }
 
 /// Record egui's actual insertions and deletions, including IME and paste.
@@ -262,6 +315,38 @@ impl egui::TextBuffer for Buffer<'_> {
 mod tests {
     use super::*;
     use egui::TextBuffer;
+
+    #[test]
+    fn bookmarks_follow_edits_and_restore_exactly_in_both_directions() {
+        let mut history = History::default();
+        let mut text = "ABCDEF".to_owned();
+        history.set_bookmark(Some(2..5));
+        for (range, insert, after) in [
+            (0..1, "甲", "CDE"),
+            (1..2, "", "CDE"),
+            (1..4, "⛔", "E"),
+            (4..6, "⛔", "CD"),
+            (2..5, "猫", "猫"),
+            (2..5, "", ""),
+            (2..2, "a", "aCDE"),
+            (5..5, "b", "CDEb"),
+            (0..6, "⛔", ""),
+        ] {
+            history.replace(&mut text, range, insert.into(), None);
+            assert_eq!(&text[history.bookmark().unwrap()], after);
+            history.restore(&mut text, false).unwrap();
+            assert_eq!(history.bookmark(), Some(2..5));
+            history.restore(&mut text, true).unwrap();
+            assert_eq!(&text[history.bookmark().unwrap()], after);
+            history.restore(&mut text, false).unwrap();
+            assert_eq!(text, "ABCDEF");
+        }
+        history.set_bookmark(Some(0..2));
+        history.restore(&mut text, true).unwrap();
+        assert_eq!(history.bookmark().unwrap().len(), 0);
+        history.restore(&mut text, false).unwrap();
+        assert_eq!(history.bookmark(), Some(0..2));
+    }
 
     #[test]
     fn buffer_index_matches_egui_across_grouped_inputs_undo_and_redo() {

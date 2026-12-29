@@ -936,6 +936,7 @@ fn current_heading(app: &TextApp) -> u8 {
 fn finish_find(app: &mut TextApp, ui: &Ui) {
     use egui::Event;
     app.find.open = false;
+    app.clear_find_scope();
     app.focus_text = true;
     if ui.memory(|m| m.has_focus(app.text_id())) {
         return;
@@ -1043,11 +1044,14 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
         state.store(ui.ctx(), query_id);
         ui.memory_mut(|m| m.request_focus(query_id));
     }
-    ui.horizontal(|ui| {
+    let can_scope = app.history.bookmark().is_some();
+    let field_width =
+        (ui.available_width() - if can_scope { 418.0 } else { 312.0 }).clamp(88.0, 220.0);
+    ui.horizontal_wrapped(|ui| {
         let response = ui.add(
             egui::TextEdit::singleline(&mut app.find.query)
                 .id(query_id)
-                .desired_width(220.0)
+                .desired_width(field_width)
                 .hint_text(find_hint),
         );
         if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -1060,8 +1064,14 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
         let word = ui
             .toggle_value(&mut app.find.whole_word, "ab|")
             .on_hover_text(tr(app, "全词匹配"));
+        let scope_label = tr(app, "仅选区");
+        let scope_changed = can_scope
+            && ui
+                .checkbox(&mut app.find.in_selection, scope_label)
+                .on_hover_text(tr(app, "只在打开查找时所选的文字中查找和替换"))
+                .changed();
         app.refresh_matches();
-        if response.changed() || case.changed() || word.changed() {
+        if response.changed() || case.changed() || word.changed() || scope_changed {
             // Search from the current selection when typing or changing options.
             let start = app.selection().range().start;
             app.select(Selection::caret(start));
@@ -1097,11 +1107,11 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
         });
     });
     if app.find.replace && !(app.kind == Kind::Markdown && app.view == View::Reading) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let response = ui.add(
                 egui::TextEdit::singleline(&mut app.find.replacement)
                     .id(replacement_id)
-                    .desired_width(220.0)
+                    .desired_width(field_width)
                     .hint_text(replace_hint),
             );
             if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -1111,7 +1121,18 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
             if ui.button(tr(app, "替换")).clicked() {
                 replace_one = true;
             }
-            if ui.button(tr(app, "全部替换")).clicked() {
+            let all = if app.find.in_selection {
+                "替换选区内全部"
+            } else {
+                "全部替换"
+            };
+            if ui
+                .add_enabled(
+                    !app.find.matches.is_empty(),
+                    egui::Button::new(tr(app, all)),
+                )
+                .clicked()
+            {
                 replace_all = true;
             }
         });
@@ -1133,9 +1154,6 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
     }
     if close {
         finish_find(app, ui);
-        app.find.matches = Default::default();
-        app.find.current = None;
-        app.find.searched = None;
     }
 }
 
@@ -1588,6 +1606,29 @@ fn editor(app: &mut TextApp, ui: &mut Ui, passes: input::Passes) {
                 0.0,
                 palette.line_bg,
             ));
+        }
+        if app.find.open && app.find.in_selection && !output.response.changed() {
+            let range = app.search_bounds();
+            let start = cursor(range.start).index.0;
+            let end = cursor(range.end).index.0;
+            for i in visible_rows.clone() {
+                use egui::text::CharIndex;
+                let row = &galley.rows[i];
+                let offset = layout.row_starts[i];
+                let a = start.saturating_sub(offset);
+                let b = end.saturating_sub(offset).min(row.glyphs.len());
+                if a >= b {
+                    continue;
+                }
+                for xs in row.x_ranges(CharIndex(a)..CharIndex(b)) {
+                    let upper = origin + row.pos.to_vec2() + vec2(xs.min, 0.0);
+                    shapes.push(Shape::rect_filled(
+                        Rect::from_min_size(upper, vec2(xs.span(), row.size.y)),
+                        0.0,
+                        palette.accent.gamma_multiply(0.12),
+                    ));
+                }
+            }
         }
         if app.find.open && !output.response.changed() && !app.find.matches.is_empty() {
             let first = app.find.matches.ended_by(visible.start);
@@ -2253,6 +2294,71 @@ mod tests {
         );
         assert!(app.find.open && app.find.replace);
         assert_eq!(app.text(), "==word==");
+    }
+
+    #[test]
+    fn clicking_replace_in_selection_keeps_document_undo_available() {
+        let source = "猫 top\n猫一\n猫二\n猫 end";
+        let mut app = TextApp::from_bytes(Kind::PlainText, "scope.txt", source.as_bytes()).unwrap();
+        app.zh = false;
+        let ctx = egui::Context::default();
+        let render = |app: &mut TextApp, events| {
+            frame(app, &ctx, 560.0, events).drop_without_applying_deltas()
+        };
+        let click = |app: &mut TextApp, label: &str| {
+            render(app, vec![]);
+            let output = frame(app, &ctx, 560.0, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.job.text == label => {
+                        let pos = t.pos + t.galley.size() * 0.5;
+                        assert!(s.clip_rect.contains(pos), "{label}");
+                        Some(pos)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing button {label}"));
+            output.drop_without_applying_deltas();
+            for pressed in [true, false] {
+                render(
+                    app,
+                    vec![egui::Event::PointerMoved(pos), primary_button(pos, pressed)],
+                );
+            }
+        };
+        render(&mut app, vec![]);
+        app.select(Selection::new(
+            source.find("\n猫 end").unwrap(),
+            "猫 top\n".len(),
+        ));
+        app.command("edit.replace", Value::Null).unwrap();
+        render(&mut app, vec![]);
+        render(&mut app, vec![egui::Event::Paste("猫".into())]);
+        assert_eq!(app.find.matches.len(), 4);
+        click(&mut app, "Selection only");
+        assert_eq!(app.find.matches.len(), 2);
+        app.find.replacement = "海豚🐬".into();
+        click(&mut app, "Replace All in Selection");
+        let after = "猫 top\n海豚🐬一\n海豚🐬二\n猫 end";
+        assert_eq!(app.text(), after);
+        render(&mut app, vec![]);
+        render(&mut app, vec![shortcut(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(app.text(), source);
+        assert!(!app.dirty());
+        assert!(app.find.open && app.find.in_selection);
+        assert_eq!(app.find.matches.len(), 2);
+        render(&mut app, vec![shortcut(Key::Y, Modifiers::COMMAND)]);
+        assert_eq!(app.text(), after);
+        // TextEdit keeps its own history while editing the actual query.
+        render(&mut app, vec![shortcut(Key::F, Modifiers::COMMAND)]);
+        render(&mut app, vec![egui::Event::Paste("other".into())]);
+        render(&mut app, vec![shortcut(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(app.text(), after);
+        click(&mut app, "Close");
+        assert!(!app.find.in_selection);
+        assert!(app.history.bookmark().is_none());
     }
 
     #[test]
