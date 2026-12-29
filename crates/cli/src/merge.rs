@@ -183,7 +183,7 @@ pub(super) fn command(o: &Opts) -> Result<Reply, CliError> {
 
 fn encoding_error() -> CliError {
     CliError::new(
-        "format",
+        "encoding",
         "the merged text cannot be reopened exactly in the local encoding",
     )
     .suggest("save the local file as UTF-8 and check the merge again")

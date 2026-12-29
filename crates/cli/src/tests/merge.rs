@@ -171,6 +171,33 @@ fn raw_csv_merge_does_not_convert_numbers_dates_quotes_or_formulas() {
 }
 
 #[test]
+fn preserve_legacy_local_bytes_and_reject_loss_or_a_different_automatic_decoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let legacy = b"caf\xe9, fran\xe7ais, d\xe9j\xe0 vu\r\n";
+    let source = "café, français, déjà vu\n";
+    write(d, [source, "", source]);
+    fs::write(d.join("local.md"), legacy).unwrap();
+    let mut args = ARGS.to_vec();
+    args.extend(["--out", "new.md"]);
+    let report = ok(d, &args);
+    assert_eq!(report["total"], 0);
+    assert_eq!(fs::read(d.join("new.md")).unwrap(), legacy);
+    // The first string is unrepresentable, the second would be detected as UTF-8.
+    for other in ["采购\n", "Ã©\n"] {
+        fs::write(d.join("other.md"), other).unwrap();
+        assert_eq!(ok(d, &ARGS)["clean"], true);
+        let mut attempt = ARGS.to_vec();
+        attempt.extend(["--out", "bad.md"]);
+        assert_eq!(err(d, &attempt, "").1["code"], "encoding");
+        attempt.push("--dry-run");
+        assert_eq!(err(d, &attempt, "").1["code"], "encoding");
+        assert!(!d.join("bad.md").exists());
+        assert_eq!(fs::read(d.join("local.md")).unwrap(), legacy);
+    }
+}
+
+#[test]
 fn plain_reports_escape_control_codes_and_truncate_per_side() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();

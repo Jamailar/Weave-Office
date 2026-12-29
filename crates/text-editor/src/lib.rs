@@ -1802,6 +1802,41 @@ mod tests {
     }
 
     #[test]
+    fn an_unencodable_merged_copy_stays_recoverable_without_touching_its_source() {
+        let bytes = b"caf\xe9, fran\xe7ais, d\xe9j\xe0 vu\r\nend";
+        let mut app = TextApp::from_bytes(Kind::PlainText, "price.txt", bytes).unwrap();
+        app.apply(Edit {
+            range: 0..0,
+            text: "Local ".into(),
+            selection: Selection::caret(6),
+        });
+        let original = app.bytes().unwrap();
+        let plan = file::merge::Plan::new(
+            app.saved_text().into(),
+            app.text().into(),
+            app.saved_text().replace("end", "采购🐦"),
+        )
+        .unwrap();
+        let mut copy = app.merged_copy(&plan).unwrap();
+        let expected = "Local café, français, déjà vu\n采购🐦";
+        assert_eq!(copy.text(), expected);
+        assert_eq!(copy.format(), app.format());
+        assert!(copy.bytes().is_err());
+        assert!(copy.dirty());
+        let draft = copy.recovery_snapshot()().unwrap();
+        assert_eq!(file::decode(&draft).unwrap().0, expected);
+        copy.command("file.encoding", json!({"value":"utf-8","bom":true}))
+            .unwrap();
+        assert_eq!(
+            copy.bytes().unwrap(),
+            format!("\u{feff}{}", expected.replace('\n', "\r\n")).as_bytes()
+        );
+        assert_eq!(app.bytes().unwrap(), original);
+        app.undo(false);
+        assert_eq!(app.bytes().unwrap(), bytes);
+    }
+
+    #[test]
     fn an_edited_legacy_input_must_still_autodetect_as_the_same_text() {
         let original = b"caf\xe9, fran\xe7ais, d\xe9j\xe0 vu\r\n";
         let mut app = TextApp::from_bytes(Kind::PlainText, "original.txt", original).unwrap();
