@@ -1,5 +1,31 @@
 # 编辑器、窗口和命令行性能基准
 
+## v0.1.7 的稀疏 CSV 和 TSV 导出
+
+仅在 A1 和右下角写入两个数，仍要把每个空字段和换行写进文件。v0.1.7 按行遍历非空单元格、公式和动态数组结果，连续空字段共用分隔符缓冲区。导出保留从 A1 到右下角的整个矩形。预计超过 512 MiB 时会在发布目标文件前报错。
+
+在 Linux x64 的同一台云主机上，使用校验过的 v0.1.6 发布包和 v0.1.7 本地 release 构建，固定在逻辑 CPU 2。对同一份 XLSX 文件，每版预热一次，再交替先后顺序各测 8 次。下表为中位数，含启动、读取 XLSX、导出、文件同步、原子发布和读取 JSON 响应。每次都写到不存在的目标路径，计时后逐字节核对整个输出和原文件。复测不需要 Excel 或第三方 Python 库。
+
+| 目标文件系统 | 输出和尺寸（行 × 列） | v0.1.6 | v0.1.7 | 耗时比 |
+| --- | --- | ---: | ---: | ---: |
+| 临时目录，overlay | CSV 30,000 × 26 | 57.94 ms | 9.29 ms | 6.24 倍 |
+| 临时目录，overlay | CSV 2,400 × 16,384 | 3,090.75 ms | 99.08 ms | 31.19 倍 |
+| 临时目录，overlay | TSV 1,200 × 16,384 | 1,651.17 ms | 54.72 ms | 30.17 倍 |
+| 内存文件系统，tmpfs | CSV 30,000 × 26 | 52.76 ms | 6.41 ms | 8.23 倍 |
+| 内存文件系统，tmpfs | CSV 2,400 × 16,384 | 2,970.00 ms | 21.97 ms | 135.20 倍 |
+| 内存文件系统，tmpfs | TSV 1,200 × 16,384 | 1,354.56 ms | 14.24 ms | 95.13 倍 |
+
+两组原始样本分别记录在 [overlay](benchmarks/export-016-017.jsonl) 和 [tmpfs](benchmarks/export-tmpfs-016-017.jsonl)。overlay 上宽表 CSV 的新版单次用时从 38.54 ms 到 468.09 ms，受文件系统和主机负载影响较大。内存文件系统结果用于评估减少写盘等待后的表现。数据只覆盖上述两个角有值的表格，密集数据和已有文件的覆盖保存需另测。
+
+```sh
+taskset -c 2 python3 scripts/bench-cli.py /path/v016/weave-office /path/v017/weave-office --export --repeats 8
+TMPDIR=/dev/shm taskset -c 2 python3 scripts/bench-cli.py /path/v016/weave-office /path/v017/weave-office --export --repeats 8
+python3 scripts/bench-cli.py --verify docs/benchmarks/export-016-017.jsonl --export --repeats 8
+python3 scripts/bench-cli.py --verify docs/benchmarks/export-tmpfs-016-017.jsonl --export --repeats 8
+```
+
+## 此前版本的测试范围
+
 v0.1.6 的数据包括[文本编辑](#v016-与-v015-的对照)、[HTML 设计视图](#html-设计视图v016)、[命令行与标签栏](#命令行和标签栏v016)、[增加轮次的复测](#增加轮次的复测)和[空闲 CPU 占用](#窗口空闲时的-cpu-占用v016)。[v0.1.5 复查](#v015-复查)列出了与 v0.1.4 的对照和旧记录的勘误。每一项倍数只描述表中的输入和操作，不能外推为整个应用的提速。
 
 正文编辑测试在内存中运行，使用 1,024 × 768 的 egui 视口，计时不含进程启动、原生窗口和 GPU。标签栏另用 1,280 × 860 视口测量。命令行计时包含进程启动和打开文件。

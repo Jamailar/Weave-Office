@@ -1,5 +1,36 @@
 # Weave Office 本机验收记录
 
+## v0.1.7 在 Linux x64 上的复测
+
+本轮使用临时目录和合成文档。与旧版比较时，旧程序来自核对过 SHA-256 的 v0.1.6 Linux x64 发布包。性能数据见[基准记录](performance.md)。
+
+### 保存与重新打开
+
+| 场景 | 验证结果 |
+| --- | --- |
+| Word 表格和段落 | 按行、物理单元格和格内段落读取和编辑。用 python-docx 检查合并、样式、相邻内容和换行。多段格式测试覆盖 LF、CRLF、CR 和段落分隔符。 |
+| CSV 与 TSV | 对照 Python csv 和 openpyxl，检查带引号的换行、分号、尾部空列、空记录、UTF-8 BOM、UTF-16 两种字节序、长编号和等号开头的字符串。显式导出与原编码器逐字节对照，覆盖动态数组、公式结果和空白格式单元格。 |
+| 切换文档 | 准备两份文件，在 `batch` 里执行 `file.open` 或 `file.new` 后再写入。v0.1.6 在 DOCX、XLSX、PPTX 六个组合中都会改写最初的文件。新版本在文档切换步骤返回 `invalid_params`，两份文件都保持原样。 |
+| 加密工作簿 | 用 msoffcrypto-tool 给临时工作簿设置打开密码。已知密码可以读取，原地编辑会被拒绝。`--out` 另存的未加密副本包含修改，原文件逐字节一致。 |
+| 编码和恢复 | 真实窗口中给 Markdown 文件插入开头的 U+FEFF，未标记的 UTF-8 保存被拦下，改用 UTF-8 BOM 后文件包含标记和原字符。单元测试恢复了 64 MiB 加 2 字节的 UTF-16 草稿，并确认超出 256 MiB 的文件被拒绝。 |
+
+### 桌面和互操作
+
+- 在独立 Xvfb 显示器上启动真实窗口，验证首次启动和已有偏好设置。用键鼠和剪贴板在同一窗口的四个标签中写入三段中文、表格和两条公式、演示文稿标题、PDF 便笺。保存并关闭后，`fresh_host_reads_the_four_files_saved_through_the_native_ui` 在新宿主中检查了四种文件，含公式重新计算、批注作者和位置。测试读取前后文件字节和修改时间保持一致。
+- 使用固定路径的本地程序运行 `scripts/check-interop.py`，启用 `--soffice` 和可选的密码工作簿测试，10 项通过。LibreOfficeDev 26.8 在独立配置中把样本渲染为 PDF，并通过 ODT、ODS、ODP 转换回对应的 Office 格式。没有用 Microsoft Office 或实体打印机复测。
+- Rust 1.95.0 工作区全量测试通过 522 项，失败 0 项，另有 7 项默认跳过。单独运行了上述四格式图形验收、标题栏帧计时和旧编码 Unicode 穷举检查。`cargo fmt --all --check` 和 `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` 通过。
+- 用 v0.1.6 的公开清单和 GitHub 元数据验证了[安装包校验脚本](../scripts/verify-packages.py)，另有 4 项离线回归测试覆盖版本、文件名、缺件、重复记录、损坏的文件、发布目标和上传状态。
+
+### 随机输入与并发写入
+
+使用本地 release 构建运行下列检查。固定种子 41686 生成 2,000 份 CSV 和 TSV，涵盖 103,102 个字段和 10,947 处修改。每次检查完整文件字节和 Python 独立解析结果。40 组四进程并发编辑中，54 次成功，64 次检测到版本变化，42 次报告正忙，成功修改全部保留。另有 80 次外部文件替换检查，78 次拒绝保存，2 次外部写入最后完成，未丢失外部版本。
+
+```sh
+python3 scripts/check-csv-edits.py /path/to/weave-office --samples 2000 --seed 41686
+python3 scripts/check-save-races.py /path/to/weave-office --mode writers --rounds 40
+python3 scripts/check-save-races.py /path/to/weave-office --mode swap --rounds 40
+```
+
 ## v0.1.6 在 Linux x64 上的复测
 
 本轮验收使用临时目录和合成文件，桌面测试在独立的 Xvfb 显示器上运行。旧版对照和重现步骤见 [v0.1.5 复查](review-v0.1.5.md)，各项计时、测试条件和原始数据见[性能记录](performance.md)。
