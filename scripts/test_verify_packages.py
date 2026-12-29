@@ -67,6 +67,32 @@ class Packages(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify(self.root, "1.2.3")
 
+    def test_exact_sizes_include_the_manifest_and_all_local_downloads(self):
+        assets = self.api["assets"]
+        for i, asset in enumerate(assets):
+            for size in [True, 1.5, asset["size"] + 1]:
+                wrong = assets.copy()
+                wrong[i] = {**asset, "size": size}
+                with self.assertRaises(ValueError):
+                    self.check_draft(assets=wrong)
+
+    def test_confirm_a_stable_release_after_publication(self):
+        path = self.root / "release.json"
+        stable = dict(self.api, draft=False, prerelease=False, published_at="2026-06-01T12:00:00Z")
+        path.write_text(json.dumps(stable), encoding="utf-8")
+        self.assertEqual(verify(self.root, "1.2.3", metadata=path, published=True), sorted(self.names))
+        for commit in ["", "main", "b" * 40]:
+            with self.assertRaises(ValueError):
+                verify(self.root, "1.2.3", metadata=path, published=True, commit=commit)
+        for options in [{"draft": True}, {"prerelease": True}, {"published_at": None}]:
+            path.write_text(json.dumps({**stable, **options}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                verify(self.root, "1.2.3", metadata=path, published=True)
+        with self.assertRaises(ValueError):
+            verify(self.root, "1.2.3", published=True)
+        with self.assertRaises(ValueError):
+            verify(self.root, "1.2.3", metadata=path, published=True, draft=True, commit="a" * 40)
+
     def test_draft_target_notes_upload_status_and_all_server_digests(self):
         assets = self.api["assets"]
         for replacement in [

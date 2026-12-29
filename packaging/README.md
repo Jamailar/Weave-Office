@@ -87,12 +87,23 @@ python3 scripts/verify-packages.py 0.1.7 /path/to/downloads
 Maintainers can also verify a draft against a saved GitHub Releases REST API
 response. Use the release's numeric ID and the exact commit from the completed
 build. This checks the draft status, notes, target, uploaded filenames and all
-nine GitHub SHA-256 digests, including the manifest itself.
+nine GitHub SHA-256 digests, including the manifest itself. Each local file's
+size must match its uploaded byte count.
 
 ```sh
 gh api "repos/cfy114514/Weave-Office/releases/$RELEASE_ID" > /tmp/weave-release.json
 python3 scripts/verify-packages.py 0.1.7 /path/to/downloads \
     --metadata /tmp/weave-release.json --draft --commit "$BUILD_SHA"
+```
+
+After publication, fetch fresh metadata by tag. Use `--published` to ensure the
+release has a publication time and is marked as stable. Keep `--commit` to
+check the build revision again.
+
+```sh
+gh api repos/cfy114514/Weave-Office/releases/tags/v0.1.11 > /tmp/weave-public.json
+python3 scripts/verify-packages.py 0.1.11 /path/to/downloads \
+    --metadata /tmp/weave-public.json --published --commit "$BUILD_SHA"
 ```
 
 Run `python3 scripts/test_verify_packages.py` for the offline regression tests.
