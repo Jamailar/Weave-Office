@@ -29,6 +29,7 @@ weave-office set --json --out=--副本.csv -- --订单.csv '/sheet[1]/B1' text=�
 | `info <文件>` | 类型、页数/工作表/幻灯片、元数据 |
 | `view <文件> [outline\|text\|json]` | 带路径的大纲(默认)、纯文本、完整结构 |
 | `view <文件> cells [路径]` | 只列出表格中实际有值或公式的单元格，可限定工作表或区域 |
+| `find <文件> <关键词> [--json]` | 查找正文、单元格、幻灯片、备注或 PDF 文字，返回路径和位置 |
 | `get <文件> <路径>` | 读一个节点 |
 | `set <文件> <路径> key=value…` | 改节点属性:文字、样式、加粗、颜色、单元格值/格式、版式、旋转等 |
 | `add <文件> <父路径> --type 类型 [key=value…] [--after/--before 路径 \| --index N]` | 新增段落/标题/表格/分页符、工作表、幻灯片/文本框、PDF 页/文字 |
@@ -54,6 +55,32 @@ weave-office set --json --out=--副本.csv -- --订单.csv '/sheet[1]/B1' text=�
 `set`/`add`/`remove` 是对引擎命令的组合(定位光标、选中、格式化),效果与在编辑器里同样操作一致;回复里带 `commands` 字段列出实际执行的引擎命令,`set`/`add` 还返回改动后的节点。batch 里也能混用:`{"set":路径,"props":{…}}`、`{"add":父路径,"type":…,"props":{…},"after":…}`、`{"remove":路径}`。
 
 注意:引擎命令的参数沿用各引擎自己的约定,例如演示命令里的 `index`/`at` 从 0 开始,PDF 工具的 `page` 从 1 开始。
+
+## 查找文本
+
+```sh
+weave-office find 合同.docx "付款期限" --json
+weave-office find 预算.xlsx SUM --formulas --limit 20 --json
+weave-office find 明细.csv 0007 --csv-as-text --whole-word --json
+weave-office find 汇报.pptx Weave --match-case --json
+weave-office find 说明.pdf --json -- --draft
+weave-office find 笔记.md "## 待办" --source --json
+```
+
+`find` 只读文件。关键词按字面匹配，默认按 Unicode 小写形式比较。`--match-case` 区分大小写，`--whole-word` 排除紧邻字母、数字或下划线的结果。各处匹配不重叠，不跨段落或单元格。要查找以 `--` 开头的文本，请先写完选项，再加 `--` 和关键词。
+
+| 输入 | 默认查找范围 | 定位方式 |
+|---|---|---|
+| 文字文档 | 正文段落和表格单元格的直接段落，不深入嵌套表格 | 可将 `path` 交给 `get`，例如 `/body/table[1]/row[2]/cell[3]/p[1]` |
+| 表格 | 可见工作表中实际有值的单元格和溢出结果 | `/sheet[2]/Q153`。`--formulas` 查包含 `=` 的可读公式，跳过受保护的隐藏公式 |
+| 演示 | 文本框、组合内对象、表格和演讲者备注 | `path` 指向幻灯片或外层对象，`field` 中的子对象、行、列从 1 起算 |
+| PDF | 允许复制且有文本层的页面 | `/page[2]`。不对图片做文字识别 |
+
+默认最多返回 100 处。`--limit N` 可设为 1 到 10,000。无匹配时命令仍成功。JSON 中的 `count` 是 `matches` 的条数，确认仍有后续匹配时 `truncated` 才为真。无 `--json` 时每个结果占一行，按制表符分隔路径、字段、行列和摘要。
+
+每个结果的 `line` 和 `column` 从字段内的第 1 行、第 1 列起算，列按 Unicode 标量值计数。`startByte` 到 `endByte` 指向原字段中的 UTF-8 字节范围，从 0 开始，不含末端。`previewStartByte` 到 `previewEndByte` 标出摘要中的对应部分。长摘要带省略号，写回前请用 `get` 重新读取完整字段。
+
+`--source` 可直接查找 64 MiB 以内的文本、代码、HTML 或 Markdown 源码，包括标记和注释。返回的 `kind` 为 `source`，另有 `encoding` 和 `bom`。此时 `/` 和 `source` 代表整份解码文本，字节位置按去除 BOM 后的 UTF-8 文本计算，保留原换行符。UTF-16 文件的磁盘字节位置与这里的结果不同。该模式独立于文档路径，不与 `--formulas`、`--csv-as-text` 或 `--password` 同用。
 
 ## 读写 Word 表格
 

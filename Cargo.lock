@@ -8036,6 +8036,8 @@ dependencies = [
  "gridcraft-engine",
  "gridcraft-xlsx",
  "pdfcraft-automation",
+ "pdfcraft-engine",
+ "pdfcraft-render",
  "serde",
  "serde_json",
  "tempfile",

@@ -5,9 +5,11 @@
 //! works on the same engines as the editors; `--json` wraps every answer in one envelope:
 //! `{"ok":true,"data":…}` or `{"ok":false,"error":{"code","message","suggestion"}}`.
 
+pub mod content;
 pub mod edit;
 pub mod engines;
 pub mod error;
+mod find;
 mod input;
 pub mod save;
 pub mod suggest;
@@ -25,8 +27,8 @@ use error::CliError;
 
 /// The verbs the CLI answers. `weave-office <verb>` runs the CLI instead of the app.
 pub const VERBS: &[&str] = &[
-    "help", "create", "info", "view", "get", "set", "add", "remove", "commands", "run", "batch",
-    "export",
+    "help", "create", "info", "view", "find", "get", "set", "add", "remove", "commands", "run",
+    "batch", "export",
 ];
 
 /// The guide for AI agents (`weave-office help agent`).
@@ -40,6 +42,7 @@ Reading
   info     <file>                       File facts: kind, pages/sheets/slides, metadata
   view     <file> [outline|text|json]   Outline with paths (default), plain text, or the full structure
   view     <file> cells [path]          Populated cells only. Optional sheet or range path
+  find     <file> <query>               Search literal text and print paths for get (help find)
   get      <file> <path>                One node: /body/p[3]  /Sheet1/A1:C5  /slide[2]/shape[1]  /page[4]
 
 Changing
@@ -65,6 +68,11 @@ Options
   --out FILE      set/add/remove/run/batch: save to FILE instead of changing the original
   --dry-run       Run edits without saving. Check output paths and formats
   --csv-as-text   Read CSV or TSV fields as text, including long identifiers and leading zeros
+  --match-case    find: distinguish uppercase and lowercase letters
+  --whole-word    find: reject matches touching a letter, number or underscore
+  --formulas      find: search spreadsheet formulas instead of the displayed cells
+  --source        find: search original text, code or markup, up to 64 MiB
+  --limit N       find: return up to N matches (default 100, maximum 10000)
   --keep-going    batch: run every command even after one fails (still writes nothing on failure)
   --save          run/batch: write the file even when the commands changed nothing
   --password PW   Open a password-protected file
@@ -295,6 +303,11 @@ struct Opts {
     out: Option<PathBuf>,
     dry_run: bool,
     csv_as_text: bool,
+    match_case: bool,
+    whole_word: bool,
+    formulas: bool,
+    source: bool,
+    limit: Option<usize>,
     keep_going: bool,
     force: bool,
     save: bool,
@@ -392,6 +405,24 @@ impl Opts {
                 "--json" if inline.is_none() => o.json = true,
                 "--dry-run" if inline.is_none() => o.dry_run = true,
                 "--csv-as-text" if inline.is_none() && !o.csv_as_text => o.csv_as_text = true,
+                "--match-case" if inline.is_none() && !o.match_case => o.match_case = true,
+                "--whole-word" if inline.is_none() && !o.whole_word => o.whole_word = true,
+                "--formulas" if inline.is_none() && !o.formulas => o.formulas = true,
+                "--source" if inline.is_none() && !o.source => o.source = true,
+                "--limit" => {
+                    let v = value(o.limit.is_some())?;
+                    o.limit = Some(
+                        v.parse()
+                            .ok()
+                            .filter(|n| (1..=find::MAX_LIMIT).contains(n))
+                            .ok_or_else(|| {
+                                CliError::usage(format!(
+                                    "--limit needs a number from 1 to {}",
+                                    find::MAX_LIMIT
+                                ))
+                            })?,
+                    );
+                }
                 "--keep-going" if inline.is_none() => o.keep_going = true,
                 "--force" if inline.is_none() => o.force = true,
                 "--save" if inline.is_none() => o.save = true,
@@ -465,7 +496,7 @@ impl Opts {
         }
         let edits = matches!(verb, "add" | "set" | "remove" | "run" | "batch");
         if self.csv_as_text
-            && (!(edits || matches!(verb, "info" | "view" | "get" | "export"))
+            && (!(edits || matches!(verb, "info" | "view" | "find" | "get" | "export"))
                 || !self
                     .positional
                     .get(1)
@@ -478,6 +509,11 @@ impl Opts {
         let position = !matches!(self.position, edit::Position::End);
         for (used, valid, flag) in [
             (self.out.is_some(), edits, "--out"),
+            (self.match_case, verb == "find", "--match-case"),
+            (self.whole_word, verb == "find", "--whole-word"),
+            (self.formulas, verb == "find", "--formulas"),
+            (self.source, verb == "find", "--source"),
+            (self.limit.is_some(), verb == "find", "--limit"),
             (self.save, edits, "--save"),
             (self.force, verb == "create", "--force"),
             (self.template.is_some(), verb == "create", "--template"),
@@ -586,6 +622,7 @@ fn dispatch(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
             Ok(Reply::data(info))
         }
         "view" => view_cmd(o),
+        "find" => find::command(o),
         "get" => {
             let mut doc = open(o, 1)?;
             let path = o.arg(2, "path (e.g. /body/p[1]; `weave-office help paths`)")?;
@@ -638,6 +675,7 @@ fn help(o: &Opts) -> Result<Reply, CliError> {
         None => USAGE.to_string(),
         Some("agent" | "ai" | "skill") => AGENT_GUIDE.to_string(),
         Some("paths" | "path") => PATHS_HELP.to_string(),
+        Some("find") => find::HELP.to_string(),
         Some("props" | "properties" | "set" | "add") => edit::PROPS_HELP.to_string(),
         Some(verb) if VERBS.contains(&verb) => {
             let lines: Vec<&str> = USAGE

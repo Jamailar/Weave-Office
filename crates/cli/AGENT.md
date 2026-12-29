@@ -60,6 +60,7 @@ weave-office create  <file> [--template NAME] [--force]
 weave-office info    <file>
 weave-office view    <file> [outline|text|json]
 weave-office view    <file> cells [path]
+weave-office find    <file> <query> [--whole-word] [--match-case] [--limit N] [--json]
 weave-office get     <file> <path>
 weave-office set     <file> <path> key=value ...
 weave-office add     <file> <parent> --type T [key=value ...] [--after PATH|--before PATH|--index N]
@@ -78,6 +79,41 @@ weave-office help    [agent|paths|props|<command>]
 A batch is a JSON list of steps, any mix of `{"set": "<path>", "props": {…}}`,
 `{"add": "<parent>", "type": "…", "props": {…}, "after": "<path>"}`, `{"remove": "<path>"}`,
 `{"get": "<path>"}` and `{"command": "<id>", "params": {…}}`.
+
+## Locate text before editing
+
+```sh
+weave-office find report.docx 'price per unit' --json
+weave-office find budget.xlsx SUM --formulas --limit 20 --json
+weave-office find deck.pptx 'launch' --whole-word --json
+weave-office find contract.pdf --json -- --draft
+weave-office find notes.md '## Review' --source --json
+```
+
+Search is read-only. Literal hits do not overlap or span separate fields. Matching
+uses Unicode lowercase mappings unless you pass `--match-case`. Whole words
+cannot touch letters, numbers or underscores. A successful query can return
+zero hits. `count` is the length of `matches`, with 100 entries by default and
+1–10,000 supported. `truncated` means at least one further match exists.
+
+Each document match includes `path` for `get` and `field` within that node.
+Check the current value before editing. A Word table result addresses a direct
+cell paragraph. A slide group or table points to the containing shape, with
+1-based child and cell indices in the field name. Sheet results search displayed
+values on visible worksheets. Use `--formulas` for accessible formula sources
+including `=` or `--csv-as-text` to retain literal CSV and TSV fields.
+PDF search needs an extractable text layer and copy permission.
+
+`line` and `column` count from 1 inside each field. Columns count Unicode scalar
+values. `startByte` and `endByte` give the zero-based half-open UTF-8 range in
+that field. `previewStartByte` and `previewEndByte` mark the visible part in
+`preview`, which can contain ellipses. Do not write a preview back as field text.
+
+For source files up to 64 MiB, `--source` searches the entire decoded text.
+This includes markup and comments in HTML and Markdown. The result reports
+`encoding` and `bom`. The path `/` with field `source` denotes that buffer.
+Its UTF-8 offsets exclude the BOM and keep original line endings. Use those
+coordinates in the source file. They are independent of `get` document paths.
 
 ## Paths
 
