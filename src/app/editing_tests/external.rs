@@ -405,3 +405,51 @@ fn a_merge_requires_all_choices_and_builds_a_separate_unsaved_tab() {
     assert_eq!(text(&r, original), format!("原文{local}"));
     assert_eq!(text(&r, copy), format!("副本{saved}"));
 }
+
+#[test]
+fn merge_shortcuts_do_not_type_digits_into_either_tab_or_confirm_an_unresolved_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("复核.txt");
+    let (mut r, original) = setup(&path);
+    r.type_text("本地");
+    click(&mut r, "合并副本…");
+    wait_for_label(&mut r, "采用磁盘稿");
+    r.idle(3);
+    let confirm = |r: &mut Running| {
+        for pressed in [true, false] {
+            r.pass(vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: Some(Key::Enter),
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND | egui::Modifiers::CTRL,
+            }]);
+        }
+        r.idle(3);
+    };
+    confirm(&mut r);
+    assert!(r.app.external.reviewing());
+    assert_eq!(r.app.host.workspace.tabs().len(), 1);
+    r.pass(vec![
+        egui::Event::Key {
+            key: Key::Num2,
+            physical_key: Some(Key::Num2),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::Text("2".into()),
+    ]);
+    r.idle(3);
+    assert!(has_message(&r, "冲突已处理 1 / 1"));
+    confirm(&mut r);
+    assert!(!r.app.external.reviewing());
+    let copy = r.app.host.workspace.active().unwrap();
+    assert_ne!(copy, original);
+    assert!(r.app.host.path(copy).is_none());
+    assert_eq!(text(&r, copy), "其他程序的版本");
+    assert_eq!(text(&r, original), "原稿本地");
+    assert_eq!(fs::read_to_string(path).unwrap(), text(&r, copy));
+    r.type_text("追加");
+    assert_eq!(text(&r, copy), "追加其他程序的版本");
+}

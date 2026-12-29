@@ -227,8 +227,8 @@ pub fn tr(text: &str) -> &str {
         "共同原稿" => "Original",
         "保留编辑稿" => "Keep your edits",
         "采用磁盘稿" => "Use disk version",
-        "两边都改了这里，请选择要保留的版本。" => {
-            "Both versions changed here. Choose which one to keep."
+        "1 选编辑稿，2 选磁盘稿，F3 下一处冲突" => {
+            "1 your edits · 2 disk · F3 next conflict"
         }
         "仅编辑稿有修改，保留编辑稿。" => {
             "Only your draft changed here. Keep your edits."

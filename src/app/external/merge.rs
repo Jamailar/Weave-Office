@@ -113,7 +113,10 @@ impl Review {
     pub(super) fn show(&mut self, ctx: &egui::Context, saving: bool) -> Decision {
         self.poll();
         let mut cancel = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
-        let mut create = false;
+        let mut create = match &mut self.state {
+            State::Ready(view) if !cancel => ctx.input_mut(|input| view.keys(input)),
+            _ => false,
+        };
         let height = ctx.content_rect().height();
         let compact = height < 550.0;
         let id = egui::Id::unique("weave-merge").with(self.request.tab);
@@ -163,7 +166,10 @@ impl Review {
                             dialog::button(ui, "创建合并副本", ButtonKind::Primary)
                         })
                         .inner;
-                    create = ready && save.clicked();
+                    let shortcut =
+                        egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::Enter);
+                    create = ready
+                        && (create || save.on_hover_text(ctx.format_shortcut(&shortcut)).clicked());
                     cancel |= dialog::button(ui, "取消", ButtonKind::Secondary).clicked();
                 });
             });
@@ -210,13 +216,76 @@ impl View {
         }
     }
 
-    fn next_conflict(&self) -> Option<usize> {
-        let at = self.conflicts.partition_point(|&i| i <= self.current);
-        self.conflicts[at..]
+    fn conflict(&self, current: usize, backwards: bool) -> Option<usize> {
+        let at = self
+            .conflicts
+            .partition_point(|&i| i < current || (!backwards && i == current));
+        let mut candidates = self.conflicts[at..]
             .iter()
             .chain(&self.conflicts[..at])
-            .copied()
-            .find(|&i| self.plan.unresolved() == 0 || self.plan.regions()[i].choice().is_none())
+            .copied();
+        let wanted =
+            |&i: &usize| self.plan.unresolved() == 0 || self.plan.regions()[i].choice().is_none();
+        if backwards {
+            candidates.rfind(wanted)
+        } else {
+            candidates.find(wanted)
+        }
+    }
+
+    /// Keep input order. A fast "2, F3, 1" can arrive in a single frame.
+    /// Only lay out the final location. A held number must never choose a
+    /// side for a second conflict, and confirmation never writes to disk.
+    fn keys(&mut self, input: &mut egui::InputState) -> bool {
+        let Some(last) = self.plan.regions().len().checked_sub(1) else {
+            return false;
+        };
+        let mut next = self.current;
+        let mut create = false;
+        input.events.retain(|event| {
+            let egui::Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                repeat,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            if create {
+                return true;
+            }
+            match key {
+                Key::Enter if modifiers.matches_exact(egui::Modifiers::COMMAND) => {
+                    create = !repeat && self.plan.unresolved() == 0;
+                }
+                Key::F3 if modifiers.is_none() || *modifiers == egui::Modifiers::SHIFT => {
+                    if let Some(i) = self.conflict(next, modifiers.shift) {
+                        next = i;
+                    }
+                }
+                _ if !modifiers.is_none() => return true,
+                Key::Home => next = 0,
+                Key::End => next = last,
+                Key::ArrowLeft => next = next.saturating_sub(1),
+                Key::ArrowRight => next = (next + 1).min(last),
+                Key::Num1 | Key::Num2 if !repeat => {
+                    let side = if *key == Key::Num1 {
+                        Side::Local
+                    } else {
+                        Side::Disk
+                    };
+                    self.plan.choose(next, side);
+                }
+                _ => return true,
+            }
+            false
+        });
+        if next != self.current {
+            self.select(next);
+        }
+        create
     }
 
     fn show(&mut self, ui: &mut egui::Ui, compact: bool) {
@@ -226,30 +295,29 @@ impl View {
             return;
         }
         let mut next = self.current;
-        let mut previous = false;
-        let mut following = false;
-        ui.input_mut(|input| {
-            previous = input.consume_key(egui::Modifiers::NONE, Key::ArrowLeft);
-            following = input.consume_key(egui::Modifiers::NONE, Key::ArrowRight);
-        });
         ui.horizontal_wrapped(|ui| {
-            previous |= ui
+            if ui
                 .add_enabled(self.current != 0, egui::Button::new(tr("上一处")))
-                .clicked();
-            ui.label(format!("{} / {count}", self.current + 1));
-            following |= ui
-                .add_enabled(self.current + 1 < count, egui::Button::new(tr("下一处")))
-                .clicked();
-            if previous {
+                .on_hover_text("←  ·  Home")
+                .clicked()
+            {
                 next = next.saturating_sub(1);
             }
-            if following {
+            ui.label(format!("{} / {count}", self.current + 1));
+            if ui
+                .add_enabled(self.current + 1 < count, egui::Button::new(tr("下一处")))
+                .on_hover_text("→  ·  End")
+                .clicked()
+            {
                 next = (next + 1).min(count - 1);
             }
             if !self.conflicts.is_empty() {
                 ui.separator();
-                if ui.button(tr("下一处冲突")).clicked()
-                    && let Some(i) = self.next_conflict()
+                if ui
+                    .button(tr("下一处冲突"))
+                    .on_hover_text("F3  ·  Shift+F3")
+                    .clicked()
+                    && let Some(i) = self.conflict(self.current, false)
                 {
                     next = i;
                 }
@@ -304,18 +372,20 @@ impl View {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .selectable_label(choice == Some(Side::Local), tr("保留编辑稿"))
+                    .on_hover_text("1")
                     .clicked()
                 {
                     self.plan.choose(self.current, Side::Local);
                 }
                 if ui
                     .selectable_label(choice == Some(Side::Disk), tr("采用磁盘稿"))
+                    .on_hover_text("2")
                     .clicked()
                 {
                     self.plan.choose(self.current, Side::Disk);
                 }
                 if choice.is_none() {
-                    ui.label(tr("两边都改了这里，请选择要保留的版本。"));
+                    ui.label(tr("1 选编辑稿，2 选磁盘稿，F3 下一处冲突"));
                 }
             });
         } else {
@@ -328,5 +398,85 @@ impl View {
                 }),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Modifiers;
+
+    fn key(key: Key, modifiers: Modifiers, repeat: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat,
+            modifiers,
+        }
+    }
+
+    fn keys(view: &mut View, events: Vec<egui::Event>) -> bool {
+        let mut input = egui::InputState::default();
+        input.events = events;
+        view.keys(&mut input)
+    }
+
+    #[test]
+    fn conflict_keys_wrap_skip_resolved_and_apply_in_input_order() {
+        let mut view = View::new(
+            Plan::new(
+                "start\n--1\nA\n--2\nB\n--3\nC\n--4\nend".into(),
+                "first\n--1\nL1\n--2\nL2\n--3\nL3\n--4\nend".into(),
+                "start\n--1\nD1\n--2\nD2\n--3\nD3\n--4\nlast".into(),
+            )
+            .unwrap(),
+        );
+        let press = |k| key(k, Modifiers::NONE, false);
+        let back = || key(Key::F3, Modifiers::SHIFT, false);
+        assert_eq!(view.conflicts, [1, 2, 3]);
+        assert_eq!(view.current, 1);
+        assert!(!keys(&mut view, vec![back()]));
+        assert_eq!(view.current, 3);
+        assert!(!keys(&mut view, vec![press(Key::Home), press(Key::Num2)]));
+        assert_eq!(view.current, 0);
+        assert!(!keys(&mut view, vec![press(Key::End), press(Key::Num1)]));
+        assert_eq!(view.current, 4);
+        assert!(!keys(
+            &mut view,
+            vec![
+                press(Key::F3),
+                press(Key::Num2),
+                press(Key::F3),
+                press(Key::Num1),
+                press(Key::F3),
+                key(Key::Num1, Modifiers::NONE, true),
+                key(Key::Num2, Modifiers::ALT, false),
+                key(Key::Enter, Modifiers::COMMAND, false),
+            ]
+        ));
+        assert_eq!(view.current, 3);
+        assert_eq!(view.plan.unresolved(), 1);
+        assert!(!keys(
+            &mut view,
+            vec![
+                back(),
+                press(Key::Num2),
+                key(Key::Enter, Modifiers::COMMAND, true)
+            ]
+        ));
+        assert_eq!(view.current, 3);
+        assert_eq!(view.plan.unresolved(), 0);
+        assert!(!keys(&mut view, vec![press(Key::F3)]));
+        assert_eq!(view.current, 1);
+        assert!(keys(
+            &mut view,
+            vec![key(Key::Enter, Modifiers::COMMAND, false)]
+        ));
+        let (text, _) = view
+            .plan
+            .resolve(None, weave_text_editor::file::LineEnding::Lf)
+            .unwrap();
+        assert_eq!(text, "first\n--1\nD1\n--2\nL2\n--3\nD3\n--4\nlast");
     }
 }
