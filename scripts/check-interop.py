@@ -32,6 +32,7 @@ from openpyxl.worksheet.table import Table
 from pptx import Presentation
 from pptx.util import Inches
 from pypdf import PdfReader
+from reportlab.lib.pdfencrypt import StandardEncryption
 from reportlab.pdfgen import canvas
 
 
@@ -46,7 +47,7 @@ class Documents(unittest.TestCase):
 
     def cli(self, *args, stdin=b"", success=True):
         result = subprocess.run(
-            [self.binary, *args, "--json"],
+            [self.binary, "--json", *args],
             cwd=self.folder,
             check=False,
             input=stdin,
@@ -166,6 +167,14 @@ class Documents(unittest.TestCase):
         row = self.cli("get", path, root + "/row[1]")
         self.assertEqual(row["cells"][1]["gridColumn"], 3)
         original = path.read_bytes()
+        for text, suffix in [("R1C3", "/row[1]/cell[2]/p[1]"),
+                             ("第二段", "/row[2]/cell[2]/p[2]"),
+                             ("纵向合并", "/row[2]/cell[1]/p[1]")]:
+            hits = self.cli("find", path, text)["matches"]
+            self.assertEqual([h["path"] for h in hits], [root + suffix])
+            self.assertEqual(self.cli("get", path, hits[0]["path"])["text"], text)
+        self.assertEqual(self.cli("find", path, "保留内部表格")["count"], 0)
+        self.assertEqual(path.read_bytes(), original)
         for cell in ["/row[2]/cell[2]", "/row[3]/cell[1]/p[1]", "/row[4]/cell[4]"]:
             self.cli("set", path, root + cell, "text=ambiguous", success=False)
         self.assertEqual(path.read_bytes(), original)
@@ -273,6 +282,9 @@ class Documents(unittest.TestCase):
         self.assertEqual(box.shape_id, first.shapes.title.shape_id)
         doc.save(path)
         address = "/slide[2]/shape[1]"
+        self.assertEqual(self.cli("find", path, "第二页")["matches"][0]["path"], address)
+        notes = self.cli("find", path, "自己的备注")["matches"]
+        self.assertEqual([(h["path"], h["field"]) for h in notes], [("/slide[1]", "notes")])
         detail = self.cli("get", path, address)["detail"]
         self.assertEqual(detail["text"]["paragraphs"][0]["runs"][0]["text"], "第二页")
         result = self.edited_copy(path, "set", address, "text=After 修改")
@@ -292,6 +304,48 @@ class Documents(unittest.TestCase):
             for slide, expected in zip(slides, ("Before", "After 修改")):
                 self.assertIn(expected, [s.text for s in slide.shapes if s.has_text_frame])
 
+    def test_slide_tables_and_groups_keep_their_parent_paths(self):
+        path = self.folder / "分组与表格.pptx"
+        doc = Presentation()
+        slide = doc.slides.add_slide(doc.slide_layouts[6])
+        group = slide.shapes.add_group_shape()
+        for n in range(2):
+            shape = group.shapes.add_textbox(Inches(1), Inches(1 + n), Inches(3), Inches(1))
+            shape.text_frame.text = f"Group Atlas {n}"
+        table = slide.shapes.add_table(2, 3, Inches(1), Inches(4), Inches(6), Inches(2)).table
+        table.cell(1, 2).text = "订单 Atlas"
+        doc.save(path)
+        before = path.read_bytes()
+        result = self.cli("find", path, "Atlas", "--limit=3")
+        self.assertFalse(result["truncated"])
+        self.assertEqual([(m["path"], m["field"]) for m in result["matches"]], [
+            ("/slide[1]/shape[1]", "children[1].text"),
+            ("/slide[1]/shape[1]", "children[2].text"),
+            ("/slide[1]/shape[2]", "table.cells[2][3]"),
+        ])
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_pdf_search_respects_copy_permission(self):
+        path = self.folder / "复制权限.pdf"
+        for allow in [False, True]:
+            with self.subTest(copy=allow):
+                permissions = StandardEncryption(
+                    userPassword="reader", ownerPassword="test fixture only",
+                    canCopy=int(allow), strength=128,
+                )
+                pdf = canvas.Canvas(str(path), pagesize=(612, 792), encrypt=permissions)
+                pdf.drawString(45, 640, "Private reference RZ-0815")
+                pdf.save()
+                before = path.read_bytes()
+                reply = self.cli("find", path, "private", "--password", "reader", success=allow)
+                if allow:
+                    self.assertEqual(reply["count"], 1)
+                    self.assertIn("RZ-0815", reply["matches"][0]["preview"])
+                else:
+                    self.assertEqual(reply["code"], "permission_denied")
+                    self.assertNotIn("RZ-0815", json.dumps(reply))
+                self.assertEqual(path.read_bytes(), before)
+
     def test_pdf_single_page_rotation(self):
         path = self.folder / "多页 合同.pdf"
         doc = canvas.Canvas(str(path), pagesize=(612, 792))
@@ -299,6 +353,9 @@ class Documents(unittest.TestCase):
             doc.drawString(45, 640, f"Weave sample {i}")
             doc.showPage()
         doc.save()
+        hits = self.cli("find", path, "weave SAMPLE", "--whole-word", "--limit=2")
+        self.assertTrue(hits["truncated"])
+        self.assertEqual([h["path"] for h in hits["matches"]], ["/page[1]", "/page[2]"])
         read = PdfReader(self.edited_copy(path, "set", "/page[2]", "rotate=90"))
         self.assertEqual([p.rotation for p in read.pages], [0, 90, 0])
         for i, page in enumerate(read.pages, 1):
@@ -351,6 +408,9 @@ class Documents(unittest.TestCase):
         with source.open("wb") as output:
             OOXMLFile(data).encrypt(password, output)
         original = source.read_bytes()
+        hits = self.cli("find", source, "00007", "--password", password)["matches"]
+        self.assertEqual([h["path"] for h in hits], ["/sheet[1]/A1"])
+        self.assertEqual(source.read_bytes(), original)
         args = ("set", source, "/sheet[1]/B1", "value=20", "--password", password)
         error = self.cli(*args, success=False)
         self.assertEqual(error["code"], "unsupported_format")

@@ -46,6 +46,19 @@ def check(binary, folder):
             raise ValueError((args, reply))
         return reply["data" if expect == 0 else "error"]
 
+    def find_one(name, query, path, field, *args):
+        original = (folder / name).read_bytes()
+        reply = run("find", name, query, "--limit=1", *args)
+        if reply["count"] != 1 or reply["truncated"] or len(reply["matches"]) != 1:
+            raise ValueError(("Expected one match", name, query, reply))
+        hit = reply["matches"][0]
+        raw = hit["preview"].encode("utf-8")
+        selected = raw[hit["previewStartByte"]:hit["previewEndByte"]].decode("utf-8")
+        if ((hit["path"], hit["field"]) != (path, field)
+                or query.lower() != selected.lower() or original != (folder / name).read_bytes()):
+            raise ValueError(("Search returned an incorrect location or changed the file", name, hit))
+        return hit
+
     book = folder / "预算 2026.xlsx"
     run("create", book.name)
     run("set", book.name, "/Sheet1/A1", "values:=[[1,2,3],[4,5,6],[7,8,9]]")
@@ -142,6 +155,8 @@ def check(binary, folder):
     refused = run("export", sparse, "too-wide.tsv", expect=1)
     if refused["code"] != "range_too_large" or (folder / "too-wide.tsv").exists():
         raise ValueError("Oversized TSV export created a file or reported the wrong error")
+    find_one(sparse, "最后", "/sheet[1]/XFD1048576", "text")
+    find_one(sparse, "=A1+2", "/sheet[1]/C1", "formula", "--formulas")
 
     note = folder / "用户笔记.txt"
     note.write_bytes("开头\r\n保留🐦\r\n".encode("utf-8"))
@@ -149,6 +164,9 @@ def check(binary, folder):
     saved = "已编辑\r\n保留🐦\r\n".encode("utf-8")
     if note.read_bytes() != saved:
         raise ValueError("The UTF-8 edit changed the line endings or the unselected text")
+    hit = find_one(note.name, "🐦", "/", "source", "--source")
+    if (hit["line"], hit["column"], hit["startByte"]) != (2, 3, len("已编辑\r\n保留".encode())):
+        raise ValueError(("Incorrect Unicode offset", hit))
     marker = run("set", note.name, "/body/p[1]", "text=\ufeffABC", expect=1)
     if marker["code"] != "encoding" or note.read_bytes() != saved:
         raise ValueError("Saving a character that would become a BOM changed the original file")
@@ -223,19 +241,28 @@ def check(binary, folder):
         if text != ["00123", "发货"] or any(p.find("./{*}pPr/{*}jc") is None for p in paragraphs):
             raise ValueError("The DOCX does not contain both aligned paragraphs in the requested cell")
     saved_doc = (folder / doc).read_bytes()
+    find_one(doc, "发货", cell + "/p[2]", "text")
     run("set", doc, cell, "text=ambiguous", expect=1)
     if (folder / doc).read_bytes() != saved_doc:
         raise ValueError("An ambiguous edit changed a multi-paragraph cell")
     run("create", "Slides.pptx")
+    run("run", "Slides.pptx", "slide.new", "layout=titleAndContent",
+        "title=Report", "body=Annual report")
+    matches = run("find", "Slides.pptx", "report", "--limit=1", "--whole-word")
+    if matches["count"] != 1 or not matches["truncated"]:
+        raise ValueError(("Missing or truncated slide matches", matches))
+    find_one("Slides.pptx", "Report", "/slide[2]/shape[1]", "text", "--match-case")
     with zipfile.ZipFile(folder / "Slides.pptx") as slides:
         ET.fromstring(slides.read("ppt/presentation.xml"))
     run("create", "Example.pdf")
     if not (folder / "Example.pdf").read_bytes().startswith(b"%PDF-"):
         raise ValueError("Invalid PDF")
+    run("run", "Example.pdf", "page_add_text", "page=1", "text=Invoice", "at:=[72,72]")
+    find_one("Example.pdf", "invoice", "/page[1]", "text")
     run("export", "Example.pdf", book.name, expect=1)
     if book.read_bytes() != before:
         raise ValueError("Failed export changed an existing workbook")
-    print("Passed XLSX, DOCX, UTF-16, PPTX, PDF, JSON pipe, writer lock and rollback checks.")
+    print("Passed XLSX, DOCX, UTF-16, PPTX, PDF, search, JSON pipe, writer lock and rollback checks.")
 
 
 if __name__ == "__main__":
