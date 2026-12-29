@@ -1,7 +1,7 @@
 //! Literal search shared by Find, Replace All and the folder sidebar.
 //! Matches are non-overlapping byte ranges in the *original* UTF-8 text.
 
-use memchr::memchr2_iter;
+use memchr::{memchr2_iter, memchr3_iter};
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -73,64 +73,9 @@ impl<'a> Matcher<'a> {
             }
             return;
         }
-        // Short needles with an ASCII initial can skip whole blocks of unrelated
-        // text. Stop retrying if the query is long or its initial is too common.
-        let mut resume = 0;
-        if !self.match_case
-            && self.query.len() <= 32
-            && let Some(&initial) = self.query.as_bytes().first()
-            && initial.is_ascii()
-            // These two initials can also originate in K and İ respectively.
-            && match initial.to_ascii_lowercase() {
-                b'k' => !text.contains('K'),
-                b'i' => !text.contains('İ'),
-                _ => true,
-            }
-        {
-            let mut next = 0;
-            for (checked, at) in memchr2_iter(
-                initial.to_ascii_lowercase(),
-                initial.to_ascii_uppercase(),
-                text.as_bytes(),
-            )
-            .enumerate()
-            {
-                if at < next {
-                    continue;
-                }
-                // Stop filtering if the initial is too frequent. The current
-                // candidate is a character boundary after the last emitted hit.
-                if checked >= 16 && at / 6 < checked {
-                    resume = at;
-                    break;
-                }
-                let bytes = &text.as_bytes()[at..];
-                let end = if bytes
-                    .get(..self.query.len())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(self.query.as_bytes()))
-                {
-                    at + self.query.len()
-                } else if !bytes[..bytes.len().min(self.query.len())].is_ascii()
-                    || !self.query.is_ascii()
-                {
-                    let Some(len) = lowercase_prefix(&text[at..], &self.needle) else {
-                        continue;
-                    };
-                    at + len
-                } else {
-                    continue;
-                };
-                if accept(&(at..end)) {
-                    if !emit(at..end) {
-                        return;
-                    }
-                    next = end;
-                }
-            }
-            if resume == 0 {
-                return;
-            }
-        }
+        let Some(resume) = self.filter_initial(text, &mut emit) else {
+            return;
+        };
         let mut matched = 0;
         if text[resume..].is_ascii() {
             if !self.match_case
@@ -140,6 +85,16 @@ impl<'a> Matcher<'a> {
                 && text.len() - resume >= 1024
             {
                 folded_ascii(text, resume, self.query, emit);
+                return;
+            }
+            if n == 1 && !self.match_case && !self.whole_word {
+                let target = self.needle[0];
+                for (i, byte) in text.as_bytes()[resume..].iter().enumerate() {
+                    let at = resume + i;
+                    if byte.to_ascii_lowercase() as char == target && !emit(at..at + 1) {
+                        break;
+                    }
+                }
                 return;
             }
             // On ASCII input character and byte positions agree.
@@ -211,6 +166,78 @@ impl<'a> Matcher<'a> {
                 }
             }
         }
+    }
+
+    /// Skip spans without the ASCII initial of a short case-insensitive
+    /// query. Return the first byte left for KMP, or None when finished.
+    fn filter_initial(
+        &self,
+        text: &str,
+        emit: &mut impl FnMut(Range<usize>) -> bool,
+    ) -> Option<usize> {
+        let initial = self.query.as_bytes()[0];
+        if self.match_case || self.query.len() > 32 || !initial.is_ascii() {
+            return Some(0);
+        }
+        let first = initial.to_ascii_lowercase();
+        let second = initial.to_ascii_uppercase();
+        // For i and k also check the leading UTF-8 bytes of İ and K. All
+        // candidates (including unrelated scalars) start on a UTF-8 boundary.
+        let extra = match first {
+            b'i' => Some("İ".as_bytes()[0]),
+            b'k' => Some("K".as_bytes()[0]),
+            _ => None,
+        };
+        if let Some(third) = extra {
+            self.candidates(
+                text,
+                memchr3_iter(first, second, third, text.as_bytes()),
+                emit,
+            )
+        } else {
+            self.candidates(text, memchr2_iter(first, second, text.as_bytes()), emit)
+        }
+    }
+
+    fn candidates(
+        &self,
+        text: &str,
+        positions: impl Iterator<Item = usize>,
+        emit: &mut impl FnMut(Range<usize>) -> bool,
+    ) -> Option<usize> {
+        let mut next = 0;
+        let query = self.query.as_bytes();
+        for (checked, at) in positions.enumerate() {
+            if at < next {
+                continue;
+            }
+            // Resume at a character boundary after the last accepted hit.
+            // KMP avoids trying every prefix in highly repetitive text.
+            if checked >= 16 && at / 6 < checked {
+                return Some(at);
+            }
+            let bytes = &text.as_bytes()[at..];
+            let end = if bytes
+                .get(..query.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(query))
+            {
+                at + query.len()
+            } else if !bytes[..bytes.len().min(query.len())].is_ascii() || !query.is_ascii() {
+                let Some(len) = lowercase_prefix(&text[at..], &self.needle) else {
+                    continue;
+                };
+                at + len
+            } else {
+                continue;
+            };
+            if !self.whole_word || word_boundaries(text, &(at..end)) {
+                if !emit(at..end) {
+                    return None;
+                }
+                next = end;
+            }
+        }
+        None
     }
 }
 
@@ -339,28 +366,14 @@ mod tests {
         let text = format!("a aa x{}a aa a İ Aa", "a".repeat(100));
         for query in ["a", "Aa", "A a", "a i\u{307}"] {
             for whole in [false, true] {
-                let mut filter = Matcher::new(query, false, whole);
-                let mut expected = Vec::new();
-                let lower: String = text.chars().flat_map(char::to_lowercase).collect();
-                let mut from = 0;
-                for (i, _) in lower.char_indices() {
-                    if i < from || !lower[i..].starts_with(&query.to_lowercase()) {
-                        continue;
-                    }
-                    let end = i + query.len();
-                    if !whole || word_boundaries(&lower, &(i..end)) {
-                        from = end;
-                        let original =
-                            |at: usize| at - usize::from(lower[..at].contains('\u{307}'));
-                        expected.push(original(i)..original(end));
-                    }
-                }
-                let mut found = Vec::new();
-                filter.visit(&text, |r| {
-                    found.push(r);
-                    true
-                });
-                assert_eq!(found, expected, "{query:?} / whole {whole}");
+                compare_with_reference(&text, query, false, whole);
+            }
+        }
+        // Ā and € share a leading UTF-8 byte with İ and K respectively.
+        let text = format!("{} Āk İ i\u{307} €K Ґ", "€K Āi İK".repeat(100));
+        for query in ["K", "i", "i\u{307}", "k i", "i\u{307}k"] {
+            for whole in [false, true] {
+                compare_with_reference(&text, query, false, whole);
             }
         }
     }
@@ -424,56 +437,62 @@ mod tests {
         assert_eq!(matcher.first("AaB中"), Some(0..3));
     }
 
+    fn compare_with_reference(text: &str, query: &str, case: bool, whole: bool) {
+        let fold = |s: &str| {
+            if case {
+                s.to_owned()
+            } else {
+                s.chars().flat_map(char::to_lowercase).collect()
+            }
+        };
+        let target = fold(query);
+        let mut expected = Vec::new();
+        let mut at = 0;
+        for (start, _) in text.char_indices() {
+            if start < at {
+                continue;
+            }
+            for (offset, c) in text[start..].char_indices() {
+                let range = start..start + offset + c.len_utf8();
+                let s = fold(&text[range.clone()]);
+                if s == target && (!whole || word_boundaries(text, &range)) {
+                    at = range.end;
+                    expected.push(range);
+                    break;
+                }
+                if !target.starts_with(&s) {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            find_all(text, query, case, whole),
+            expected,
+            "{text:?} / {query:?}, case={case}, whole={whole}"
+        );
+    }
+
     #[test]
     fn literal_search_matches_a_simple_unicode_reference() {
+        let alphabet = [
+            ' ', 'a', 'a', 'A', '_', '中', 'İ', 'i', '\u{307}', 'K', 'K', 'k', 'ß', 'ẞ', 'Ā', '€',
+            'İ', 'Σ', 'σ', 'ς', '🐶', 'あ',
+        ];
         let mut seed = 563u32;
         let mut next = || {
-            let alphabet = [
-                ' ', 'a', 'a', 'A', '_', '中', 'İ', 'i', '\u{307}', 'K', 'K', 'k',
-            ];
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            alphabet[seed as usize % alphabet.len()]
+            alphabet[(seed >> 8) as usize % alphabet.len()]
         };
-        for _ in 0..120 {
-            let text: String = (0..18).map(|_| next()).collect();
-            let queries: Vec<String> = [1, 2, 3, 5]
-                .map(|n| (0..n).map(|_| next()).collect())
-                .into();
-            for case in [true, false] {
-                let fold = |s: &str| {
-                    if case {
-                        s.to_owned()
-                    } else {
-                        s.chars().flat_map(char::to_lowercase).collect()
-                    }
-                };
-                for whole in [true, false] {
-                    for query in &queries {
-                        let target = fold(query);
-                        let mut expected = Vec::new();
-                        let mut at = 0;
-                        for (start, _) in text.char_indices() {
-                            if start < at {
-                                continue;
-                            }
-                            for (offset, c) in text[start..].char_indices() {
-                                let range = start..start + offset + c.len_utf8();
-                                let s = fold(&text[range.clone()]);
-                                if s == target && (!whole || word_boundaries(&text, &range)) {
-                                    at = range.end;
-                                    expected.push(range);
-                                    break;
-                                }
-                                if !target.starts_with(&s) {
-                                    break;
-                                }
-                            }
+        for _ in 0..240 {
+            let text: String = (0..28).map(|_| next()).collect();
+            for n in [1, 2, 3, 5] {
+                let random: String = (0..n).map(|_| next()).collect();
+                let present: String = text.chars().skip(n).take(n).collect();
+                for query in [&random, &present] {
+                    for case in [true, false] {
+                        for whole in [true, false] {
+                            compare_with_reference(&text, query, case, whole);
                         }
-                        assert_eq!(
-                            find_all(&text, query, case, whole),
-                            expected,
-                            "{text:?} / {query:?}"
-                        );
                     }
                 }
             }
