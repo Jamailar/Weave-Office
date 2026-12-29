@@ -425,6 +425,22 @@ impl Doc {
         }
     }
 
+    /// This identifies the document, not its selection, revision, path or
+    /// active sheet. A "new" command may replace even a one-document session.
+    pub(crate) fn document_id(&self) -> Option<u64> {
+        match self {
+            Doc::Word(s) => Some(s.document_id()),
+            Doc::Sheet(s) => s.active().map(|d| d.uid),
+            Doc::Slides(s) => s.active().map(|d| d.uid),
+            Doc::Pdf { automation, id } => automation
+                .session()
+                .docs()
+                .iter()
+                .find(|d| d.id.0 == *id)
+                .map(|d| d.id.0),
+        }
+    }
+
     /// Whether the document has changes not yet on disk.
     pub fn dirty(&mut self) -> bool {
         match self {

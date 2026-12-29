@@ -306,6 +306,87 @@ fn pdf_tools_get_the_open_document_filled_in() {
 }
 
 #[test]
+fn changing_active_documents_cannot_redirect_a_pending_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for (ext, edit) in [
+        (
+            "docx",
+            json!({"command":"text.insert","params":{"text":"other"}}),
+        ),
+        (
+            "xlsx",
+            json!({"set":"/sheet[1]/B2","props":{"text":"other"}}),
+        ),
+        (
+            "pptx",
+            json!({"command":"slide.new","params":{"title":"other"}}),
+        ),
+    ] {
+        let source = format!("original.{ext}");
+        let copy = format!("copy.{ext}");
+        let other = format!("other.{ext}");
+        ok(d, &["create", &source]);
+        ok(d, &["create", &other]);
+        let original = std::fs::read(d.join(&source)).unwrap();
+        let second = std::fs::read(d.join(&other)).unwrap();
+        for id in ["file.open", "file.new"] {
+            let steps = json!([{"command":id,"params":{"path":d.join(&other)}}, edit]);
+            for args in [
+                &["batch", source.as_str()][..],
+                &["batch", &source, "--keep-going", "--out", &copy],
+                &["batch", &source, "--dry-run"],
+            ] {
+                let (_, error) = err(d, args, &steps.to_string());
+                assert_eq!(error["code"], "batch_failed");
+                let first = &error["details"]["results"][0];
+                assert_eq!(first["status"], "failed");
+                assert_eq!(first["error"]["code"], "invalid_params");
+                assert_eq!(std::fs::read(d.join(&source)).unwrap(), original);
+                assert_eq!(std::fs::read(d.join(&other)).unwrap(), second);
+                assert!(!d.join(&copy).exists());
+            }
+        }
+        // A standalone engine call also goes through the final identity check.
+        let (_, error) = err(d, &["run", &source, "file.new", "--save"], "");
+        assert_eq!(error["code"], "invalid_params");
+        assert_eq!(std::fs::read(d.join(&source)).unwrap(), original);
+    }
+}
+
+#[test]
+fn a_workbook_opened_without_a_save_path_requires_an_explicit_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    ok(d, &["create", "source.xlsx"]);
+    let file = d.join("source.xlsx");
+    let before = std::fs::read(&file).unwrap();
+    let options = Opts::default();
+    let (mut doc, target) = open_for_edit(&options, &file).unwrap();
+    // The engine clears the save path for both imports and password-protected files.
+    let Doc::Sheet(session) = &mut doc else {
+        panic!("expected a sheet")
+    };
+    session.doc_mut().unwrap().path = None;
+    doc.execute("cell.set", json!({"cell":"A1","input":"after"}))
+        .unwrap();
+    let error = finish(&options, &mut doc, &file, target).unwrap_err();
+    assert_eq!(error.code, "unsupported_format");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert!(doc.dirty());
+    let copy = d.join("copy.xlsx");
+    save::check_copy(&file, &copy)
+        .unwrap()
+        .save(&mut doc)
+        .unwrap();
+    assert_eq!(
+        ok(d, &["get", "copy.xlsx", "/sheet[1]/A1"])["value"],
+        "after"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+}
+
+#[test]
 fn an_out_file_changed_while_the_command_runs_is_never_adopted() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("input.txt");

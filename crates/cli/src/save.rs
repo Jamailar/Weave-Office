@@ -327,6 +327,18 @@ pub(crate) fn replace(
     path: &Path,
     original: Option<DiskVersion>,
 ) -> Result<(), CliError> {
+    // GridCraft intentionally clears the save path for imported and
+    // password-protected workbooks. Saving these back as an ordinary XLSX
+    // would discard the source format or its password protection.
+    if let Doc::Sheet(session) = doc
+        && session.active().is_some_and(|d| d.path.is_none())
+    {
+        return Err(CliError::new(
+            "unsupported_format",
+            "cannot overwrite an imported or password-protected workbook",
+        )
+        .suggest("use --out copy.xlsx for a separate, unencrypted copy"));
+    }
     let Some(version) = original else {
         return Err(changed(path));
     };

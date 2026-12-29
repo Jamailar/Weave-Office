@@ -58,7 +58,8 @@ run `python3 scripts/smoke-window.py PATH_TO_WEAVE_OFFICE`.
 Each platform runs [the same file checks](../scripts/smoke-release.py) against
 the installed, mounted or extracted executable. These check redirected UTF-8 JSON,
 spreadsheet cell coordinates in the saved XML, sparse data up to XFD1048576,
-failed batches, writer locks, UTF-16 text edits, paragraph styles, presentation XML, PDF
+CSV edits, literal imports, oversize exports, rejected document switches,
+failed batches, writer locks, UTF-16 text edits, paragraph and table styles, presentation XML, PDF
 creation and failed export rollback.
 Run them locally with `python3 scripts/smoke-release.py PATH_TO_WEAVE_OFFICE`.
 

@@ -27,7 +27,6 @@ pub(crate) struct Edit<'a> {
     copy: Option<Target<'a>>,
     version: DiskVersion,
     bytes: Vec<u8>,
-    uid: u64,
     before: Arc<Workbook>,
 }
 
@@ -72,7 +71,6 @@ impl<'a> Edit<'a> {
             copy,
             version,
             bytes,
-            uid: doc.uid,
             before: doc.saved.clone(),
         };
         let mut session = Session::new();
@@ -81,22 +79,13 @@ impl<'a> Edit<'a> {
     }
 
     pub(crate) fn publish(self, doc: &Doc) -> Result<PathBuf, CliError> {
-        let current = match doc {
-            Doc::Sheet(session) => session.active().filter(|d| d.uid == self.uid),
-            _ => None,
-        }
-        .ok_or_else(|| {
-            CliError::new(
-                "invalid_params",
-                "the active workbook changed during the edit",
-            )
-        })?;
+        let current = crate::view::sheet::workbook(doc)?;
         let target = match self.copy {
             Some(copy) => copy,
             None => checked_target(self.path, true, Some(self.version))?,
         };
         let path = target.requested().to_owned();
-        let bytes = render(&self.bytes, &self.before, &current.wb)?;
+        let bytes = render(&self.bytes, &self.before, current)?;
         target.publish(|staged| Ok(std::fs::write(staged, bytes)?))?;
         Ok(path)
     }

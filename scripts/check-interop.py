@@ -2,6 +2,7 @@
 
 Install python-docx, openpyxl, python-pptx, pypdf and reportlab in a virtual
 environment. Run python scripts/check-interop.py PATH_TO_WEAVE_OFFICE.
+Install msoffcrypto-tool to include the protected workbook test.
 Add --soffice PATH_TO_SOFFICE to render the edits with LibreOffice and
 round-trip them via OpenDocument, using a private LibreOffice profile.
 The release smoke test stays dependency-free. This suite uses synthetic data
@@ -10,6 +11,7 @@ in a temporary directory, including for old binaries that may overwrite files.
 
 import argparse
 import csv
+import io
 import json
 import os
 import subprocess
@@ -330,6 +332,35 @@ class Documents(unittest.TestCase):
             for cell, source in zip(load_workbook(restored).active[1], row):
                 if isinstance(source, str):
                     self.assertEqual(cell.data_type, "s", cell.coordinate)
+
+    def test_protected_workbook(self):
+        try:
+            from msoffcrypto.format.ooxml import OOXMLFile
+        except ImportError:
+            self.skipTest("install msoffcrypto-tool to exercise password-protected input")
+
+        password = "synthetic test workbook"
+        source = self.folder / "protected.xlsx"
+        copy = self.folder / "copy.xlsx"
+        book = Workbook()
+        book.active["A1"] = "00007"
+        book.active["B1"] = 1
+        data = io.BytesIO()
+        book.save(data)
+        data.seek(0)
+        with source.open("wb") as output:
+            OOXMLFile(data).encrypt(password, output)
+        original = source.read_bytes()
+        args = ("set", source, "/sheet[1]/B1", "value=20", "--password", password)
+        error = self.cli(*args, success=False)
+        self.assertEqual(error["code"], "unsupported_format")
+        self.assertNotIn(password, json.dumps(error))
+        self.assertEqual(source.read_bytes(), original)
+        self.cli(*args, "--out", copy)
+        self.assertEqual(source.read_bytes(), original)
+        with copy.open("rb") as data:
+            sheet = load_workbook(data).active
+        self.assertEqual([cell.value for cell in sheet[1]], ["00007", 20])
 
     def test_delimited_fields(self):
         header = ["编号", "标签", "金额", "备注", ""]

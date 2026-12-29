@@ -20,6 +20,9 @@ commands drive the same engines as the editors, so files look exactly as they wi
 5. **Every call opens the file afresh**: the caret is at the start and nothing is selected.
    Engine commands that depend on each other (select, then format) go into **one `batch`**.
 6. If any `batch` step fails, the file stays unchanged. See `details.results` for step status.
+   Keep the original document active throughout the batch. Use a separate call
+   to open another file or create a new one. Imported and password-protected
+   workbooks require `--out copy.xlsx`. That copy is unencrypted.
    Use `--dry-run` to try edits in memory, or `--out other.docx` to write a separate copy.
    `batch` and `run` with `--dry-run` or `--out` reject commands that write directly, such as
    `file.save`. Run `export` separately after the edits succeed. Both `--out` and `export`

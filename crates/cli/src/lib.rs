@@ -784,7 +784,40 @@ fn params_of(o: &Opts) -> Result<Value, CliError> {
 
 /// Observe the output before opening or editing a potentially large document.
 /// In particular, a long batch must not adopt a newer --out file at the end.
-enum EditTarget<'a> {
+struct EditTarget<'a> {
+    document_id: u64,
+    destination: Destination<'a>,
+}
+
+impl<'a> EditTarget<'a> {
+    fn bind(doc: Doc, destination: Destination<'a>) -> Result<(Doc, Self), CliError> {
+        let document_id = doc
+            .document_id()
+            .ok_or_else(|| CliError::new("open_failed", "no active document"))?;
+        Ok((
+            doc,
+            Self {
+                document_id,
+                destination,
+            },
+        ))
+    }
+
+    // The engines can manage several documents. A command that opens or
+    // activates a different one must not redirect a pending save silently.
+    fn check(&self, doc: &Doc) -> Result<(), CliError> {
+        if doc.document_id() != Some(self.document_id) {
+            return Err(CliError::new(
+                "invalid_params",
+                "the active document changed during editing",
+            )
+            .suggest("run a separate edit for each document and use create for a new file"));
+        }
+        Ok(())
+    }
+}
+
+enum Destination<'a> {
     InPlace(Option<DiskVersion>),
     Copy(save::Target<'a>),
     Delimited(Box<save::delimited::Edit<'a>>),
@@ -805,19 +838,19 @@ fn open_for_edit<'a>(o: &'a Opts, file: &'a Path) -> Result<(Doc, EditTarget<'a>
         })
     {
         let (doc, edit) = save::delimited::Edit::open(file, copy, o.csv_as_text)?;
-        return Ok((doc, EditTarget::Delimited(Box::new(edit))));
+        return EditTarget::bind(doc, Destination::Delimited(Box::new(edit)));
     }
     let target = if let Some(copy) = copy {
-        EditTarget::Copy(copy)
+        Destination::Copy(copy)
     } else if !o.dry_run && file.is_file() {
-        EditTarget::InPlace(Some(save::snapshot(file)?))
+        Destination::InPlace(Some(save::snapshot(file)?))
     } else {
-        EditTarget::InPlace(None)
+        Destination::InPlace(None)
     };
-    Ok((
+    EditTarget::bind(
         Doc::open_with_options(file, o.password.as_deref(), o.csv_as_text)?,
         target,
-    ))
+    )
 }
 
 fn run_cmd(o: &Opts) -> Result<Reply, CliError> {
@@ -857,12 +890,13 @@ fn finish(
     file: &Path,
     target: EditTarget<'_>,
 ) -> Result<Option<PathBuf>, CliError> {
-    match target {
-        EditTarget::Delimited(edit) if o.out.is_some() || o.save || doc.dirty() => {
-            edit.publish(doc).map(Some)
-        }
-        EditTarget::Delimited(_) => Ok(None),
-        EditTarget::Copy(copy) => {
+    if o.out.is_none() && !o.save && !doc.dirty() {
+        return Ok(None);
+    }
+    target.check(doc)?;
+    match target.destination {
+        Destination::Delimited(edit) => edit.publish(doc).map(Some),
+        Destination::Copy(copy) => {
             let out = copy.requested();
             if o.dry_run {
                 doc.kind().output_extension(out, Output::Save)?;
@@ -871,11 +905,11 @@ fn finish(
             copy.save(doc)?;
             Ok(Some(out.to_owned()))
         }
-        EditTarget::InPlace(original) if !o.dry_run && (o.save || doc.dirty()) => {
+        Destination::InPlace(original) if !o.dry_run => {
             save::replace(doc, file, original)?;
             Ok(Some(file.to_path_buf()))
         }
-        EditTarget::InPlace(_) => Ok(None),
+        Destination::InPlace(_) => Ok(None),
     }
 }
 
@@ -910,7 +944,11 @@ fn batch_cmd(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
             }
             continue;
         }
-        match item.apply(&mut doc, &mut lookup) {
+        let result = item.apply(&mut doc, &mut lookup).and_then(|value| {
+            destination.check(&doc)?;
+            Ok(value)
+        });
+        match result {
             Ok(v) if o.json => {
                 let mut row = json!({"index":index,"command":label,"status":"ok"});
                 row["result"] = v;

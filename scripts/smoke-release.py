@@ -73,6 +73,12 @@ def check(binary, folder):
         {"set": "/Sheet1/A1:B1", "props": {"values": [[1, 2, 3]]}},
     ], expect=1)
     run("batch", book.name, steps=[{"remove": "/Sheet1/A1", "if": False}], expect=1)
+    switched = run("batch", book.name, steps=[
+        {"command": "file.new"},
+        {"set": "/sheet[1]/A1", "props": {"text": "wrong workbook"}},
+    ], expect=1)
+    if switched["details"]["results"][0]["error"]["code"] != "invalid_params":
+        raise ValueError("A document switch in a batch was not caught at the failing step")
     if book.read_bytes() != before:
         raise ValueError("A failed edit or dry run changed the workbook")
 
