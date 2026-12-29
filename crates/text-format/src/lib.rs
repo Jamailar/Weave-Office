@@ -3,6 +3,7 @@
 //! The editor works on a `String` with `\n` line endings. Saving writes the text back in the
 //! detected format. Use decode_raw to inspect the original line endings.
 
+pub mod diff;
 mod lines;
 pub mod search;
 pub use lines::{LineChange, MixedLines, restore_line_endings};

@@ -4,8 +4,24 @@
 
 use std::{collections::HashMap, ops::Range};
 
+/// Per-input bounds for interactive comparisons and the CLI.
+pub const MAX_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_LINES: usize = 100_000;
+
+/// Keep terminators attached so a final newline remains observable.
+/// Callers supply text already normalized to LF.
+pub fn lines(text: &str) -> Option<Vec<&str>> {
+    if text.len() > MAX_BYTES {
+        return None;
+    }
+    let rows: Vec<_> = text.split_inclusive('\n').take(MAX_LINES + 1).collect();
+    (rows.len() <= MAX_LINES).then_some(rows)
+}
+
+/// Half-open, zero-based line ranges in the two inputs. Empty ranges
+/// represent insertions or deletions at the given line boundary.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Change {
+pub struct Change {
     pub local: Range<usize>,
     pub disk: Range<usize>,
 }
@@ -121,7 +137,8 @@ fn backtrack(trace: &[Vec<Option<Step>>], mut k: usize, range: &Change) -> Vec<C
     changes
 }
 
-pub(super) fn compare(local: &[&str], disk: &[&str]) -> Vec<Change> {
+/// Compare two line sequences in document order. Unreported gaps are equal.
+pub fn compare(local: &[&str], disk: &[&str]) -> Vec<Change> {
     let range = trim(0..local.len(), 0..disk.len(), local, disk);
     if range.local.is_empty() && range.disk.is_empty() {
         return Vec::new();

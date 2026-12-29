@@ -1,7 +1,6 @@
 //! Read-only comparisons of two text buffers or a verified save conflict.
 //! Only the open-tab view offers navigation. The conflict view always
 //! returns to the pending overwrite choice.
-mod diff;
 mod open;
 use open::Side;
 pub(super) use open::{OpenComparison, pair_for, reveal_line};
@@ -11,10 +10,11 @@ mod tests;
 use super::*;
 use crate::editor::Editor;
 use crate::host::{DiskChange, SaveConflict};
-use weave_text_editor::file::{Format, decode};
+use diff::MAX_BYTES;
+#[cfg(test)]
+use diff::MAX_LINES;
+use weave_text_editor::file::{Format, decode, diff};
 
-const MAX_BYTES: usize = 4 * 1024 * 1024;
-const MAX_LINES: usize = 100_000;
 const MAX_CHARS: usize = 360;
 const TOO_LARGE: &str = "仅预览不超过 4 MiB、10 万行的文本。请另存副本后对比。";
 const CHANGED: &str = "磁盘版本已变化或无法读取。请取消保存后重试。";
@@ -88,15 +88,6 @@ fn encoding(format: Format) -> String {
         format!("{label} BOM")
     } else {
         label.to_owned()
-    }
-}
-
-fn lines(text: &str) -> Result<Vec<&str>, &'static str> {
-    let rows: Vec<_> = text.split_inclusive('\n').take(MAX_LINES + 1).collect();
-    if rows.len() > MAX_LINES {
-        Err(TOO_LARGE)
-    } else {
-        Ok(rows)
     }
 }
 
@@ -197,11 +188,8 @@ impl Comparison {
         (local, format): (&str, Format),
         (disk, disk_format): (&str, Format),
     ) -> Result<Self, &'static str> {
-        if local.len() > MAX_BYTES || disk.len() > MAX_BYTES {
-            return Err(TOO_LARGE);
-        }
-        let local = lines(local)?;
-        let disk = lines(disk)?;
+        let local = diff::lines(local).ok_or(TOO_LARGE)?;
+        let disk = diff::lines(disk).ok_or(TOO_LARGE)?;
         let groups = diff::compare(&local, &disk)
             .into_iter()
             .map(|change| {
