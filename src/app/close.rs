@@ -46,6 +46,7 @@ impl WeaveApp {
             return;
         }
         self.print_dialog = None;
+        self.open_comparison = None;
         self.save_all = None;
         self.actions
             .retain(|action| !matches!(action, Action::SaveAll));

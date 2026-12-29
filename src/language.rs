@@ -230,6 +230,9 @@ pub fn tr(text: &str) -> &str {
         }
         "覆盖磁盘版本" => "Overwrite",
         "对比文本" => "Compare Text",
+        "与当前标签对比" => "Compare with Active Tab",
+        "与另一标签对比" => "Compare with Other Tab",
+        "转到第 {n} 行" => "Go to line {n}",
         "编辑中的内容" => "Your edits",
         "磁盘上的内容" => "On disk",
         "上一处" => "Previous",

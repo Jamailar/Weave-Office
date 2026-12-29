@@ -3,6 +3,25 @@ use crate::app::tests::test_app;
 use std::fs;
 use weave_text_editor::edit::{Edit, Selection};
 
+#[test]
+fn compare_menu_pairs_the_active_tab_with_the_requested_text_only() {
+    let mut host = Host::default();
+    let text = host.new_document(DocumentKind::PlainText).unwrap();
+    let sheet = host.new_document(DocumentKind::Spreadsheet).unwrap();
+    assert_eq!(pair_for(&host.workspace, text), None);
+    let rich = host.new_document(DocumentKind::RichText).unwrap();
+    assert_eq!(pair_for(&host.workspace, sheet), None);
+    assert_eq!(pair_for(&host.workspace, text), Some([rich, text]));
+    assert_eq!(pair_for(&host.workspace, rich), Some([rich, text]));
+    let md = host.new_document(DocumentKind::Markdown).unwrap();
+    assert_eq!(pair_for(&host.workspace, md), None);
+    assert_eq!(pair_for(&host.workspace, text), Some([md, text]));
+    assert_eq!(pair_for(&host.workspace, rich), Some([md, rich]));
+    assert!(OpenComparison::load(&host, [rich, text]).is_none());
+    assert!(OpenComparison::load(&host, [md, md]).is_none());
+    assert!(OpenComparison::load(&host, [md, sheet]).is_none());
+}
+
 fn conflict(
     folder: &Path,
     initial: &str,

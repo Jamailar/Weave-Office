@@ -1,6 +1,10 @@
-//! A read-only preview tied to one pending overwrite prompt. The viewer
-//! has no write action and closing it always returns to the original choice.
+//! Read-only comparisons of two text buffers or a verified save conflict.
+//! Only the open-tab view offers navigation. The conflict view always
+//! returns to the pending overwrite choice.
 mod diff;
+mod open;
+use open::Side;
+pub(super) use open::{OpenComparison, pair_for, reveal_line};
 #[cfg(test)]
 mod tests;
 
@@ -186,8 +190,18 @@ impl Comparison {
         if disk.contains('\0') {
             return Err(INVALID);
         }
+        Self::between((local, format), (&disk, disk_format))
+    }
+
+    fn between(
+        (local, format): (&str, Format),
+        (disk, disk_format): (&str, Format),
+    ) -> Result<Self, &'static str> {
+        if local.len() > MAX_BYTES || disk.len() > MAX_BYTES {
+            return Err(TOO_LARGE);
+        }
         let local = lines(local)?;
-        let disk = lines(&disk)?;
+        let disk = lines(disk)?;
         let groups = diff::compare(&local, &disk)
             .into_iter()
             .map(|change| {
@@ -209,7 +223,8 @@ impl Comparison {
         })
     }
 
-    fn show(&mut self, ui: &mut egui::Ui) {
+    fn show(&mut self, ui: &mut egui::Ui, sides: Option<&[Side; 2]>) -> Option<(TabId, usize)> {
+        let mut jump = None;
         let dark = ui.visuals().dark_mode;
         let left = if dark {
             Color32::from_rgb(139, 189, 255)
@@ -282,10 +297,28 @@ impl Comparison {
                 ),
             ] {
                 let ui = &mut cols[n];
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(tr(title)).strong().color(color));
-                    ui.weak(format);
-                });
+                if let Some(sides) = sides {
+                    let side = &sides[n];
+                    ui.add(
+                        egui::Label::new(RichText::new(&side.label).strong().color(color))
+                            .truncate(),
+                    )
+                    .on_hover_text(&side.path);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak(format);
+                        if let Some(row) = rows.and_then(|r| r.first()) {
+                            let label = tr("转到第 {n} 行").replace("{n}", &row.number.to_string());
+                            if ui.link(label).clicked() {
+                                jump = Some((side.id, row.number));
+                            }
+                        }
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(tr(title)).strong().color(color));
+                        ui.weak(format);
+                    });
+                }
                 let Some(rows) = rows else {
                     continue;
                 };
@@ -333,6 +366,7 @@ impl Comparison {
                 dialog::body(ui, tr("长行只显示部分内容，省略处以 … 标记。"));
             }
         }
+        jump
     }
 }
 
@@ -356,8 +390,19 @@ impl Preview {
 
     /// True returns to the conflict dialog, never to a save action.
     pub(super) fn show(&mut self, ctx: &egui::Context, path: &Path) -> bool {
+        self.modal(ctx, Some(path), None).0
+    }
+
+    fn modal(
+        &mut self,
+        ctx: &egui::Context,
+        path: Option<&Path>,
+        sides: Option<&[Side; 2]>,
+    ) -> (bool, Option<(TabId, usize)>) {
         let mut back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
-        egui::Modal::new(egui::Id::unique("weave-conflict-preview"))
+        let mut jump = None;
+        let id = egui::Id::unique("weave-text-preview").with(sides.map(|s| (s[0].id, s[1].id)));
+        egui::Modal::new(id)
             .frame(dialog::frame(ctx))
             .show(ctx, |ui| {
                 dialog::prepare(ui);
@@ -367,19 +412,25 @@ impl Preview {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         dialog::header(ui, "对比文本");
-                        let name = tabs::display_path(path);
-                        ui.add(egui::Label::new(RichText::new(&name).size(12.0)).truncate())
-                            .on_hover_text(name);
+                        if let Some(path) = path {
+                            let name = tabs::display_path(path);
+                            ui.add(egui::Label::new(RichText::new(&name).size(12.0)).truncate())
+                                .on_hover_text(name);
+                        }
                         match &mut self.0 {
-                            Ok(view) => view.show(ui),
+                            Ok(view) => jump = view.show(ui, sides),
                             Err(message) => dialog::body(ui, tr(message)),
                         }
                     });
                 dialog::footer(ui, |ui| {
-                    let button = dialog::button(ui, "返回", ButtonKind::Primary);
+                    let button = dialog::button(
+                        ui,
+                        if sides.is_some() { "关闭" } else { "返回" },
+                        ButtonKind::Primary,
+                    );
                     back |= button.clicked();
                 });
             });
-        back
+        (back, jump)
     }
 }

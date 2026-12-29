@@ -578,6 +578,88 @@ fn typing_and_pressing_enter_together_waits_for_the_first_content_match() {
 }
 
 #[test]
+fn dismissing_compare_from_the_tab_menu_restores_input_to_the_document() {
+    use crate::editor::Editor;
+    let (mut r, active) = Running::after(&[DocumentKind::PlainText], DocumentKind::PlainText);
+    r.type_text("审阅");
+    let pos = egui::pos2(107.0, 21.0);
+    r.pass(vec![egui::Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        r.pass(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    r.idle(4);
+    let button = r
+        .widget("与当前标签对比")
+        .unwrap_or_else(|| panic!("{:?}", r.labels()));
+    r.click(button.center());
+    r.idle(4);
+    assert!(r.app.open_comparison.is_some());
+    r.pass(vec![egui::Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    r.idle(5);
+    assert!(r.app.open_comparison.is_none());
+    assert_eq!(r.app.mounted, Some(active));
+    r.pass(vec![egui::Event::Paste("完成".into())]);
+    r.idle(2);
+    let Editor::TextFile(doc) = r.editor(active) else {
+        panic!()
+    };
+    assert_eq!(doc.text(), "审阅完成");
+}
+
+#[test]
+fn comparing_unsaved_tabs_blocks_typing_and_can_jump_to_the_other_buffer() {
+    use crate::editor::Editor;
+    use weave_text_editor::edit::{Edit, Selection};
+    let (mut r, left) = Running::after(&[DocumentKind::PlainText], DocumentKind::PlainText);
+    let right = r.app.host.workspace.tabs()[0].id;
+    let Editor::TextFile(other) = r.editor(right) else {
+        panic!()
+    };
+    other.apply(Edit {
+        range: 0..0,
+        text: "相同\n多一行\n结尾".into(),
+        selection: Selection::caret(0),
+    });
+    r.pass(vec![egui::Event::Paste("相同\n结尾".into())]);
+    r.idle(3);
+    r.app
+        .actions
+        .push_back(Action::CompareTabs([left, right], None));
+    r.idle(8);
+    assert!(r.app.open_comparison.is_some());
+    r.pass(vec![egui::Event::Paste("不能写进去".into())]);
+    r.idle(2);
+    let link = r
+        .widget("转到第 2 行")
+        .unwrap_or_else(|| panic!("{:?}", r.labels()));
+    r.click(link.center());
+    r.idle(8);
+    assert!(r.app.open_comparison.is_none());
+    assert_eq!(r.app.mounted, Some(right));
+    r.pass(vec![egui::Event::Paste("核对".into())]);
+    r.idle(3);
+    let Editor::TextFile(doc) = r.editor(right) else {
+        panic!()
+    };
+    assert_eq!(doc.text(), "相同\n核对多一行\n结尾");
+    let Editor::TextFile(doc) = r.editor(left) else {
+        panic!()
+    };
+    assert_eq!(doc.text(), "相同\n结尾");
+}
+
+#[test]
 fn choosing_a_content_match_in_the_active_tab_accepts_the_next_paste() {
     use crate::editor::Editor;
     let (mut r, id) = Running::new(DocumentKind::PlainText);

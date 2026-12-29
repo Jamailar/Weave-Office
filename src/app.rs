@@ -43,6 +43,8 @@ enum Action {
     /// confirmed save/export requests behind the deferred open.
     OpenExternal(PathBuf),
     Activate(TabId),
+    CompareTabs([TabId; 2], Option<egui::Id>),
+    RevealLine(TabId, usize),
     RevealMatch(TabId, Box<weave_cli::content::Hit>),
     SaveAll,
     Save(TabId, bool),
@@ -153,6 +155,7 @@ pub struct WeaveApp {
     tab_scroll: f32,
     tab_view_width: f32,
     tab_search: Option<tab_search::Search>,
+    open_comparison: Option<compare::OpenComparison>,
     closed_tabs: closed_tabs::ClosedTabs,
     pdf_image_notices: std::collections::HashSet<TabId>,
     reveal_tab: Option<TabId>,
@@ -168,6 +171,7 @@ impl WeaveApp {
     }
     fn blocking_dialog_open(&self) -> bool {
         self.tab_search.is_some()
+            || self.open_comparison.is_some()
             || self.restore_prompt.is_some()
             || self.save_conflict.is_some()
             || self.save_all.is_some()
@@ -269,6 +273,7 @@ impl WeaveApp {
             tab_scroll: 0.0,
             tab_view_width: 0.0,
             tab_search: None,
+            open_comparison: None,
             closed_tabs: Default::default(),
             pdf_image_notices: Default::default(),
             reveal_tab: None,
@@ -688,6 +693,7 @@ impl WeaveApp {
         while self.close_plan.is_none()
             && self.save_all.is_none()
             && self.tab_search.is_none()
+            && self.open_comparison.is_none()
             && self.file_dialogs.is_empty()
             && self.error.is_none()
             && self.save_conflict.is_none()
@@ -698,7 +704,10 @@ impl WeaveApp {
             if self.dialog_focus.is_some()
                 && matches!(
                     action,
-                    Action::Activate(_) | Action::Open(_) | Action::RevealMatch(..)
+                    Action::Activate(_)
+                        | Action::Open(_)
+                        | Action::RevealMatch(..)
+                        | Action::RevealLine(..)
                 )
             {
                 // Let the originating editor render once without the modal
@@ -751,6 +760,26 @@ impl WeaveApp {
                     self.host.workspace.activate(id);
                     self.reveal_tab = Some(id);
                     self.panes.present(Some(id));
+                    Ok(())
+                }
+                Action::CompareTabs(ids, focus) => {
+                    if !self.host_dialog_open() && !self.editor_blocks_host_navigation() {
+                        self.open_comparison = compare::OpenComparison::load(&self.host, ids);
+                        if self.open_comparison.is_some()
+                            && let Some(widget) = focus
+                        {
+                            self.dialog_focus = Some((ids[0], Some(widget)));
+                        }
+                    }
+                    Ok(())
+                }
+                Action::RevealLine(id, line) => {
+                    if self.mounted == Some(id)
+                        && self.host.workspace.active() == Some(id)
+                        && let Some(doc) = self.host.documents.get_mut(&id)
+                    {
+                        compare::reveal_line(&mut doc.editor, line);
+                    }
                     Ok(())
                 }
                 Action::RevealMatch(id, hit) => {
@@ -1627,7 +1656,7 @@ impl WeaveApp {
         if self.error.is_some() {
             self.save_all = None;
         }
-        if self.show_tab_search(ctx) {
+        if self.show_tab_search(ctx) || self.show_comparison(ctx) {
             return;
         }
         if self.error.is_none() && self.save_conflict.is_some() {
@@ -3757,6 +3786,7 @@ mod tests {
             tab_scroll: 0.0,
             tab_view_width: 0.0,
             tab_search: None,
+            open_comparison: None,
             closed_tabs: Default::default(),
             pdf_image_notices: Default::default(),
             reveal_tab: None,

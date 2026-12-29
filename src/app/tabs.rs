@@ -255,6 +255,14 @@ fn tab_button(
         actions.push_back(Action::Activate(id));
     }
     response.dnd_set_drag_payload(id);
+    // Opening the tab menu can clear focus before the comparison starts.
+    // Capture the originating text widget while it is still focused.
+    let focus_key = response.id.with("before-menu");
+    if response.hovered() && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary))
+    {
+        let focus = ui.memory(|m| m.focused());
+        ui.data_mut(|data| data.insert_temp(focus_key, focus));
+    }
     response.context_menu(|ui| {
         let tabs = workspace.tabs();
         let Some(index) = tabs.iter().position(|item| item.id == id) else {
@@ -297,6 +305,20 @@ fn tab_button(
         {
             ui.ctx().copy_text(display_path(path));
             ui.close();
+        }
+        if let Some(pair) = compare::pair_for(workspace, id) {
+            let label = if selected {
+                "与另一标签对比"
+            } else {
+                "与当前标签对比"
+            };
+            if ui.button(tr(label)).clicked() {
+                let focus = ui
+                    .data(|data| data.get_temp::<Option<egui::Id>>(focus_key))
+                    .flatten();
+                actions.push_back(Action::CompareTabs(pair, focus));
+                ui.close();
+            }
         }
         if ui.button(tr("在右侧打开")).clicked() {
             actions.push_back(Action::Split(
