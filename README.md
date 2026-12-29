@@ -124,7 +124,7 @@ weave-office help agent      # prints the full guide written for AI agents
 ```
 
 - Verbs: `create` `info` `view` `get` `set` `add` `remove` `commands` `run` `batch` `export` `help`.
-- Address content by path: `/body/p[3]`, `/Sheet1/A1:C10`, `/slide[2]/shape[1]`, `/page[4]`.
+- Use paths such as `/body/p[3]`, `/body/table[1]/row[2]/cell[3]`, `/Sheet1/A1:C10`, `/slide[2]/shape[1]` and `/page[4]`.
 - `--json` returns one envelope, `{"ok":…,"data"|"error":…}`; errors carry a code, a suggested fix and the closest matching commands.
 - Read distant populated cells with `view quote.xlsx cells --json`. When writing a matrix with `'values:=[[1,2],[3,4]]'`, a single address is the origin and an explicit range bounds the write.
 - Preserve leading zeros in XLSX with `text=00123`. For a matrix, add `literal=true` to keep JSON strings as text, even when they start with `=`. Quote long identifiers as strings.

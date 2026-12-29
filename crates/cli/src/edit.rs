@@ -223,6 +223,8 @@ pub const PROPS_HELP: &str = "Properties for set/add (key=value; key:=JSON for l
 
 Documents     /body/p[N]       text style (Heading1, Normal, Title …) align (left|center|right|justify)
                                bold italic underline strike (true|false) font size color (RRGGBB) highlight
+              /body/table[N]/row[R]/cell[C]   same properties for a single-paragraph cell
+                               append /p[P] to choose one paragraph in a more complex cell
               add /body --type paragraph|heading|table|pagebreak
                                heading: level=1..9 · table: rows cols
 Spreadsheets  /Sheet1/A1       value (typed input or =formula) or text (literal, e.g. text=00123)
@@ -399,16 +401,21 @@ mod word {
         steps: &[Step],
         props: &Map<String, Value>,
     ) -> Result<Value, CliError> {
-        let (i, _, table) = block(doc, path, steps)?;
-        if table {
-            return Err(CliError::new(
-                "invalid_path",
-                "tables are changed with `run` (table.* commands) for now",
-            )
-            .suggest("weave-office commands word table"));
-        }
+        let at = if steps.len() > 2 {
+            view::word::table::edit_path(doc, path, steps)?
+        } else {
+            let target = view::word::resolve(doc, path, steps)?;
+            if target.block.as_para().is_none() {
+                return Err(CliError::new(
+                    "invalid_path",
+                    "choose a table cell or use a table.* command to change the table structure",
+                )
+                .suggest(format!("{path}/row[1]/cell[1]")));
+            }
+            Path::top(target.index)
+        };
         let mut log = Log::new(doc);
-        apply(&mut log, &Path::top(i as usize), props)?;
+        apply(&mut log, &at, props)?;
         let node = view::get(log.doc, path)?;
         Ok(reply(path, log, Some(node)))
     }

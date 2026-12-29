@@ -144,6 +144,55 @@ class Documents(unittest.TestCase):
             self.assertEqual([p.text for p in doc.paragraphs], [p.text for p in read.paragraphs])
             self.assertEqual(doc.tables[0].cell(1, 1).text, "表格")
 
+    def test_word_table_paths(self):
+        path = self.folder / "发货单.docx"
+        doc = Document()
+        doc.add_heading("发货单", 1)
+        table = doc.add_table(4, 4)
+        table.style = "Table Grid"
+        for i in range(4):
+            for j in range(4):
+                table.cell(i, j).text = f"R{i + 1}C{j + 1}"
+        table.cell(0, 0).merge(table.cell(0, 1)).text = "水平合并"
+        table.cell(1, 0).merge(table.cell(2, 0)).text = "纵向合并"
+        table.cell(1, 1).add_paragraph("第二段")
+        table.cell(3, 3).add_table(1, 1).cell(0, 0).text = "保留内部表格"
+        doc.add_paragraph("正文结尾")
+        doc.save(path)
+        root = "/body/table[1]"
+        row = self.cli("get", path, root + "/row[1]")
+        self.assertEqual(row["cells"][1]["gridColumn"], 3)
+        original = path.read_bytes()
+        for cell in ["/row[2]/cell[2]", "/row[3]/cell[1]/p[1]", "/row[4]/cell[4]"]:
+            self.cli("set", path, root + cell, "text=ambiguous", success=False)
+        self.assertEqual(path.read_bytes(), original)
+        result = self.edited_copy(path, "batch", steps=[
+            {"set": row["cells"][1]["path"], "props": {"text": "订单号 000001"}},
+            {"set": root + "/row[2]/cell[1]", "props": {"text": "负责人"}},
+            {"set": root + "/row[2]/cell[2]/p[2]", "props": {
+                "text": "部署🚀\r\n复核报告\n结果", "bold": True, "color": "1643CE", "align": "center",
+            }},
+            {"set": root + "/row[4]/cell[4]/p[1]", "props": {"text": "首段"}},
+        ])
+        read = Document(result)
+        self.assertEqual([p.text for p in read.paragraphs], ["发货单", "正文结尾"])
+        self.assertEqual(read.paragraphs[0].style.name, "Heading 1")
+        table = read.tables[0]
+        self.assertEqual((len(table.rows), len(table.columns)), (4, 4))
+        for i in [0, 1]:
+            self.assertEqual(table.cell(0, i).text, "水平合并")
+            self.assertEqual(table.cell(i + 1, 0).text, "负责人")
+        self.assertEqual(table.cell(0, 2).text, "订单号 000001")
+        self.assertEqual(table.cell(1, 1).text, "R2C2\n部署🚀\n复核报告\n结果")
+        self.assertEqual(table.cell(3, 3).tables[0].cell(0, 0).text, "保留内部表格")
+        self.assertEqual(table.cell(3, 3).paragraphs[0].text, "首段")
+        for para in table.cell(1, 1).paragraphs[1:]:
+            self.assertEqual(para.alignment, WD_ALIGN_PARAGRAPH.CENTER)
+            for run in para.runs:
+                if run.text:
+                    self.assertTrue(run.bold)
+                    self.assertEqual(str(run.font.color.rgb), "1643CE")
+
     def test_workbook_formula_and_formatting(self):
         path = self.folder / "财务 中文.xlsx"
         book = Workbook()

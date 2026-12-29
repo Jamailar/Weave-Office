@@ -32,11 +32,38 @@ Weave Office 的可执行文件本身就是命令行工具:第一个参数是下
 
 ## 路径
 
-1 起算,`/` 是整个文档。文字:`/body/p[N]`、`/body/table[N]`、`/body/block[N]`;表格:`/Sheet1`、`/Sheet1/B2`、`/Sheet1/A1:C10`、`/sheet[N]`;演示:`/slide[N]`、`/slide[N]/shape[M]`、`shape[@id=…]`、`shape[@name=…]`;PDF:`/page[N]`。`view <文件> outline` 会列出所有路径。
+1 起算,`/` 是整个文档。文字:`/body/p[N]`、`/body/table[N]`、`/body/block[N]`;表格:`/Sheet1`、`/Sheet1/B2`、`/Sheet1/A1:C10`、`/sheet[N]`;演示:`/slide[N]`、`/slide[N]/shape[M]`、`shape[@id=…]`、`shape[@name=…]`;PDF:`/page[N]`。`view <文件> outline` 会列出正文顶层路径。
 
 `set`/`add`/`remove` 是对引擎命令的组合(定位光标、选中、格式化),效果与在编辑器里同样操作一致;回复里带 `commands` 字段列出实际执行的引擎命令,`set`/`add` 还返回改动后的节点。batch 里也能混用:`{"set":路径,"props":{…}}`、`{"add":父路径,"type":…,"props":{…},"after":…}`、`{"remove":路径}`。
 
 注意:引擎命令的参数沿用各引擎自己的约定,例如演示命令里的 `index`/`at` 从 0 开始,PDF 工具的 `page` 从 1 开始。
+
+## 读写 Word 表格
+
+先用 `get` 查看一行，再按返回的路径修改单元格。以下命令在空目录创建一张发货单，把编号 00123 写到第二行第三个单元格。
+
+```sh
+weave-office create 发货单.docx
+weave-office add 发货单.docx /body --type table rows=2 cols=3
+weave-office get 发货单.docx '/body/table[1]/row[2]' --json
+weave-office set 发货单.docx '/body/table[1]/row[2]/cell[3]' text=00123 align=center
+```
+
+行号、单元格序号和段落序号都从 1 开始。`cell[C]` 按行内实际存储的单元格计数，与 `get` 返回的 `cells` 顺序一致。遇到合并或省略列，先核对 `gridColumn`（起始网格列）、`span`（跨列数）和 `verticalMerge`。纵向合并请编辑起始单元格（`restart`），后续行的占位单元格（`continue`）只读。
+
+单元格只有一个段落时，可以直接给它设置正文段落支持的文字和格式。若有多个段落或嵌套表格，请用 `get` 查看单元格，在 `paragraphs` 里选择具体路径。这里的 `p[P]` 只统计直接属于这个单元格的段落，跳过嵌套表格。`nestedTables` 给出直接嵌套的表格数。
+
+下面的批处理先写两段文字，再单独把第二段加粗。一次写入多段时，指定的段落样式、对齐方式和字符格式会作用于整次写入的内容。要清空指定段落的文字，可使用 `text=`。
+
+```sh
+weave-office batch 发货单.docx --json <<'JSON'
+[
+  {"set":"/body/table[1]/row[2]/cell[3]","props":{"text":"00123\n已发货","align":"center"}},
+  {"set":"/body/table[1]/row[2]/cell[3]/p[2]","props":{"bold":true}},
+  {"get":"/body/table[1]/row[2]/cell[3]"}
+]
+JSON
+```
 
 ## 读取稀疏表格
 
@@ -112,4 +139,4 @@ weave-office set 报价.xlsx /Sheet1/A3 'values:=[["6222000000001234567","=1+1",
 
 代码在 [crates/cli](../crates/cli)(`weave-cli`),只依赖四个引擎(`wordcraft-engine`、`gridcraft-engine`、`deckcraft-engine`、`pdfcraft-automation`),不依赖界面。`src/main.rs` 在第一个参数是动词且不是现有文件时转交给它,所以不增加第二个可执行文件。开发时可以不构建整个 App:`cargo run -p weave-cli --example weave -- help`。测试:`cargo test -p weave-cli`。
 
-后续:驱动正在运行的 App(让 AI 的修改直接出现在打开的窗口里),以及表格单元格内段落等更深路径的写操作。
+命令行每次重新打开磁盘上的文件，无法读取桌面窗口中尚未保存的修改。

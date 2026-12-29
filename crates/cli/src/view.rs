@@ -2,6 +2,7 @@
 //!
 //! Paths are 1-based and follow the document's own structure:
 //! - documents: `/body/p[N]` (N-th paragraph), `/body/table[N]`, `/body/block[N]` (any block)
+//! - table contents: `/body/table[N]/row[R]/cell[C]`, optionally followed by `/p[P]`
 //! - spreadsheets: `/Sheet1`, `/Sheet1/B2`, `/Sheet1/A1:C10` (a sheet may also be `sheet[N]`)
 //! - presentations: `/slide[N]`, `/slide[N]/shape[M]`, `/slide[N]/shape[@id=ID]`
 //! - PDF: `/page[N]`

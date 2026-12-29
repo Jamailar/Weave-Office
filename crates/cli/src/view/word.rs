@@ -5,6 +5,8 @@
 use super::{CliError, Doc, Step, Value, bad_path, json, out_of_range};
 use wordcraft_doc::{Block, Blocks};
 
+pub(crate) mod table;
+
 pub(crate) fn blocks(doc: &Doc) -> Result<&Blocks, CliError> {
     match doc {
         Doc::Word(s) => Ok(&s.doc.body),
@@ -169,14 +171,7 @@ pub(crate) fn describe(index: usize, block: &Block) -> Value {
                         Value::Array(
                             row.cells
                                 .iter()
-                                .map(|c| {
-                                    let paragraphs: Vec<_> = c
-                                        .blocks
-                                        .iter()
-                                        .filter_map(|b| b.as_para().map(|p| p.plain_text()))
-                                        .collect();
-                                    Value::String(paragraphs.join("\n"))
-                                })
+                                .map(|c| Value::String(table::text(c)))
                                 .collect(),
                         )
                     })
@@ -205,6 +200,9 @@ pub(super) fn get(
                 .collect(),
         );
         return Ok(result);
+    }
+    if steps.len() > 2 {
+        return table::get(doc, path, steps, lookup);
     }
     let target = resolve_with(doc, path, steps, lookup)?;
     let mut node = describe(target.index, target.block);

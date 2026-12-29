@@ -155,6 +155,26 @@ def check(binary, folder):
     body = run("get", doc, "/body/p[1]")
     if (body["style"], body["text"]) != ("Normal", "示例正文"):
         raise ValueError("Deleting a heading damaged the next paragraph")
+    cell = "/body/table[1]/row[2]/cell[3]"
+    run("batch", doc, steps=[
+        {"add": "/body", "type": "table", "props": {"rows": 2, "cols": 3}},
+        {"set": cell, "props": {"text": "00123\r\n入库", "bold": True, "align": "center"}},
+        {"set": cell + "/p[2]", "props": {"text": "发货"}},
+    ])
+    if run("get", doc, cell)["text"] != "00123\n发货":
+        raise ValueError("Reading the saved table cell gave different text")
+    with zipfile.ZipFile(folder / doc) as archive:
+        root = ET.fromstring(archive.read("word/document.xml"))
+        rows = root.findall("./{*}body/{*}tbl/{*}tr")
+        target = rows[1].findall("{*}tc")[2]
+        paragraphs = target.findall("{*}p")
+        text = ["".join(t.text or "" for t in p.iterfind(".//{*}t")) for p in paragraphs]
+        if text != ["00123", "发货"] or any(p.find("./{*}pPr/{*}jc") is None for p in paragraphs):
+            raise ValueError("The DOCX does not contain both aligned paragraphs in the requested cell")
+    saved_doc = (folder / doc).read_bytes()
+    run("set", doc, cell, "text=ambiguous", expect=1)
+    if (folder / doc).read_bytes() != saved_doc:
+        raise ValueError("An ambiguous edit changed a multi-paragraph cell")
     run("create", "Slides.pptx")
     with zipfile.ZipFile(folder / "Slides.pptx") as slides:
         ET.fromstring(slides.read("ppt/presentation.xml"))

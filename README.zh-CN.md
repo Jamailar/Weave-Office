@@ -124,7 +124,7 @@ weave-office help agent      # 打印给 AI 读的完整使用说明
 ```
 
 - 动词：`create` `info` `view` `get` `set` `add` `remove` `commands` `run` `batch` `export` `help`。
-- 按路径定位：`/body/p[3]`、`/Sheet1/A1:C10`、`/slide[2]/shape[1]`、`/page[4]`。
+- 支持按路径读写正文、[Word 表格](docs/cli.md#读写-word-表格)、工作表、幻灯片和 PDF，例如 `/body/table[1]/row[2]/cell[3]` 和 `/Sheet1/A1:C10`。
 - `--json` 输出统一的 `{"ok":…,"data"|"error":…}` 信封，错误带错误码、修改建议和最相近的候选命令。
 - 稀疏表格可用 `view 报价.xlsx cells --json` 读取实际有值的单元格。用 `'values:=[[1,2],[3,4]]'` 写入时，单格地址是起始位置，显式区域限定写入边界。
 - 在 XLSX 中用 `text=00123` 保留前导零。批量导入时加上 `literal=true`，JSON 字符串会原样写入，即使以等号开头。长编号请用双引号括起来。

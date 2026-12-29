@@ -78,6 +78,9 @@ const PATHS_HELP: &str = "Paths (1-based; / is the whole document)
   Documents      /body                 every block
                  /body/p[N]            the N-th paragraph (headings and list items included)
                  /body/table[N]        the N-th table
+                 /body/table[N]/row[R]  a row with its stored cells and grid columns
+                 /body/table[N]/row[R]/cell[C]       a cell and its direct paragraphs
+                 /body/table[N]/row[R]/cell[C]/p[P]  one paragraph inside that cell
                  /body/block[N]        the N-th block of any kind
   Spreadsheets   /Sheet1               a sheet's summary and values (or /sheet[N])
                  /Sheet1/B2            one cell: value, formula, style
@@ -86,7 +89,7 @@ const PATHS_HELP: &str = "Paths (1-based; / is the whole document)
                  /slide[N]/shape[M]    a shape (or shape[@id=ID], shape[@name=Title 1])
   PDF            /page[N]              a page: size, rotation, text
 
-`weave-office view <file> outline` prints the path of every node.
+`weave-office view <file> outline` shows body blocks. Get a table row to see its cell paths.
 ";
 
 /// Whether `args` (the command line after the program name) asks for the CLI rather than the

@@ -12,7 +12,7 @@ commands drive the same engines as the editors, so files look exactly as they wi
 2. **Prefer path edits**: `set`, `add` and `remove` change one node by its path and need no
    caret or selection. Fall back to `run`/`batch` with engine commands only for what they
    don't cover (`weave-office help props` lists what they do cover).
-3. **Look before you change**: `view <file> outline` lists every node with its path; `get <file>
+3. **Look before you change**. Use `view <file> outline` for the top-level paths. Use `get <file>
    <path>` returns one node in full. `set`/`add` answer with the changed node and its path.
 4. **Never guess a command id or its parameters**: `commands <kind> <keyword>` searches, and
    `commands <kind> <exact.id>` shows one command's parameters. Kinds: `word`, `sheet`,
@@ -76,6 +76,7 @@ A batch is a JSON list of steps, any mix of `{"set": "<path>", "props": {…}}`,
 | Kind | Path | Node |
 |---|---|---|
 | document | `/body/p[N]`, `/body/table[N]`, `/body/block[N]` | paragraph (style, text, runs), table, any block |
+| Word table | `/body/table[N]/row[R]/cell[C]`, optional `/p[P]` | one stored cell or one direct paragraph |
 | spreadsheet | `/Sheet1`, `/Sheet1/B2`, `/Sheet1/A1:C10`, `/sheet[N]` | sheet summary + values, a cell (value, formula, style), a range |
 | presentation | `/slide[N]`, `/slide[N]/shape[M]`, `shape[@id=ID]`, `shape[@name=Title 1]` | slide (layout, title, shapes, notes), shape |
 | PDF | `/page[N]` | page size, rotation and text |
@@ -92,7 +93,14 @@ name or by index. Index 1 inserts at the start. One past the last item appends.
 A larger index fails. Document indexes here count paragraphs. Use `x` and `y`
 for text on a slide or PDF page.
 
-For `set`, choose `value` for typed input, `text` for one literal string, or
+For a Word table, get `/body/table[1]/row[2]` to see cell paths. Cells count
+from 1 in storage order. Check `gridColumn`, `span` and `verticalMerge`
+when a row contains merged cells. Edit the start of a vertical merge.
+Use paragraph properties on a cell containing one paragraph. For cells with
+multiple blocks, get the cell and choose a path in `paragraphs`. The list
+excludes text inside nested tables. An empty `text` clears the chosen paragraph.
+
+For a spreadsheet `set`, choose `value` for typed input, `text` for one literal string, or
 `values` for a nonempty array of nonempty rows. A single cell such as `B2`
 is a starting point. A range such
 as `A1:B2` or `B2:A1` starts at its top-left cell and bounds the write. Even
@@ -136,6 +144,8 @@ weave-office create report.docx
 weave-office add report.docx /body --type heading text="Quarterly report" --json
 weave-office add report.docx /body --type paragraph text="Revenue grew 25%." --json
 weave-office add report.docx /body --type table rows=2 cols=3 --json
+weave-office get report.docx '/body/table[1]/row[2]' --json
+weave-office set report.docx '/body/table[1]/row[2]/cell[3]' text=00123 bold=true --json
 weave-office set report.docx '/body/p[2]' bold=true color=C00000 --json
 weave-office run report.docx edit.replaceAll text=25% with=27% --json
 weave-office view report.docx outline

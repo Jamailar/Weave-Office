@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 
 use super::*;
 
+mod word_tables;
+
 #[cfg(any(unix, windows))]
 #[test]
 fn invalid_unicode_arguments_cannot_target_a_different_file() {
