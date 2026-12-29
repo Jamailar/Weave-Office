@@ -1,7 +1,9 @@
 //! A history step contains just the text that changed. The widget, commands
 //! and HTML design view share this history and can all undo each other's edits.
 
-use egui::text::CharIndex;
+use crate::index::LineIndex;
+use egui::epaint::text::{ByteIndex, CharIndex};
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::ops::Range;
 use weave_text_format::{LineChange, LineEnding, MixedLines};
@@ -36,6 +38,9 @@ pub(super) struct History {
     redo: Vec<Step>,
     bytes: usize,
     lines: Option<TrackedLines>,
+    /// The widget can delete and insert in a single pass. Keep its
+    /// byte/character mapping current between those operations too.
+    index: OnceCell<LineIndex>,
     /// Number of retained steps preceding the saved text, if that point is
     /// still reachable. A different branch at the same depth is not a match.
     saved_step: Option<usize>,
@@ -44,6 +49,10 @@ pub(super) struct History {
 }
 
 impl History {
+    pub fn index(&self, text: &str) -> &LineIndex {
+        self.index.get_or_init(|| LineIndex::new(text))
+    }
+
     pub fn track(&mut self, map: Option<MixedLines>, fallback: LineEnding) {
         self.lines = map.map(|map| TrackedLines { map, fallback });
     }
@@ -129,7 +138,7 @@ impl History {
             + change.inserted.capacity()
             + size_of::<Change>()
             + change.lines.as_deref().map_or(0, LineChange::storage_bytes);
-        text.replace_range(range, &change.inserted);
+        replace_range(text, &mut self.index, range, &change.inserted);
         step.changes.push(change);
         step.bytes += size;
         self.bytes += size;
@@ -152,7 +161,12 @@ impl History {
                 if let (Some(lines), Some(delta)) = (&mut self.lines, &c.lines) {
                     delta.apply(&mut lines.map, true);
                 }
-                text.replace_range(c.at..c.at + c.removed.len(), &c.inserted);
+                replace_range(
+                    text,
+                    &mut self.index,
+                    c.at..c.at + c.removed.len(),
+                    &c.inserted,
+                );
                 caret = c.at + c.inserted.len();
             }
             self.undo.push_back(step);
@@ -162,13 +176,30 @@ impl History {
                 if let (Some(lines), Some(delta)) = (&mut self.lines, &c.lines) {
                     delta.apply(&mut lines.map, false);
                 }
-                text.replace_range(c.at..c.at + c.inserted.len(), &c.removed);
+                replace_range(
+                    text,
+                    &mut self.index,
+                    c.at..c.at + c.inserted.len(),
+                    &c.removed,
+                );
                 caret = c.at + c.removed.len();
             }
             self.redo.push(step);
         }
         Some(caret)
     }
+}
+
+fn replace_range(
+    text: &mut String,
+    index: &mut OnceCell<LineIndex>,
+    range: Range<usize>,
+    inserted: &str,
+) {
+    if let Some(lines) = index.get_mut() {
+        lines.replace(text, range.clone(), inserted);
+    }
+    text.replace_range(range, inserted);
 }
 
 /// Record egui's actual insertions and deletions, including IME and paste.
@@ -186,6 +217,26 @@ impl egui::TextBuffer for Buffer<'_> {
 
     fn as_str(&self) -> &str {
         self.text
+    }
+
+    fn byte_index_from_char_index(&self, at: CharIndex) -> ByteIndex {
+        ByteIndex(self.history.index(self.text).byte_at(self.text, at.0))
+    }
+
+    fn char_index_from_byte_index(&self, at: ByteIndex) -> CharIndex {
+        // TextBuffer maps invalid byte boundaries to the end of the buffer.
+        let at = if self.text.is_char_boundary(at.0) {
+            at.0
+        } else {
+            self.text.len()
+        };
+        CharIndex(self.history.index(self.text).char_at(self.text, at))
+    }
+
+    fn char_range(&self, range: Range<CharIndex>) -> &str {
+        let start = self.byte_index_from_char_index(range.start).0;
+        let end = self.byte_index_from_char_index(range.end).0;
+        &self.text[start..end]
     }
 
     fn insert_text(&mut self, text: &str, index: CharIndex) -> usize {
@@ -211,6 +262,48 @@ impl egui::TextBuffer for Buffer<'_> {
 mod tests {
     use super::*;
     use egui::TextBuffer;
+
+    #[test]
+    fn buffer_index_matches_egui_across_grouped_inputs_undo_and_redo() {
+        let mut text = "a中\n📝test\n\n".to_string();
+        let mut history = History::default();
+        for step in 0..5 {
+            let mut buffer = Buffer {
+                text: &mut text,
+                history: &mut history,
+                time: 1.0,
+            };
+            let expected = buffer.as_str().to_owned();
+            for at in 0..=expected.len() + 1 {
+                assert_eq!(
+                    buffer.byte_index_from_char_index(CharIndex(at)),
+                    expected.byte_index_from_char_index(CharIndex(at))
+                );
+                assert_eq!(
+                    buffer.char_index_from_byte_index(ByteIndex(at)),
+                    expected.char_index_from_byte_index(ByteIndex(at))
+                );
+                for end in at..=expected.len() + 1 {
+                    let r = CharIndex(at)..CharIndex(end);
+                    assert_eq!(buffer.char_range(r.clone()), expected.char_range(r));
+                }
+            }
+            match step {
+                0 => buffer.delete_char_range(CharIndex(1)..CharIndex(6)),
+                1 => {
+                    buffer.insert_text("\n🦀\n麻雀", CharIndex(1));
+                }
+                2 => {
+                    history.restore(&mut text, false).unwrap();
+                }
+                3 => {
+                    assert_eq!(text, "a中\n📝test\n\n");
+                    history.restore(&mut text, true).unwrap();
+                }
+                _ => assert_eq!(text, "a\n🦀\n麻雀st\n\n"),
+            }
+        }
+    }
 
     #[test]
     fn grouped_unicode_edits_round_trip_and_a_branch_discards_redo() {

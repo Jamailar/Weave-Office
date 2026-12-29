@@ -114,7 +114,6 @@ pub struct TextApp {
     focus_text: bool,
     /// Bumped on every change, to key caches.
     generation: u64,
-    lines: std::cell::OnceCell<index::LineIndex>,
     /// A command can position the caret before the first UI pass.
     pending_selection: Option<Selection>,
     /// Undo history of the text. The editor keeps its own (rather than the text widget's) so
@@ -162,7 +161,6 @@ impl TextApp {
             scroll_to: None,
             focus_text: true,
             generation: 0,
-            lines: Default::default(),
             pending_selection: None,
             history: Default::default(),
             cache: ui::Cache::default(),
@@ -458,7 +456,7 @@ impl TextApp {
     }
 
     fn lines(&self) -> &index::LineIndex {
-        self.lines.get_or_init(|| index::LineIndex::new(&self.text))
+        self.history.index(&self.text)
     }
 
     fn char_range(&self, selection: Selection) -> CCursorRange {
@@ -520,7 +518,6 @@ impl TextApp {
     }
 
     fn changed(&mut self) {
-        self.lines.take();
         self.sidebar.text_changed();
         self.generation = self.generation.wrapping_add(1);
         // Undoing to a known save point does not require comparing every byte.
