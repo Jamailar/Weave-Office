@@ -224,6 +224,75 @@ fn spreadsheet_differences_are_read_only_in_both_the_notice_and_a_save_conflict(
 }
 
 #[test]
+fn save_conflict_can_merge_after_dismissal_without_acknowledging_a_save_or_a_close() {
+    for action in ["save", "save-all", "quit"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("外部修改.txt");
+        let (mut r, id) = setup(&path);
+        r.type_text("本地");
+        click(&mut r, "忽略本次");
+        assert!(r.widget("合并副本…").is_none());
+        let mut background = None;
+        match action {
+            "save" => assert!(!r.app.save(id, false).unwrap()),
+            "save-all" => {
+                r.app
+                    .actions
+                    .push_back(Action::New(DocumentKind::PlainText));
+                r.idle(8);
+                r.type_text("另一份未保存的内容");
+                background = r.app.host.workspace.active();
+                assert_ne!(background, Some(id));
+                r.app.begin_save_all().unwrap();
+            }
+            _ => {
+                r.app.begin_close(None, true);
+                r.idle(5);
+                assert_eq!(r.app.close_prompt, Some(id));
+                press(&mut r, Key::Enter);
+            }
+        }
+        r.idle(6);
+        let request = r.app.save_conflict.clone().unwrap();
+        assert_eq!(request.tab, id);
+        for cancel in [true, false] {
+            click(&mut r, "合并副本…");
+            wait_for_label(&mut r, "采用磁盘稿");
+            r.idle(3);
+            assert!(has_message(&r, "创建副本将停止本次保存或关闭操作"));
+            assert!(r.app.external.reviewing());
+            if cancel {
+                press(&mut r, Key::Escape);
+                assert!(!r.app.external.reviewing());
+                assert_eq!(r.app.save_conflict.as_ref(), Some(&request));
+                assert_eq!(r.app.save_all.is_some(), action == "save-all");
+                assert_eq!(r.app.close_plan.is_some(), action == "quit");
+            } else {
+                click(&mut r, "采用磁盘稿");
+                click(&mut r, "创建合并副本");
+            }
+        }
+        assert!(!r.app.allow_exit);
+        assert!(!r.app.host_dialog_open());
+        assert!(r.app.close_prompt.is_none());
+        let copy = r.app.mounted.unwrap();
+        assert_ne!(copy, id);
+        assert_ne!(Some(copy), background);
+        assert_eq!(r.app.host.path(copy), None);
+        assert!(r.app.host.dirty(copy) && r.app.host.dirty(id));
+        assert_eq!(text(&r, id), "原稿本地");
+        assert_eq!(text(&r, copy), "其他程序的版本");
+        if let Some(tab) = background {
+            assert_eq!(text(&r, tab), "另一份未保存的内容");
+            assert!(r.app.host.dirty(tab));
+            assert_eq!(r.app.host.path(tab), None);
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "其他程序的版本");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
 fn cancelling_a_merge_returns_typing_to_the_original_and_a_stale_merge_never_creates_a_tab() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("合并.txt");

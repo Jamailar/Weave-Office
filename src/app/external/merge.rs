@@ -99,14 +99,18 @@ impl Review {
         }
     }
 
-    pub(super) fn create(&self, host: &mut Host) -> Result<TabId, String> {
+    pub(super) fn create(
+        &self,
+        host: &mut Host,
+        pending_save: Option<&SaveConflict>,
+    ) -> Result<TabId, String> {
         let State::Ready(view) = &self.state else {
             return Err(tr(RETRY).into());
         };
-        host.merge_copy(&self.request, &view.plan, self.format)
+        host.merge_copy(&self.request, &view.plan, self.format, pending_save)
     }
 
-    pub(super) fn show(&mut self, ctx: &egui::Context) -> Decision {
+    pub(super) fn show(&mut self, ctx: &egui::Context, saving: bool) -> Decision {
         self.poll();
         let mut cancel = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         let mut create = false;
@@ -134,6 +138,12 @@ impl Review {
                                 .on_hover_text(tabs::display_path(path));
                         });
                         dialog::body(ui, tr(INTRO));
+                        if saving {
+                            dialog::body(
+                                ui,
+                                tr("创建副本将停止本次保存或关闭操作。已保存的文件会保留。"),
+                            );
+                        }
                         match &mut self.state {
                             State::Reading(_) => {
                                 ui.horizontal(|ui| {

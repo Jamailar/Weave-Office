@@ -162,6 +162,25 @@ impl Host {
             && self.pending_background(&[id]).is_none()
     }
 
+    /// Only the document's own saved path can supply the third version.
+    /// An existing Save As destination has no common ancestor with the draft.
+    pub(crate) fn can_merge(&self, review: &SaveConflict) -> bool {
+        let id = review.tab;
+        let DiskChange::Modified(version) = &review.change else {
+            return false;
+        };
+        review.path == version.path()
+            && self.path(id) == Some(version.path())
+            && self.documents.get(&id).is_some_and(|doc| {
+                doc.disk
+                    .as_ref()
+                    .is_some_and(|v| v.path() == version.path())
+                    && doc.dirty()
+                    && !doc.editor.blocks_host_navigation()
+                    && doc.editor.merge_source().is_some()
+            })
+    }
+
     /// Materialize an explicitly reviewed result in a separate untitled
     /// tab. A copy has no save destination even when the source has one.
     pub(crate) fn merge_copy(
@@ -169,6 +188,7 @@ impl Host {
         review: &SaveConflict,
         plan: &weave_text_editor::file::merge::Plan,
         format: weave_text_editor::Format,
+        pending_save: Option<&SaveConflict>,
     ) -> Result<TabId, String> {
         let retry = || tr(RETRY).to_owned();
         let id = review.tab;
@@ -177,12 +197,16 @@ impl Host {
         let DiskChange::Modified(version) = &review.change else {
             return Err(retry());
         };
-        if self.workspace.active() != Some(id)
-            || tab.path.as_deref() != Some(version.path())
-            || review.path != version.path()
-            || doc.external_change() != Some(&review.change)
-            || doc.editor.blocks_host_navigation()
-            || !doc.dirty()
+        // Save All can encounter a conflict in an inactive tab, even
+        // before the active-tab monitor has inspected this disk revision.
+        let authorized = match pending_save {
+            Some(conflict) => conflict == review,
+            None => {
+                self.workspace.active() == Some(id) && doc.external_change() == Some(&review.change)
+            }
+        };
+        if !authorized
+            || !self.can_merge(review)
             || !doc
                 .editor
                 .merge_source()

@@ -21,6 +21,17 @@ impl Watch {
     pub(super) fn cancel(&mut self) {
         self.dialog = None;
     }
+
+    pub(super) fn start_merge(
+        &mut self,
+        ctx: &egui::Context,
+        host: &Host,
+        request: SaveConflict,
+    ) -> Result<(), String> {
+        let view = merge::Review::start(ctx, host, request)?;
+        self.dialog = Some(Review::Merge(Box::new(view)));
+        Ok(())
+    }
 }
 
 enum Review {
@@ -78,12 +89,7 @@ impl WeaveApp {
         let mut choice = None;
         let compare = compare::DiskPreview::label(&self.host, &review);
         let can_reload = self.host.can_reload(id);
-        let can_merge = self.host.dirty(id)
-            && matches!(review.change, DiskChange::Modified(_))
-            && self
-                .host
-                .active()
-                .is_some_and(|doc| doc.editor.merge_source().is_some());
+        let can_merge = self.host.can_merge(&review);
         let mut controls = |ui: &mut egui::Ui| {
             if let Some(label) = compare
                 && ui.button(tr(label)).clicked()
@@ -194,9 +200,8 @@ impl WeaveApp {
             Choice::Reload if self.host.can_reload(id) => {
                 self.external.dialog = Some(Review::Reload(review));
             }
-            Choice::Merge if self.host.dirty(id) => {
-                let view = merge::Review::start(ctx, &self.host, review)?;
-                self.external.dialog = Some(Review::Merge(Box::new(view)));
+            Choice::Merge if self.host.can_merge(&review) => {
+                self.external.start_merge(ctx, &self.host, review)?;
             }
             Choice::Copy => self.pick_save_path(id, true)?,
             Choice::Dismiss => {
@@ -222,12 +227,15 @@ impl WeaveApp {
         }
         let close = match review {
             Review::Compare(review, preview) => preview.show(ctx, &self.host, review),
-            Review::Merge(view) => match view.show(ctx) {
+            Review::Merge(view) => match view.show(ctx, self.save_conflict.is_some()) {
                 merge::Decision::Stay => false,
                 merge::Decision::Cancel => true,
                 merge::Decision::Create => {
-                    match view.create(&mut self.host) {
+                    match view.create(&mut self.host, self.save_conflict.as_ref()) {
                         Ok(id) => {
+                            if self.save_conflict.is_some() {
+                                self.cancel_conflicted_save();
+                            }
                             // Mount the new tab only after the source has
                             // rendered without this modal. Parking its memory
                             // now would hide the caret when switching back.

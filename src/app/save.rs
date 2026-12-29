@@ -112,6 +112,15 @@ impl WeaveApp {
         }
     }
 
+    pub(super) fn cancel_conflicted_save(&mut self) {
+        self.conflict_preview = None;
+        self.save_conflict = None;
+        self.save_all = None;
+        self.close_prompt = None;
+        self.close_plan = None;
+        self.close_focus = None;
+    }
+
     fn resolve_conflict(&mut self, decision: Decision) -> Result<(), String> {
         self.conflict_preview = None;
         let Some(conflict) = self.save_conflict.take() else {
@@ -119,10 +128,7 @@ impl WeaveApp {
         };
         match decision {
             Decision::Cancel => {
-                self.save_all = None;
-                self.close_prompt = None;
-                self.close_plan = None;
-                self.close_focus = None;
+                self.cancel_conflicted_save();
                 Ok(())
             }
             Decision::Copy => self.pick_save_path(conflict.tab, true),
@@ -163,6 +169,7 @@ impl WeaveApp {
         let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         let mut decision = None;
         let mut compare = false;
+        let mut merge = false;
         egui::Modal::new(egui::Id::unique("weave-save-conflict"))
             .frame(dialog::frame(ctx))
             .show(ctx, |ui| {
@@ -184,10 +191,21 @@ impl WeaveApp {
                         );
                     });
                 let mut viewing = false;
-                if let Some(label) = compare::DiskPreview::label(&self.host, conflict) {
-                    let button = ui.button(tr(label));
-                    viewing = button.has_focus();
-                    compare = button.clicked();
+                let label = compare::DiskPreview::label(&self.host, conflict);
+                let can_merge = self.host.can_merge(conflict);
+                if label.is_some() || can_merge {
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(label) = label {
+                            let button = ui.button(tr(label));
+                            viewing |= button.has_focus();
+                            compare = button.clicked();
+                        }
+                        if can_merge {
+                            let button = ui.button(tr("合并副本…"));
+                            viewing |= button.has_focus();
+                            merge = button.clicked();
+                        }
+                    });
                 }
                 let (replace, (copy, cancel)) = dialog::split_footer(
                     ui,
@@ -215,7 +233,12 @@ impl WeaveApp {
                     None
                 };
             });
-        if compare && decision.is_none() {
+        if merge && decision.is_none() {
+            if let Err(error) = self.external.start_merge(ctx, &self.host, conflict.clone()) {
+                self.error = Some(error);
+            }
+            ctx.request_repaint();
+        } else if compare && decision.is_none() {
             self.conflict_preview = Some(compare::DiskPreview::load(&self.host, conflict));
             ctx.request_repaint();
         }

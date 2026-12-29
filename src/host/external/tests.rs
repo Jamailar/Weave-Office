@@ -223,13 +223,13 @@ fn a_merged_copy_tracks_its_own_history_and_retains_local_source_bytes_across_ed
         let (base_text, local, format) = h.documents[&id].editor.merge_source().unwrap();
         let plan = Plan::new(base_text.into(), local.into(), disk.into()).unwrap();
         assert_eq!(plan.unresolved(), 0);
-        let copy = h.merge_copy(&review, &plan, format).unwrap();
+        let copy = h.merge_copy(&review, &plan, format, None).unwrap();
         assert_ne!(id, copy);
         assert_eq!(
             h.workspace.tab(copy).unwrap().kind,
             h.workspace.tab(id).unwrap().kind
         );
-        assert!(h.merge_copy(&review, &plan, format).is_err());
+        assert!(h.merge_copy(&review, &plan, format, None).is_err());
         assert!(h.dirty(copy) && h.dirty(id));
         assert_eq!(
             h.documents[&copy].editor.history_available(),
@@ -243,7 +243,7 @@ fn a_merged_copy_tracks_its_own_history_and_retains_local_source_bytes_across_ed
         );
         h.workspace.activate(id);
         replace(&mut h, id, "再");
-        assert!(h.merge_copy(&review, &plan, format).is_err());
+        assert!(h.merge_copy(&review, &plan, format, None).is_err());
         assert_eq!(h.workspace.tabs().len(), 2);
         assert_eq!(fs::read_to_string(&original).unwrap(), disk);
     }

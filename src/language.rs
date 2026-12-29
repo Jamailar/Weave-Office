@@ -208,6 +208,9 @@ pub fn tr(text: &str) -> &str {
         "合并副本…" => "Merge into Copy…",
         "合并副本" => "Merge into Copy",
         "创建合并副本" => "Create Merged Copy",
+        "创建副本将停止本次保存或关闭操作。已保存的文件会保留。" => {
+            "Creating a copy stops the current save or close operation. Files already saved stay saved."
+        }
         "按上次打开或保存的内容合并。新标签沿用编辑稿的编码，不会改动原稿或磁盘文件。" => {
             "Compare both versions with the last open or save. The new tab uses your current encoding. Your draft and the file on disk stay unchanged."
         }
