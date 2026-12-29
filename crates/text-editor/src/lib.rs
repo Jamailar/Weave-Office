@@ -13,6 +13,7 @@ mod i18n;
 mod index;
 pub mod layout;
 pub mod markdown;
+mod matches;
 pub mod palette;
 mod paragraphs;
 mod search;
@@ -58,7 +59,7 @@ struct Find {
     match_case: bool,
     whole_word: bool,
     /// Matches in the current text (byte ranges), and which one is selected.
-    matches: Vec<std::ops::Range<usize>>,
+    matches: matches::Matches,
     current: Option<usize>,
     /// The text and options the matches were computed for.
     searched: Option<(u64, String, bool, bool)>,
@@ -907,15 +908,15 @@ impl TextApp {
         // match selects it, while a selected match advances to the next one.
         let matches = &self.find.matches;
         let index = if forward {
-            matches.partition_point(|m| m.start < selection.end) % matches.len()
+            matches.starting_at_or_after(selection.end) % matches.len()
         } else {
             matches
-                .partition_point(|m| m.end <= selection.start)
+                .ended_by(selection.start)
                 .checked_sub(1)
                 .unwrap_or(matches.len() - 1)
         };
         self.find.current = Some(index);
-        let m = &matches[index];
+        let m = matches.get(index).expect("wrapped within the match count");
         self.select(Selection::new(m.start, m.end));
     }
 
@@ -933,7 +934,10 @@ impl TextApp {
         {
             return;
         }
-        find.matches = edit::find_all(&self.text, &find.query, find.match_case, find.whole_word);
+        // Release the previous index before building another large one.
+        find.matches = Default::default();
+        find.matches =
+            matches::Matches::search(&self.text, &find.query, find.match_case, find.whole_word);
         find.current = None;
         find.searched = Some((
             self.generation,
@@ -947,8 +951,10 @@ impl TextApp {
         self.refresh_matches();
         let selection = self.selection().range();
         let matches = &self.find.matches;
-        if let Ok(index) = matches.binary_search_by_key(&selection.start, |m| m.start)
-            && matches[index] == selection
+        if matches
+            .get(matches.starting_at_or_after(selection.start))
+            .as_ref()
+            == Some(&selection)
         {
             let replacement = self.find.replacement.clone();
             let end = selection.start + replacement.len();
@@ -969,33 +975,18 @@ impl TextApp {
         let mut out = String::with_capacity(self.text.len());
         let mut at = 0;
         let mut count = 0;
-        let mut too_large = false;
         let limit = file::MAX_BYTES.max(self.text.len());
-        let mut replace = |m: std::ops::Range<usize>| {
+        for m in self.find.matches.iter_from(0) {
             let unchanged = &self.text[at..m.start];
             if out.len() + unchanged.len() + self.find.replacement.len() > limit {
-                too_large = true;
-                return false;
+                return Err(self.tr("替换结果过大，未修改文档").into());
             }
             out.push_str(unchanged);
             out.push_str(&self.find.replacement);
             count += 1;
             at = m.end;
-            true
-        };
-        if self.find.matches.len() == search::MATCH_LIMIT {
-            // The highlight list may be truncated. Stream the complete document,
-            // still committing just one undoable edit.
-            search::Matcher::new(&self.find.query, self.find.match_case, self.find.whole_word)
-                .visit(&self.text, replace);
-        } else {
-            for m in &self.find.matches {
-                if !replace(m.clone()) {
-                    break;
-                }
-            }
         }
-        if too_large || out.len() + self.text.len() - at > limit {
+        if out.len() + (self.text.len() - at) > limit {
             return Err(self.tr("替换结果过大，未修改文档").into());
         }
         out.push_str(&self.text[at..]);
@@ -1504,7 +1495,34 @@ mod tests {
     }
 
     #[test]
-    fn replace_all_goes_past_the_highlight_limit_as_one_undoable_edit() {
+    fn full_navigation_and_single_replace_with_over_a_hundred_thousand_hits() {
+        let n = search::MATCH_LIMIT + 7;
+        let text = "猫 ".repeat(n);
+        let mut app = TextApp::from_bytes(Kind::PlainText, "a.txt", text.as_bytes()).unwrap();
+        app.find.query = "猫".into();
+        app.find.replacement = "dog".into();
+        app.find_step(false);
+        assert_eq!(app.find.matches.len(), n);
+        assert_eq!(app.find.current, Some(n - 1));
+        assert_eq!(app.selection().range(), text.len() - 4..text.len() - 1);
+        app.find_step(true);
+        assert_eq!(app.selection().range(), 0..3);
+        app.select(Selection::caret(400_000));
+        app.find_step(true);
+        assert_eq!(app.find.current, Some(100_000));
+        assert_eq!(app.selection().range(), 400_000..400_003);
+        app.replace_current();
+        assert_eq!(&app.text()[399_996..400_008], "猫 dog 猫 ");
+        assert_eq!(app.find.matches.len(), n - 1);
+        assert_eq!(app.selection().range(), 400_004..400_007);
+        assert!(app.undo(false));
+        app.refresh_matches();
+        assert_eq!(app.find.matches.len(), n);
+        assert_eq!(app.text(), text);
+    }
+
+    #[test]
+    fn replace_all_handles_over_a_hundred_thousand_hits_as_one_undoable_edit() {
         let n = search::MATCH_LIMIT + 7;
         let text = "猫".repeat(n);
         let mut app = TextApp::from_bytes(Kind::PlainText, "a.txt", text.as_bytes()).unwrap();

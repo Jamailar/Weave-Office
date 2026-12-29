@@ -958,12 +958,7 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
         } else if count == 0 {
             tr(app, "无结果").to_owned()
         } else {
-            let more = if count == crate::search::MATCH_LIMIT {
-                "+"
-            } else {
-                ""
-            };
-            format!("{}/{count}{more}", app.find.current.map_or(0, |c| c + 1))
+            format!("{}/{count}", app.find.current.map_or(0, |c| c + 1))
         };
         ui.weak(label);
         if tool(ui, "↑", tr(app, "上一个")) {
@@ -1017,7 +1012,8 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
     }
     if close {
         finish_find(app, ui);
-        app.find.matches.clear();
+        app.find.matches = Default::default();
+        app.find.current = None;
         app.find.searched = None;
     }
 }
@@ -1444,16 +1440,14 @@ fn editor(app: &mut TextApp, ui: &mut Ui, passes: input::Passes) {
                 palette.line_bg,
             ));
         }
-        if app.find.open && !app.find.matches.is_empty() {
-            let current = app
+        if app.find.open && !output.response.changed() && !app.find.matches.is_empty() {
+            let first = app.find.matches.ended_by(visible.start);
+            for (i, m) in app
                 .find
-                .current
-                .and_then(|c| app.find.matches.get(c))
-                .cloned();
-            let first = app.find.matches.partition_point(|m| m.end < visible.start);
-            for m in app.find.matches[first..]
-                .iter()
+                .matches
+                .iter_from(first)
                 .take_while(|m| m.start <= visible.end)
+                .enumerate()
             {
                 let start = rect_of(m.start);
                 if start.bottom() < clip.top() || start.top() > clip.bottom() {
@@ -1465,7 +1459,7 @@ fn editor(app: &mut TextApp, ui: &mut Ui, passes: input::Passes) {
                 } else {
                     start.left() + 8.0
                 };
-                let color = if Some(m) == current.as_ref() {
+                let color = if Some(first + i) == app.find.current {
                     palette.current_match_bg
                 } else {
                     palette.match_bg
