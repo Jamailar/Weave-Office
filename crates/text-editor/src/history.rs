@@ -36,6 +36,9 @@ pub(super) struct History {
     redo: Vec<Step>,
     bytes: usize,
     lines: Option<TrackedLines>,
+    /// Number of retained steps preceding the saved text, if that point is
+    /// still reachable. A different branch at the same depth is not a match.
+    saved_step: Option<usize>,
     /// First and most recent timestamps of a burst of typing.
     typing: Option<(f64, f64)>,
 }
@@ -43,6 +46,15 @@ pub(super) struct History {
 impl History {
     pub fn track(&mut self, map: Option<MixedLines>, fallback: LineEnding) {
         self.lines = map.map(|map| TrackedLines { map, fallback });
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.finish_typing();
+        self.saved_step = Some(self.undo.len());
+    }
+
+    pub fn at_saved_step(&self) -> bool {
+        self.saved_step == Some(self.undo.len())
     }
 
     pub fn lines(&self) -> Option<&MixedLines> {
@@ -59,7 +71,7 @@ impl History {
         (!self.undo.is_empty(), !self.redo.is_empty())
     }
 
-    pub fn finish_typing(&mut self) {
+    fn finish_typing(&mut self) {
         self.typing = None;
     }
 
@@ -84,6 +96,11 @@ impl History {
             }
             _ => false,
         };
+        // A new edit after Undo drops the redo branch, including any save
+        // point on it. A save also ends a typing group before the next edit.
+        if self.saved_step.is_some_and(|saved| saved > self.undo.len()) {
+            self.saved_step = None;
+        }
         for old in self.redo.drain(..) {
             self.bytes -= old.bytes;
         }
@@ -120,6 +137,7 @@ impl History {
         while self.undo.len() > 1 && (self.undo.len() > MAX_STEPS || self.bytes > MAX_BYTES) {
             if let Some(old) = self.undo.pop_front() {
                 self.bytes -= old.bytes;
+                self.saved_step = self.saved_step.and_then(|saved| saved.checked_sub(1));
             }
         }
         true
@@ -217,6 +235,57 @@ mod tests {
         assert_eq!(history.available(), (true, false));
         assert_eq!(history.restore(&mut text, true), None);
         assert_eq!(text, "新");
+    }
+
+    #[test]
+    fn saved_step_moves_with_eviction_and_is_lost_on_a_new_branch() {
+        let mut text = String::new();
+        let mut history = History::default();
+        history.mark_saved();
+        assert!(history.at_saved_step());
+        for _ in 0..5 {
+            let at = text.len();
+            history.replace(&mut text, at..at, "a".into(), None);
+        }
+        history.mark_saved();
+        for _ in 0..MAX_STEPS {
+            let at = text.len();
+            history.replace(&mut text, at..at, "b".into(), None);
+            assert!(!history.at_saved_step());
+        }
+        while history.restore(&mut text, false).is_some() {}
+        assert!(history.at_saved_step());
+        assert_eq!(text, "aaaaa");
+        history.restore(&mut text, true).unwrap();
+        history.mark_saved();
+        history.restore(&mut text, false).unwrap();
+        assert!(!history.at_saved_step());
+        history.replace(&mut text, 5..5, "x".into(), None);
+        assert!(!history.at_saved_step());
+        assert_eq!(text, "aaaaax");
+        assert!(history.restore(&mut text, true).is_none());
+    }
+
+    #[test]
+    fn typing_never_joins_through_a_save_and_evicted_save_points_stay_lost() {
+        let mut history = History::default();
+        let mut text = String::new();
+        history.replace(&mut text, 0..0, "甲".into(), Some(2.0));
+        history.mark_saved();
+        history.replace(&mut text, 3..3, "乙".into(), Some(2.1));
+        assert!(!history.at_saved_step());
+        history.restore(&mut text, false).unwrap();
+        assert!(history.at_saved_step());
+        assert_eq!(text, "甲");
+        history.restore(&mut text, true).unwrap();
+        assert!(!history.at_saved_step());
+        for _ in 0..MAX_STEPS {
+            history.replace(&mut text, 0..0, ".".into(), None);
+        }
+        while history.restore(&mut text, false).is_some() {
+            assert!(!history.at_saved_step());
+        }
+        assert_eq!(text, "甲乙");
     }
 
     #[test]

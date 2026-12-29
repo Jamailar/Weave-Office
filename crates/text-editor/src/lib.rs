@@ -189,6 +189,7 @@ impl TextApp {
         }
         app.indent = edit::detect_indent(&text);
         app.history.track(mixed.clone(), format.line_ending);
+        app.history.mark_saved();
         app.saved = Saved {
             text: text.clone(),
             format,
@@ -411,7 +412,7 @@ impl TextApp {
             self.saved.text_changed = false;
         }
         self.saved.restored = false;
-        self.history.finish_typing();
+        self.history.mark_saved();
         self.set_path(Some(path.to_path_buf()));
         Ok(())
     }
@@ -522,9 +523,10 @@ impl TextApp {
         self.lines.take();
         self.sidebar.text_changed();
         self.generation = self.generation.wrapping_add(1);
-        // This also detects editing back to the saved contents without using Undo.
-        self.saved.text_changed =
-            self.text != self.saved.text || self.history.lines() != self.saved.mixed.as_ref();
+        // Undoing to a known save point does not require comparing every byte.
+        // Otherwise still recognize manually retyping the original contents.
+        self.saved.text_changed = (!self.history.at_saved_step() && self.text != self.saved.text)
+            || self.history.lines() != self.saved.mixed.as_ref();
     }
 
     fn undo(&mut self, redo: bool) -> bool {
@@ -1409,6 +1411,48 @@ mod tests {
         assert!(app.undo(false));
         assert!(!app.dirty());
         assert_eq!(app.text(), "original");
+    }
+
+    #[test]
+    fn dirty_state_tracks_save_points_without_missing_a_same_length_branch() {
+        let mut app = TextApp::from_bytes(Kind::PlainText, "a.txt", b"cat\r\nand\ndog").unwrap();
+        let replace = |word: &str| Edit {
+            range: 0..3,
+            text: word.into(),
+            selection: Selection::caret(3),
+        };
+        app.apply(replace("fox"));
+        app.save_with(Path::new("a.txt"), |_, bytes| {
+            assert_eq!(bytes, b"fox\r\nand\ndog");
+            Ok(())
+        })
+        .unwrap();
+        assert!(!app.dirty());
+        assert!(app.undo(false));
+        assert!(app.dirty());
+        assert!(app.undo(true));
+        assert!(!app.dirty());
+        assert!(app.undo(false));
+        app.apply(replace("hen"));
+        assert!(app.dirty());
+        assert!(!app.undo(true));
+        assert!(
+            app.save_with(Path::new("a.txt"), |_, _| Err("busy".into()))
+                .is_err()
+        );
+        assert!(app.dirty());
+        app.apply(replace("fox"));
+        assert!(!app.dirty());
+        assert_eq!(app.bytes().unwrap(), b"fox\r\nand\ndog");
+        app.command("file.encoding", json!({"value":"utf-8", "bom":true}))
+            .unwrap();
+        assert!(app.dirty());
+        app.apply(replace("cat"));
+        assert!(app.undo(false));
+        assert!(
+            app.dirty(),
+            "a text undo should not clear an encoding change"
+        );
     }
 
     #[test]
