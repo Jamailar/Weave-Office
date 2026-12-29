@@ -61,7 +61,7 @@ struct Batch {
     truncated: bool,
 }
 
-enum Snapshot {
+pub(in crate::app) enum Snapshot {
     Text(String),
     Word(wordcraft_doc::Blocks),
     Sheet(Arc<gridcraft_engine::model::Workbook>),
@@ -70,7 +70,7 @@ enum Snapshot {
 }
 
 impl Snapshot {
-    fn read(editor: &Editor) -> Option<Self> {
+    pub(in crate::app) fn read(editor: &Editor) -> Option<Self> {
         Some(match editor {
             Editor::TextFile(app) => Self::Text(app.text().to_owned()),
             Editor::Rich(app) => Self::Text(app.text().to_owned()),
@@ -249,7 +249,10 @@ impl Contents {
                 file = tabs::caption(&host.workspace, t).into_owned();
                 last = Some(tab);
             }
-            let title = format!("{file}  ·  {}", describe(&hit));
+            let title = format!(
+                "{file}  ·  {}",
+                describe_location(&hit.location, hit.line, hit.column)
+            );
             let location = hit.preview.replace(['\r', '\n', '\t'], " ");
             let entry = Entry {
                 target: Target::Hit(self.rows.len(), hit.preview_match.clone()),
@@ -293,21 +296,39 @@ impl Contents {
     }
 }
 
-fn describe(hit: &Hit) -> String {
+pub(in crate::app) fn describe_location(location: &Location, line: usize, column: usize) -> String {
     let zh = crate::language::current() == crate::language::UiLanguage::ZhHans;
-    match &hit.location {
-        Location::Source if zh => format!("行 {}，列 {}", hit.line, hit.column),
-        Location::Source => format!("Line {}, column {}", hit.line, hit.column),
+    match location {
+        Location::Source if zh => format!("行 {line}，列 {column}"),
+        Location::Source => format!("Line {line}, column {column}"),
         Location::Paragraph { ordinal, .. } if zh => format!("第 {} 段", ordinal + 1),
         Location::Paragraph { ordinal, .. } => format!("Paragraph {}", ordinal + 1),
         Location::Table {
-            ordinal, row, cell, ..
-        } if zh => format!("表 {}，行 {}，单元格 {}", ordinal + 1, row + 1, cell + 1),
-        Location::Table {
-            ordinal, row, cell, ..
-        } => format!("Table {}, row {}, cell {}", ordinal + 1, row + 1, cell + 1),
-        Location::Cell { sheet, cell, .. } if zh => format!("工作表 {} · {cell}", sheet + 1),
-        Location::Cell { sheet, cell, .. } => format!("Sheet {} · {cell}", sheet + 1),
+            ordinal,
+            row,
+            cell,
+            paragraph,
+            ..
+        } => {
+            if zh {
+                format!(
+                    "表 {}，行 {}，单元格 {}，第 {} 段",
+                    ordinal + 1,
+                    row + 1,
+                    cell + 1,
+                    paragraph + 1
+                )
+            } else {
+                format!(
+                    "Table {}, row {}, cell {}, paragraph {}",
+                    ordinal + 1,
+                    row + 1,
+                    cell + 1,
+                    paragraph + 1
+                )
+            }
+        }
+        Location::Cell { name, cell, .. } => format!("{cell} · {name}"),
         Location::Shape {
             slide,
             shape,

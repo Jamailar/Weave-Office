@@ -2,7 +2,7 @@
 //! `get` and avoid building a complete outline, TSV rectangle or slide dump.
 
 use super::{CliError, Doc, Kind, Opts, Reply, open, view};
-use crate::content::{Hit, Location, PdfText, Scanner};
+use crate::content::{Hit, PdfText, Scanner};
 use serde_json::{Value, json};
 use std::fmt::Write;
 use std::io::Read;
@@ -77,7 +77,7 @@ pub(super) fn command(o: &Opts) -> Result<Reply, CliError> {
     } else {
         let mut output = String::new();
         for hit in matches {
-            let (path, field) = address(&hit.location);
+            let (path, field) = hit.location.address();
             let _ = write!(output, "{path}\t{field}\t{}:{}\t", hit.line, hit.column);
             write_preview(&mut output, &hit.preview);
             output.push('\n');
@@ -155,49 +155,8 @@ fn pdf(scanner: &mut Scanner<'_>, doc: &Doc) -> Result<ControlFlow<()>, CliError
         .map_err(|e| CliError::new("engine", e))
 }
 
-pub(super) fn address(location: &Location) -> (String, std::borrow::Cow<'static, str>) {
-    match location {
-        Location::Source => ("/".into(), "source".into()),
-        Location::Paragraph { ordinal, .. } => (format!("/body/p[{}]", ordinal + 1), "text".into()),
-        Location::Table {
-            ordinal,
-            row,
-            cell,
-            paragraph,
-            ..
-        } => (
-            format!(
-                "/body/table[{}]/row[{}]/cell[{}]/p[{}]",
-                ordinal + 1,
-                row + 1,
-                cell + 1,
-                paragraph + 1
-            ),
-            "text".into(),
-        ),
-        Location::Cell {
-            sheet,
-            cell,
-            formula,
-        } => (
-            format!("/sheet[{}]/{cell}", sheet + 1),
-            (if *formula { "formula" } else { "text" }).into(),
-        ),
-        Location::Shape {
-            slide,
-            shape,
-            field,
-        } => (
-            format!("/slide[{}]/shape[{}]", slide + 1, shape + 1),
-            field.to_string().into(),
-        ),
-        Location::Notes { slide } => (format!("/slide[{}]", slide + 1), "notes".into()),
-        Location::Page { page } => (format!("/page[{}]", page + 1), "text".into()),
-    }
-}
-
 fn describe(hit: Hit) -> Value {
-    let (path, field) = address(&hit.location);
+    let (path, field) = hit.location.address();
     json!({
         "path": path, "field": field, "line": hit.line, "column": hit.column,
         "startByte": hit.range.start, "endByte": hit.range.end, "preview": hit.preview,

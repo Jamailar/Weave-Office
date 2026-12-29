@@ -5,7 +5,12 @@ use weave_workspace::{Tab, Workspace};
 
 pub(in crate::app) struct OpenComparison {
     sides: [Side; 2],
-    preview: Preview,
+    view: View,
+}
+
+enum View {
+    Source(Preview),
+    Fields(office::Viewer),
 }
 
 pub(super) struct Side {
@@ -14,16 +19,17 @@ pub(super) struct Side {
     pub path: String,
 }
 
-fn text_tab(tab: &Tab) -> bool {
-    matches!(
-        tab.kind,
-        DocumentKind::PlainText | DocumentKind::Markdown | DocumentKind::RichText
-    )
+fn family(tab: &Tab) -> DocumentKind {
+    match tab.kind {
+        DocumentKind::Markdown | DocumentKind::RichText => DocumentKind::PlainText,
+        other => other,
+    }
 }
 
 pub(in crate::app) fn pair_for(workspace: &Workspace, target: TabId) -> Option<[TabId; 2]> {
     let active = workspace.active()?;
-    if !text_tab(workspace.tab(active)?) || !text_tab(workspace.tab(target)?) {
+    let kind = family(workspace.tab(active)?);
+    if family(workspace.tab(target)?) != kind {
         return None;
     }
     if active != target {
@@ -32,7 +38,7 @@ pub(in crate::app) fn pair_for(workspace: &Workspace, target: TabId) -> Option<[
     let mut others = workspace
         .tabs()
         .iter()
-        .filter(|t| t.id != active && text_tab(t));
+        .filter(|t| t.id != active && family(t) == kind);
     let other = others.next()?;
     others.next().is_none().then_some([active, other.id])
 }
@@ -51,30 +57,73 @@ impl OpenComparison {
             Some(Side { id, label, path })
         };
         let [left, right] = ids;
-        if left == right || host.workspace.active() != Some(left) {
+        if left == right || pair_for(&host.workspace, right)? != ids {
             return None;
         }
-        let a = source(&host.documents.get(&left)?.editor)?;
-        let b = source(&host.documents.get(&right)?.editor)?;
+        let kind = family(host.workspace.tab(left)?);
+        let view = if kind == DocumentKind::PlainText {
+            let a = source(&host.documents.get(&left)?.editor)?;
+            let b = source(&host.documents.get(&right)?.editor)?;
+            View::Source(Preview(Comparison::between(a, b)))
+        } else {
+            View::Fields(office::Viewer::new(kind))
+        };
         Some(Self {
             sides: [side(left)?, side(right)?],
-            preview: Preview(Comparison::between(a, b)),
+            view,
         })
     }
 }
 
 impl WeaveApp {
+    pub(in crate::app) fn start_comparison(
+        &mut self,
+        ids: [TabId; 2],
+        focus: Option<egui::Id>,
+    ) -> Result<(), String> {
+        if self.host_dialog_open()
+            || self.editor_blocks_host_navigation()
+            || pair_for(&self.host.workspace, ids[1]) != Some(ids)
+        {
+            return Ok(());
+        }
+        // A pending in-cell edit may not be in the workbook model yet.
+        // If validation fails, leave the editor and its draft in place.
+        if let Some(doc) = self.host.documents.get_mut(&ids[0]) {
+            doc.editor.flush()?;
+        }
+        self.open_comparison = OpenComparison::load(&self.host, ids);
+        if self.open_comparison.is_some()
+            && let Some(widget) = focus
+        {
+            self.dialog_focus = Some((ids[0], Some(widget)));
+        }
+        Ok(())
+    }
+
     pub(in crate::app) fn show_comparison(&mut self, ctx: &egui::Context) -> bool {
         let Some(view) = self.open_comparison.as_mut() else {
             return false;
         };
-        let (back, jump) = view.preview.modal(ctx, None, Some(&view.sides));
-        if !back && let Some((tab, line)) = jump {
-            self.actions.push_front(Action::RevealLine(tab, line));
-            self.actions.push_front(Action::Activate(tab));
-        }
+        let (back, jump) = match &mut view.view {
+            View::Source(preview) => {
+                let (close, line) = preview.modal(ctx, None, Some(&view.sides));
+                (close, line.map(|(id, n)| (id, Action::RevealLine(id, n))))
+            }
+            View::Fields(viewer) => {
+                let (close, hit) = viewer.show(ctx, &self.host, &view.sides);
+                (
+                    close,
+                    hit.map(|(id, h)| (id, Action::RevealMatch(id, Box::new(h)))),
+                )
+            }
+        };
         if back || jump.is_some() {
             self.open_comparison = None;
+        }
+        if !back && let Some((tab, reveal)) = jump {
+            self.actions.push_front(reveal);
+            self.actions.push_front(Action::Activate(tab));
         }
         true
     }

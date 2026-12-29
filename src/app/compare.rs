@@ -1,6 +1,7 @@
 //! Read-only comparisons of two text buffers or a verified save conflict.
 //! Only the open-tab view offers navigation. The conflict view always
 //! returns to the pending overwrite choice.
+mod office;
 mod open;
 use open::Side;
 pub(super) use open::{OpenComparison, pair_for, reveal_line};
@@ -94,6 +95,14 @@ fn encoding(format: Format) -> String {
 // Keep the first differing character in view even in a minified file.
 // Never shape a multi-megabyte line in an interactive frame.
 fn excerpt(line: &str, other: &str) -> (String, std::ops::Range<usize>, bool) {
+    excerpt_near_change(line, other, MAX_CHARS)
+}
+
+fn excerpt_near_change(
+    line: &str,
+    other: &str,
+    compact_after: usize,
+) -> (String, std::ops::Range<usize>, bool) {
     let common = line
         .chars()
         .zip(other.chars())
@@ -107,7 +116,7 @@ fn excerpt(line: &str, other: &str) -> (String, std::ops::Range<usize>, bool) {
         .take(len.min(other.chars().count()) - common)
         .take_while(|(a, b)| a == b)
         .count();
-    let start = if len > MAX_CHARS {
+    let start = if len > compact_after {
         common.saturating_sub(12)
     } else {
         0
@@ -128,6 +137,7 @@ fn excerpt(line: &str, other: &str) -> (String, std::ops::Range<usize>, bool) {
         }
         out.push(match c {
             '\n' => '↵',
+            '\r' => '␍',
             '\t' => '⇥',
             other => other,
         });

@@ -1,10 +1,13 @@
 //! Read-only source-line or document-field comparisons. A matching field
 //! report makes no claim about formatting, layout, images or file bytes.
 use super::{CliError, Kind, Opts, Reply, find, open, view};
-use crate::content::{Location, PdfText, Visit};
+use crate::content::{
+    PdfText,
+    comparison::{Fields, Model},
+};
 use serde_json::{Value, json};
-use std::{borrow::Cow, collections::HashMap, fmt::Write, ops::ControlFlow, path::Path};
-use weave_text_format::diff::{MAX_BYTES, MAX_LINES, compare, lines};
+use std::{fmt::Write, path::Path};
+use weave_text_format::diff::{MAX_BYTES, compare, lines};
 
 pub(super) const HELP: &str = "\
 weave-office diff <before> <after> [--limit N] [--json]
@@ -133,50 +136,20 @@ fn sources(o: &Opts, before: &Path, after: &Path, limit: usize) -> Result<Value,
     }))
 }
 
-type Address = (String, Cow<'static, str>);
-
-#[derive(Default)]
-struct Fields {
-    items: Vec<(Address, String)>,
-    bytes: usize,
-}
-
-impl Visit for Fields {
-    fn field(&mut self, text: &str, location: impl Fn() -> Location) -> ControlFlow<()> {
-        if self.items.len() >= MAX_LINES || text.len() > MAX_BYTES - self.bytes {
-            return ControlFlow::Break(());
-        }
-        self.bytes += text.len();
-        self.items
-            .push((find::address(&location()), text.to_owned()));
-        ControlFlow::Continue(())
-    }
-}
-
 fn collect(o: &Opts, at: usize) -> Result<Fields, CliError> {
     let doc = open(o, at)?;
-    let mut data = Fields::default();
-    let flow = match doc.kind() {
-        Kind::Word => data.visit_word(view::word::blocks(&doc)?),
-        Kind::Sheet => data.visit_sheet(view::sheet::workbook(&doc)?, o.formulas),
-        Kind::Slides => data.visit_slides(view::slides::deck(&doc)?),
+    let pdf;
+    let model = match doc.kind() {
+        Kind::Word => Model::Word(view::word::blocks(&doc)?),
+        Kind::Sheet => Model::Sheet(view::sheet::workbook(&doc)?),
+        Kind::Slides => Model::Slides(view::slides::deck(&doc)?),
         Kind::Pdf => {
-            PdfText::new(doc.pdf_document()?)
-                .map_err(|e| CliError::new("permission_denied", e))?
-                .for_each_page(|page, text| {
-                    if data.field(text, || Location::Page { page }).is_break() {
-                        return Err(too_large());
-                    }
-                    Ok(())
-                })?;
-            ControlFlow::Continue(())
+            pdf = PdfText::new(doc.pdf_document()?)
+                .map_err(|e| CliError::new("permission_denied", e))?;
+            Model::Pdf(&pdf)
         }
     };
-    if flow.is_break() {
-        Err(too_large())
-    } else {
-        Ok(data)
-    }
+    Fields::read(model, o.formulas, &|| false)
 }
 
 fn operation(missing_left: bool, missing_right: bool) -> &'static str {
@@ -194,36 +167,22 @@ fn fields(o: &Opts, kind: Kind, limit: usize) -> Result<Value, CliError> {
     // output, with additions in the second file's order at the end.
     let left = collect(o, 1)?;
     let right = collect(o, 2)?;
-    let mut pending: HashMap<_, _> = right
-        .items
-        .iter()
-        .map(|(key, s)| (key, s.as_str()))
+    let report = left.compare(right, limit);
+    let changes: Vec<_> = report
+        .changes
+        .into_iter()
+        .map(|c| {
+            let (path, field) = c.location().address();
+            json!({
+                "op": operation(c.before.is_none(), c.after.is_none()),
+                "path": path, "field": field, "before": c.before.map(|f| f.text),
+                "after": c.after.map(|f| f.text),
+            })
+        })
         .collect();
-    let mut total = 0usize;
-    let mut changes = Vec::new();
-    let mut record = |(path, field): &Address, before: Option<&str>, after: Option<&str>| {
-        if before == after {
-            return;
-        }
-        total += 1;
-        if changes.len() < limit {
-            changes.push(json!({
-                "op": operation(before.is_none(), after.is_none()),
-                "path": path, "field": field, "before": before, "after": after,
-            }));
-        }
-    };
-    for (key, s) in &left.items {
-        record(key, Some(s), pending.remove(key));
-    }
-    for (key, s) in &right.items {
-        if pending.contains_key(key) {
-            record(key, None, Some(s));
-        }
-    }
     Ok(json!({
         "kind": kind.name(), "mode": if o.formulas { "formulas" } else { "fields" },
-        "total": total, "changes": changes,
+        "total": report.total, "changes": changes,
     }))
 }
 

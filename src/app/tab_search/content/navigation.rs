@@ -42,7 +42,14 @@ pub(in crate::app) fn reveal(editor: &mut Editor, hit: &Hit) -> Result<(), Strin
                 .doc
                 .para(StoryRef::Body, &indices)
                 .ok_or_else(stale)?;
-            let range = paragraph_range(p, hit).ok_or_else(stale)?;
+            let range = if hit.focus_only {
+                if !hit.has_context(&p.plain_text()) {
+                    return Err(stale());
+                }
+                0..0
+            } else {
+                paragraph_range(p, hit).ok_or_else(stale)?
+            };
             let anchor = Pos::new(StoryRef::Body, indices.clone(), range.start);
             let focus = Pos::new(StoryRef::Body, indices, range.end);
             app.hosted_command("select.range", json!({ "anchor": anchor, "focus": focus }))?;
@@ -51,15 +58,31 @@ pub(in crate::app) fn reveal(editor: &mut Editor, hit: &Hit) -> Result<(), Strin
             Editor::Sheet(app),
             Location::Cell {
                 sheet,
+                name,
                 cell,
-                formula: false,
+                formula,
             },
         ) => {
             let wb = &app.session.active().ok_or_else(stale)?.wb;
             let model = wb.sheets.get(*sheet).ok_or_else(stale)?;
             if model.visibility != gridcraft_engine::model::Visibility::Visible
-                || !hit.has_context(&gridcraft_engine::display::cell_text(wb, model, *cell))
+                || model.name != name.as_ref()
             {
+                return Err(stale());
+            }
+            let text = if *formula {
+                if gridcraft_engine::display::formula_hidden(wb, model, *cell) {
+                    return Err(stale());
+                }
+                let source = model
+                    .cell(*cell)
+                    .and_then(|c| c.formula.as_ref())
+                    .ok_or_else(stale)?;
+                format!("={}", source.text)
+            } else {
+                gridcraft_engine::display::cell_text(wb, model, *cell)
+            };
+            if !hit.has_context(&text) {
                 return Err(stale());
             }
             app.hosted_command("selection.set", json!({"sheet": sheet, "cell": cell.a1()}))?;
@@ -109,7 +132,17 @@ pub(in crate::app) fn reveal(editor: &mut Editor, hit: &Hit) -> Result<(), Strin
                 .get_mut(index)
                 .filter(|v| v.id == id)
                 .ok_or_else(stale)?;
-            if let Some(anchor) = &hit.pdf_anchor {
+            if hit.focus_only {
+                if !hit
+                    .pdf_anchor
+                    .as_ref()
+                    .is_some_and(|a| a.current_page_only(doc))
+                {
+                    return Err(stale());
+                }
+                view.organize = false;
+                view.go_to_page(*page);
+            } else if let Some(anchor) = &hit.pdf_anchor {
                 let height = view.viewport_rect().height();
                 let scale = view.zoom.max(0.08) * pdfcraft_ui_egui::canvas::PT;
                 let above = if height > 0.0 { height * 0.47 } else { 180.0 };

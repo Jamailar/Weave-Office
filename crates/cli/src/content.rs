@@ -9,6 +9,7 @@ use gridcraft_engine::{core::CellRef, display, model::Workbook};
 use weave_text_format::search::Matcher;
 use wordcraft_doc::{Block, Blocks, Paragraph};
 
+pub mod comparison;
 mod pdf;
 pub use pdf::{PdfAnchor, PdfText};
 
@@ -31,6 +32,7 @@ pub enum Location {
     },
     Cell {
         sheet: usize,
+        name: std::sync::Arc<str>,
         cell: CellRef,
         formula: bool,
     },
@@ -45,6 +47,53 @@ pub enum Location {
     Page {
         page: usize,
     },
+}
+
+impl Location {
+    /// Stable one-based get path and field, independent of model IDs.
+    pub fn address(&self) -> (String, std::borrow::Cow<'static, str>) {
+        match self {
+            Location::Source => ("/".into(), "source".into()),
+            Location::Paragraph { ordinal, .. } => {
+                (format!("/body/p[{}]", ordinal + 1), "text".into())
+            }
+            Location::Table {
+                ordinal,
+                row,
+                cell,
+                paragraph,
+                ..
+            } => (
+                format!(
+                    "/body/table[{}]/row[{}]/cell[{}]/p[{}]",
+                    ordinal + 1,
+                    row + 1,
+                    cell + 1,
+                    paragraph + 1
+                ),
+                "text".into(),
+            ),
+            Location::Cell {
+                sheet,
+                cell,
+                formula,
+                ..
+            } => (
+                format!("/sheet[{}]/{cell}", sheet + 1),
+                (if *formula { "formula" } else { "text" }).into(),
+            ),
+            Location::Shape {
+                slide,
+                shape,
+                field,
+            } => (
+                format!("/slide[{}]/shape[{}]", slide + 1, shape + 1),
+                field.to_string().into(),
+            ),
+            Location::Notes { slide } => (format!("/slide[{}]", slide + 1), "notes".into()),
+            Location::Page { page } => (format!("/page[{}]", page + 1), "text".into()),
+        }
+    }
 }
 
 /// Nested groups and slide tables are selected by their top-level shape.
@@ -107,16 +156,20 @@ pub struct Hit {
     omitted: Option<u64>,
     /// PDF glyph coordinates for precise desktop selection.
     pub pdf_anchor: Option<Box<PdfAnchor>>,
+    /// A comparison navigates to a field without selecting its entire text.
+    pub focus_only: bool,
 }
 
 impl Hit {
     /// Background results can outlive a draft or a document reload. Check
     /// both UTF-8 boundaries and nearby text before selecting a source range.
     pub fn has_context(&self, text: &str) -> bool {
-        text.get(self.range.clone()).is_some() && {
-            let (snippet, span, omitted) = preview(text, self.range.clone());
-            snippet == self.preview && span == self.preview_match && omitted == self.omitted
-        }
+        (!self.focus_only || self.range.end == text.len())
+            && text.get(self.range.clone()).is_some()
+            && {
+                let (snippet, span, omitted) = preview(text, self.range.clone());
+                snippet == self.preview && span == self.preview_match && omitted == self.omitted
+            }
     }
 }
 
@@ -169,6 +222,7 @@ impl<'a> Scanner<'a> {
                 preview_match,
                 omitted,
                 pdf_anchor: None,
+                focus_only: false,
                 range,
             });
             true
@@ -263,9 +317,11 @@ pub(crate) trait Visit {
             let Some(bounds) = sheet.used_range() else {
                 continue;
             };
+            let name: std::sync::Arc<str> = sheet.name.as_str().into();
             for cell in crate::view::sheet::populated(sheet, bounds) {
                 let location = || Location::Cell {
                     sheet: index,
+                    name: name.clone(),
                     cell,
                     formula: formulas,
                 };

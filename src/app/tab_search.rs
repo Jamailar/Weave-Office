@@ -2,7 +2,7 @@
 //! Filter in memory. Only opening an explicit recent result can read a file.
 
 mod content;
-pub(super) use content::reveal;
+pub(super) use content::{Snapshot, describe_location, reveal};
 
 use super::recent::Change;
 use super::*;

@@ -232,6 +232,39 @@ pub fn tr(text: &str) -> &str {
         "对比文本" => "Compare Text",
         "与当前标签对比" => "Compare with Active Tab",
         "与另一标签对比" => "Compare with Other Tab",
+        "对比文档内容" => "Compare Content",
+        "仅对比公式" => "Formulas only",
+        "位置" => "Location",
+        "全部差异" => "All changes",
+        "新增" => "Added",
+        "修改" => "Modified",
+        "删除" => "Removed",
+        "正在对比文档，按 Esc 取消。" => "Comparing documents. Press Esc to cancel.",
+        "在上述范围内，两边的文字相同。" => "The compared text matches.",
+        "点击任一侧定位。↑ ↓ 选差异，← → 选文档，回车打开。" => {
+            "Click either side to go there. Use ↑ ↓ for changes, ← → for documents and Enter to open."
+        }
+        "按工作表序号和位置对比可见公式。隐藏公式和隐藏工作表不参与。" => {
+            "Visible formulas by sheet number and cell. Hidden formulas and hidden sheets are excluded."
+        }
+        "按工作表序号和位置对比显示的文字。隐藏工作表不参与。" => {
+            "Displayed text by sheet number and cell. Hidden sheets are excluded."
+        }
+        "按幻灯片和对象的位置对比文字，包括表格和演讲者备注。" => {
+            "Text by slide and object position, including tables and speaker notes."
+        }
+        "按页码对比可复制的文字。图片和扫描件中的文字不参与。" => {
+            "Copyable text by page number. Text in images and scans is excluded."
+        }
+        "按段落和表格单元格的位置对比文字。排版和图片不参与。" => {
+            "Text by paragraph and table position. Layout and images are excluded."
+        }
+        "无法完整读取两份文档。请检查文件和复制权限。" => {
+            "Could not read both documents. Check the files and their copy permissions."
+        }
+        "每份文档最多对比 4 MiB 文字和 10 万个字段。" => {
+            "Each document supports up to 4 MiB of text and 100,000 fields."
+        }
         "转到第 {n} 行" => "Go to line {n}",
         "编辑中的内容" => "Your edits",
         "磁盘上的内容" => "On disk",

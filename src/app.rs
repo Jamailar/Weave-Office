@@ -762,17 +762,7 @@ impl WeaveApp {
                     self.panes.present(Some(id));
                     Ok(())
                 }
-                Action::CompareTabs(ids, focus) => {
-                    if !self.host_dialog_open() && !self.editor_blocks_host_navigation() {
-                        self.open_comparison = compare::OpenComparison::load(&self.host, ids);
-                        if self.open_comparison.is_some()
-                            && let Some(widget) = focus
-                        {
-                            self.dialog_focus = Some((ids[0], Some(widget)));
-                        }
-                    }
-                    Ok(())
-                }
+                Action::CompareTabs(ids, focus) => self.start_comparison(ids, focus),
                 Action::RevealLine(id, line) => {
                     if self.mounted == Some(id)
                         && self.host.workspace.active() == Some(id)

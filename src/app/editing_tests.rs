@@ -577,11 +577,7 @@ fn typing_and_pressing_enter_together_waits_for_the_first_content_match() {
     assert_eq!(doc.selection().range(), start..start + 5);
 }
 
-#[test]
-fn dismissing_compare_from_the_tab_menu_restores_input_to_the_document() {
-    use crate::editor::Editor;
-    let (mut r, active) = Running::after(&[DocumentKind::PlainText], DocumentKind::PlainText);
-    r.type_text("审阅");
+fn compare_from_tab_menu(r: &mut Running) {
     let pos = egui::pos2(107.0, 21.0);
     r.pass(vec![egui::Event::PointerMoved(pos)]);
     for pressed in [true, false] {
@@ -599,6 +595,91 @@ fn dismissing_compare_from_the_tab_menu_restores_input_to_the_document() {
     r.click(button.center());
     r.idle(4);
     assert!(r.app.open_comparison.is_some());
+}
+
+fn press(r: &mut Running, key: Key) {
+    for pressed in [true, false] {
+        r.pass(vec![egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    r.idle(3);
+}
+
+fn wait_for_label(r: &mut Running, part: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !r.labels().iter().any(|s| s.contains(part)) {
+        r.idle(1);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{part} was missing from {:?}",
+            r.labels()
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn formula_comparison_navigates_to_the_matching_sheet_in_the_other_tab() {
+    use crate::editor::Editor;
+    let (mut r, left) = Running::after(&[DocumentKind::Spreadsheet], DocumentKind::Spreadsheet);
+    let right = r.app.host.workspace.tabs()[0].id;
+    for (id, input, value) in [(left, "=2+1", "12"), (right, "=1+2", "14")] {
+        let editor = r.editor(id);
+        editor
+            .command("cell.set", json!({"cell":"B2","input":value}))
+            .unwrap();
+        for row in 3..=29 {
+            editor
+                .command("cell.set", json!({"cell":format!("D{row}"),"input":input}))
+                .unwrap();
+        }
+        editor
+            .command("cell.set", json!({"cell":"BZ153","input":input}))
+            .unwrap();
+        editor
+            .command("selection.set", json!({"cell":"A1"}))
+            .unwrap();
+    }
+    r.idle(4);
+    compare_from_tab_menu(&mut r);
+    wait_for_label(&mut r, "B2 · ");
+    let toggle = r.widget("仅对比公式").unwrap();
+    r.click(toggle.center());
+    wait_for_label(&mut r, "D3 · ");
+    assert!(!r.labels().iter().any(|s| s.contains("BZ153 · ")));
+    press(&mut r, Key::PageDown);
+    assert!(!r.labels().iter().any(|s| s.contains("D3 · ")));
+    press(&mut r, Key::Home);
+    wait_for_label(&mut r, "D3 · ");
+    press(&mut r, Key::End);
+    wait_for_label(&mut r, "BZ153 · ");
+    press(&mut r, Key::ArrowRight);
+    press(&mut r, Key::Enter);
+    r.idle(4);
+    assert!(r.app.open_comparison.is_none());
+    assert_eq!(r.app.mounted, Some(right));
+    for (id, expected) in [(left, "A1"), (right, "BZ153")] {
+        let Editor::Sheet(app) = r.editor(id) else {
+            panic!()
+        };
+        assert_eq!(
+            app.session.active().unwrap().selection.active.a1(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn dismissing_compare_from_the_tab_menu_restores_input_to_the_document() {
+    use crate::editor::Editor;
+    let (mut r, active) = Running::after(&[DocumentKind::PlainText], DocumentKind::PlainText);
+    r.type_text("审阅");
+    compare_from_tab_menu(&mut r);
     r.pass(vec![egui::Event::Key {
         key: Key::Escape,
         physical_key: None,

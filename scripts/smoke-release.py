@@ -274,7 +274,7 @@ def check(binary, folder):
     run("export", "Example.pdf", book.name, expect=1)
     if book.read_bytes() != before:
         raise ValueError("Failed export changed an existing workbook")
-    print("Passed XLSX, DOCX, UTF-16, PPTX, PDF, search, JSON pipe, writer lock and rollback checks.")
+    print("Passed XLSX, DOCX, UTF-16, PPTX, PDF, search, diff, JSON pipe, writer lock and rollback checks.")
 
 
 if __name__ == "__main__":

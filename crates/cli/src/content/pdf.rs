@@ -25,6 +25,12 @@ impl PartialEq for PdfAnchor {
 }
 
 impl PdfAnchor {
+    pub fn current_page_only(&self, doc: &pdfcraft_engine::Document) -> bool {
+        self.glyphs.is_empty()
+            && doc.allows_copying()
+            && self.source.ptr_eq(&Arc::downgrade(&doc.bytes))
+    }
+
     /// A reload, edit or undo can invalidate glyph indices. Only navigate
     /// if this is still the same version, with copy permission intact.
     pub fn position(
@@ -34,7 +40,10 @@ impl PdfAnchor {
         rotation: u16,
         padding: [f32; 2],
     ) -> Option<(Range<usize>, DestView)> {
-        if !doc.allows_copying() || !self.source.ptr_eq(&Arc::downgrade(&doc.bytes)) {
+        if self.glyphs.is_empty()
+            || !doc.allows_copying()
+            || !self.source.ptr_eq(&Arc::downgrade(&doc.bytes))
+        {
             return None;
         }
         let info = doc.info.pages.get(page)?;
@@ -66,6 +75,14 @@ pub struct PdfText {
 }
 
 impl PdfText {
+    pub(super) fn page_anchor(&self) -> PdfAnchor {
+        PdfAnchor {
+            source: Arc::downgrade(&self.bytes),
+            glyphs: 0..0,
+            start: [0.0, 0.0],
+        }
+    }
+
     /// Apply the same copy permission as the engine's text_extract command.
     /// Do this before sharing any document data with a background worker.
     pub fn new(doc: &pdfcraft_engine::Document) -> Result<Self, String> {
