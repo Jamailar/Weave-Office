@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 mod disk;
+mod names;
 pub use disk::{CheckedTarget, DiskVersion, FileStamp, PublishError, StagedFile};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +127,7 @@ pub struct Workspace {
     tabs: Vec<Tab>,
     active: Option<TabId>,
     next_id: u64,
+    name_hints: std::sync::OnceLock<names::Hints>,
 }
 impl Workspace {
     pub fn tabs(&self) -> &[Tab] {
@@ -136,6 +138,14 @@ impl Workspace {
     }
     pub fn tab(&self, id: TabId) -> Option<&Tab> {
         self.tabs.iter().find(|tab| tab.id == id)
+    }
+    /// A short discriminator for duplicate titles. Never change the
+    /// document's own title or the suggested filename when saving it.
+    pub fn name_hint(&self, id: TabId) -> Option<&str> {
+        self.name_hints
+            .get_or_init(|| names::hints(&self.tabs))
+            .get(&id)
+            .map(String::as_str)
     }
     /// The editor owns dirty state; this is the workspace's display projection.
     pub fn sync_dirty(&mut self, id: TabId, dirty: bool) {
@@ -179,6 +189,7 @@ impl Workspace {
     ) -> Option<TabId> {
         self.next_id = self.next_id.checked_add(1)?;
         let id = TabId(self.next_id);
+        self.name_hints.take();
         self.tabs.push(Tab {
             id,
             kind,
@@ -199,6 +210,7 @@ impl Workspace {
             tab.title = name.to_string_lossy().into_owned();
         }
         tab.path = Some(path);
+        self.name_hints.take();
         true
     }
     pub fn activate(&mut self, id: TabId) -> bool {
@@ -240,6 +252,7 @@ impl Workspace {
             return CloseResult::NeedsSave;
         }
         self.tabs.remove(index);
+        self.name_hints.take();
         if self.active == Some(id) {
             self.active = self
                 .tabs

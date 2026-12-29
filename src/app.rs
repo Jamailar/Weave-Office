@@ -1112,7 +1112,7 @@ impl WeaveApp {
     }
     fn pane_title(&self, tab: Option<TabId>) -> String {
         tab.and_then(|id| self.host.workspace.tab(id))
-            .map(|tab| short_title(&tab.title))
+            .map(|tab| short_title(&tabs::pane_caption(&self.host.workspace, tab)))
             .unwrap_or_else(|| tr("选择文档").to_string())
     }
     fn open_tab_list(&self) -> Vec<(TabId, String)> {
@@ -1120,7 +1120,7 @@ impl WeaveApp {
             .workspace
             .tabs()
             .iter()
-            .map(|tab| (tab.id, tab.title.clone()))
+            .map(|tab| (tab.id, tabs::pane_caption(&self.host.workspace, tab)))
             .collect()
     }
     fn show_split(&mut self, ui: &mut egui::Ui, blocked: bool) -> Vec<crate::chrome::Command> {
@@ -1652,7 +1652,7 @@ impl WeaveApp {
                 .host
                 .workspace
                 .tab(id)
-                .map(|t| t.title.clone())
+                .map(|t| tabs::caption(&self.host.workspace, t).into_owned())
                 .unwrap_or_default();
             let mut choice = None;
             let focus_save = self.close_focus != Some(id);
@@ -1872,7 +1872,7 @@ impl eframe::App for WeaveApp {
             .map(|t| {
                 format!(
                     "{}{} — Weave Office",
-                    t.title,
+                    tabs::caption(&self.host.workspace, t),
                     if t.is_dirty() { " •" } else { "" }
                 )
             })
@@ -4482,6 +4482,33 @@ mod tests {
             DocumentKind::Spreadsheet
         );
         replay.assert_no_window_drag();
+    }
+
+    #[test]
+    fn duplicate_names_label_both_the_tab_and_its_close_button_until_save_as() {
+        language::set_current(UiLanguage::ZhHans);
+        let mut host = Host::default();
+        let a = host.new_text_file("txt").unwrap();
+        let b = host.new_text_file("txt").unwrap();
+        host.workspace.set_path(a, "甲组/事项.txt".into());
+        host.workspace.set_path(b, "乙组/事项.txt".into());
+        let mut replay = ShellPointerReplay::new(host);
+        assert_ne!(
+            replay.widget_rect("事项.txt · 甲组"),
+            replay.widget_rect("事项.txt · 乙组")
+        );
+        assert!(replay.widget_rect("关闭 事项.txt · 甲组").width() > 0.0);
+        assert_eq!(replay.app.pane_title(Some(b)), "乙组 · 事项.txt");
+        assert_eq!(replay.app.host.workspace.tab(a).unwrap().title, "事项.txt");
+        replay
+            .app
+            .host
+            .workspace
+            .set_path(a, "甲组/新名.txt".into());
+        replay.frame(vec![]);
+        assert!(replay.widget_rect("新名.txt").width() > 0.0);
+        assert!(replay.widget_rect("关闭 事项.txt").width() > 0.0);
+        assert_eq!(replay.app.pane_title(Some(b)), "事项.txt");
     }
 
     #[test]

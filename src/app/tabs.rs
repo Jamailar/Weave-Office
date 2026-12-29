@@ -2,12 +2,28 @@
 //! The scroll extent and the position of a hidden tab follow from the fixed pitch.
 
 use super::*;
+use std::borrow::Cow;
 use weave_workspace::{Tab, Workspace};
 
 const WIDTH: f32 = 198.0;
 const GAP: f32 = 2.0;
 const STEP: f32 = WIDTH + GAP;
 const BUTTONS: f32 = 42.0 + 28.0 + 56.0 + 3.0 * 4.0; // New, Search, Split and gaps
+
+pub(super) fn caption<'a>(workspace: &Workspace, tab: &'a Tab) -> Cow<'a, str> {
+    match workspace.name_hint(tab.id) {
+        Some(hint) => Cow::Owned(format!("{} · {hint}", tab.title)),
+        None => Cow::Borrowed(&tab.title),
+    }
+}
+
+/// Keep the distinguishing folder visible even in a narrow pane menu.
+pub(super) fn pane_caption(workspace: &Workspace, tab: &Tab) -> String {
+    match workspace.name_hint(tab.id) {
+        Some(hint) => format!("{hint} · {}", tab.title),
+        None => tab.title.clone(),
+    }
+}
 
 impl WeaveApp {
     pub(super) fn file_tabs(&mut self, ui: &mut egui::Ui) {
@@ -73,6 +89,7 @@ fn tab_button(
     actions: &mut VecDeque<Action>,
 ) {
     let (id, kind, title, dirty) = (tab.id, tab.kind, tab.title.as_str(), tab.is_dirty());
+    let label = caption(workspace, tab);
     let selected = workspace.active() == Some(id);
     let body = egui::Rect::from_min_max(rect.min, rect.max - egui::vec2(28.0, 0.0));
     let response = ui.interact(
@@ -82,9 +99,9 @@ fn tab_button(
     );
     response.widget_info(|| {
         let caption = if dirty {
-            format!("{title} •")
+            format!("{label} •")
         } else {
-            title.to_owned()
+            label.to_string()
         };
         egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, caption)
     });
@@ -138,11 +155,34 @@ fn tab_button(
             ui.visuals().hyperlink_color,
         );
     }
+    let mut width = body.width() - if dirty { 48.0 } else { 38.0 };
+    if let Some(hint) = workspace.name_hint(id) {
+        let color = ui.visuals().weak_text_color();
+        let mut job = egui::text::LayoutJob::simple(
+            format!("· {hint}"),
+            egui::FontId::proportional(11.5),
+            color,
+            width * 0.48,
+        );
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let galley = ui.painter().layout_job(job);
+        width -= galley.size().x;
+        ui.painter().galley(
+            egui::pos2(
+                rect.left() + 32.0 + width,
+                rect.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            color,
+        );
+        width = (width - 5.0).max(1.0);
+    }
     let mut job = egui::text::LayoutJob::simple(
         title.to_owned(),
         egui::FontId::proportional(13.0),
         ui.visuals().text_color(),
-        body.width() - if dirty { 48.0 } else { 38.0 },
+        width,
     );
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
@@ -217,7 +257,7 @@ fn tab_button(
         egui::WidgetInfo::labeled(
             egui::Role::Button,
             ui.is_enabled(),
-            tr("关闭 {title}").replace("{title}", title),
+            tr("关闭 {title}").replace("{title}", &label),
         )
     });
     if close.hovered() {
