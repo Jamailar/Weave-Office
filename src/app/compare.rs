@@ -4,6 +4,7 @@
 mod lines;
 mod office;
 mod open;
+mod scroll;
 use open::Side;
 pub(super) use open::{OpenComparison, pair_for, reveal_line};
 #[cfg(test)]
@@ -27,6 +28,7 @@ pub(super) struct Preview(Result<Comparison, &'static str>);
 struct Comparison {
     docs: [lines::Document; 2],
     groups: Vec<lines::Group>,
+    scroll: scroll::Position,
     index: usize,
 }
 
@@ -227,7 +229,6 @@ impl Comparison {
             });
         }
         let current = self.groups.get(self.index);
-        let height = (ui.ctx().content_rect().height() - 280.0).clamp(80.0, 380.0);
         ui.columns(2, |cols| {
             for (n, title, color) in [(0, "编辑中的内容", left), (1, "磁盘上的内容", right)]
             {
@@ -257,46 +258,10 @@ impl Comparison {
                         ui.weak(format);
                     });
                 }
-                let (Some(rows), Some(group)) = (rows, current) else {
-                    continue;
-                };
-                let fill = color.gamma_multiply(if dark { 0.09 } else { 0.055 });
-                egui::Frame::group(ui.style())
-                    .fill(fill)
-                    .inner_margin(8)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        if rows.is_empty() {
-                            ui.weak(tr("此处没有对应的行"));
-                            return;
-                        }
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.spacing_mut().interact_size.y = 20.0;
-                        egui::ScrollArea::both()
-                            .id_salt(("conflict-lines", n, self.index))
-                            .auto_shrink([false, true])
-                            .max_height(height.min(24.0 * rows.len() as f32 + 10.0))
-                            .show_rows(ui, 20.0, rows.len(), |ui, range| {
-                                for offset in range {
-                                    let row = self.row(group, n, offset);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("{:>3}", row.number))
-                                                .size(11.0)
-                                                .color(color),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(row.text(ui, color))
-                                                .extend()
-                                                .selectable(true),
-                                        );
-                                    });
-                                }
-                            });
-                    });
             }
         });
-        if let Some(group) = current {
+        jump = self.show_rows(ui, sides, [left, right]).or(jump);
+        if let Some(group) = self.groups.get(self.index) {
             dialog::body(
                 ui,
                 tr("仅显示不同的行。已统一换行符，↵ 表示换行，⇥ 表示制表符。"),

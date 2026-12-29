@@ -97,6 +97,7 @@ impl Comparison {
             docs,
             groups,
             index: 0,
+            scroll: Default::default(),
         })
     }
 

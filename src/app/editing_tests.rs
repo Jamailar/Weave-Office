@@ -624,6 +624,47 @@ fn wait_for_label(r: &mut Running, part: &str) {
 }
 
 #[test]
+fn source_comparison_scrolls_both_sides_and_jumps_to_a_specific_line() {
+    use crate::editor::Editor;
+    use weave_text_editor::edit::{Edit, Selection};
+    let (mut r, left) = Running::after(&[DocumentKind::PlainText], DocumentKind::PlainText);
+    let right = r.app.host.workspace.tabs()[0].id;
+    for (id, label, count) in [(left, "初稿", 120), (right, "终稿", 122)] {
+        let Editor::TextFile(doc) = r.editor(id) else {
+            panic!()
+        };
+        doc.apply(Edit {
+            range: 0..0,
+            text: (1..=count).map(|i| format!("{label} {i}\n")).collect(),
+            selection: Selection::caret(0),
+        });
+    }
+    r.idle(3);
+    compare_from_tab_menu(&mut r);
+    let visible = |r: &Running, n: &str| r.labels().iter().filter(|s| s.trim() == n).count();
+    assert_eq!(visible(&r, "1"), 2);
+    assert_eq!(visible(&r, "120"), 0);
+    press(&mut r, Key::End);
+    assert_eq!(visible(&r, "1"), 0);
+    assert_eq!(visible(&r, "120"), 2);
+    assert_eq!(visible(&r, "122"), 1);
+    press(&mut r, Key::Home);
+    assert_eq!(visible(&r, "1"), 2);
+    press(&mut r, Key::PageDown);
+    assert_eq!(visible(&r, "1"), 0);
+    press(&mut r, Key::End);
+    let pos = r.widget("122").unwrap().center();
+    r.click(pos);
+    r.idle(5);
+    assert_eq!(r.app.mounted, Some(right));
+    let Editor::TextFile(doc) = r.editor(right) else {
+        panic!()
+    };
+    let index = doc.text().find("终稿 122").unwrap();
+    assert_eq!(doc.selection(), Selection::caret(index));
+}
+
+#[test]
 fn formula_comparison_navigates_to_the_matching_sheet_in_the_other_tab() {
     use crate::editor::Editor;
     let (mut r, left) = Running::after(&[DocumentKind::Spreadsheet], DocumentKind::Spreadsheet);
