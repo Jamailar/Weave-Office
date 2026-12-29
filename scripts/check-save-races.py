@@ -6,6 +6,8 @@ inotify sees it opened for the last check. The writer may arrive too late
 to affect the save. Its bytes and file identity must survive either way.
 In writers mode, four processes edit distinct paragraphs of one file.
 Every edit reported as successful must be present in the final document.
+In merge mode, four processes try to create the same new output from
+different drafts. Exactly one must succeed and publish its complete result.
 Run on a local filesystem supporting RENAME_EXCHANGE, such as ext4.
 """
 
@@ -152,16 +154,58 @@ def writers(binary, folder, rounds):
         raise RuntimeError("one or more successful edits were lost")
 
 
+def merge_writers(binary, folder, rounds):
+    base, peer, out = [folder / name for name in ("原稿.md", "审阅稿.md", "合并.md")]
+    drafts = [folder / f"编辑稿{i}.md" for i in range(4)]
+    marker = "采购清单 12345\n" * 4000
+    base.write_bytes(f"价格\n{marker}待确认\n".encode())
+    peer.write_bytes(f"价格\n{marker}已确认\n".encode())
+    clean = {p: p.read_bytes() for p in (base, peer)}
+
+    def publish(draft):
+        command = [binary, "merge", base, draft, peer, "--out", out, "--json", "--limit=1"]
+        result = subprocess.run(command, cwd=folder, capture_output=True, timeout=60)
+        reply = json.loads(result.stdout)
+        if result.returncode == 0 and reply["ok"] and reply["data"]["written"]:
+            return True
+        if result.returncode == 1 and reply["error"]["code"] == "exists":
+            return False
+        raise RuntimeError((result.stdout + result.stderr)[:500].decode(errors="replace"))
+
+    with ThreadPoolExecutor(max_workers=len(drafts)) as pool:
+        for trial in range(rounds):
+            for i, draft in enumerate(drafts):
+                text = f"价格 {trial}-{i}\n{marker}待确认\n".replace("\n", "\r\n")
+                clean[draft] = b"\xff\xfe" + text.encode("utf-16-le")
+                draft.write_bytes(clean[draft])
+            stamps = {p: p.stat().st_mtime_ns for p in clean}
+            winners = list(pool.map(publish, drafts))
+            if sum(winners) != 1:
+                raise RuntimeError(f"expected exactly one new file in round {trial}: {winners}")
+            expected = f"价格 {trial}-{winners.index(True)}\n{marker}已确认\n".replace("\n", "\r\n")
+            if out.read_bytes() != b"\xff\xfe" + expected.encode("utf-16-le"):
+                raise RuntimeError(f"incomplete or incorrect winning copy in round {trial}")
+            if any(p.read_bytes() != clean[p] or p.stat().st_mtime_ns != stamps[p] for p in clean):
+                raise RuntimeError(f"input was modified in round {trial}")
+            out.unlink()
+            if set(folder.iterdir()) != set(clean):
+                raise RuntimeError(f"unexpected file or staging directory in round {trial}")
+    print(f"Concurrent merges: {rounds} complete winners, {rounds * 3} existing-file refusals.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--mode", choices=("swap", "writers"), default="swap")
+    parser.add_argument("--mode", choices=("swap", "writers", "merge"), default="swap")
     parser.add_argument("--rounds", type=int, default=30, help="writer groups or swaps per output mode")
     args = parser.parse_args()
     if sys.platform != "linux" or args.rounds < 1:
         parser.error("requires Linux and at least one round")
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="weave-races-") as folder:
+        if args.mode == "merge":
+            merge_writers(binary, Path(folder), args.rounds)
+            return
         if args.mode == "writers":
             writers(binary, Path(folder), args.rounds)
             return
