@@ -62,6 +62,7 @@ weave-office view    <file> [outline|text|json]
 weave-office view    <file> cells [path]
 weave-office find    <file> <query> [--whole-word] [--match-case] [--limit N] [--json]
 weave-office diff    <before> <after> [--source | --formulas] [--limit N] [--json]
+weave-office merge   <base> <local> <other> [--out NEW] [--dry-run] [--limit N] [--json]
 weave-office get     <file> <path>
 weave-office set     <file> <path> key=value ...
 weave-office add     <file> <parent> --type T [key=value ...] [--after PATH|--before PATH|--index N]
@@ -137,6 +138,22 @@ to 100 changes are returned. Raise `--limit` to at most 10000.
   `--formulas` to detect formula changes with identical results. Use
   `--csv-as-text` to preserve identifiers, or `--source` to inspect CSV lines.
 * Limit each side to 4 MiB of text and 100000 source lines or document fields.
+
+## Merge two edited copies of the same text
+
+Start with `weave-office merge original.md local.md reviewed.md --json`.
+Put the common original first. A preview returns success even with conflicts.
+Check `data.clean`, `data.conflicts` and `data.truncated`. Each change gives
+the kind (`local`, `other`, `identical` or `conflict`) and a start line, line
+count and LF-normalized text for each version. `--limit` controls reporting
+only. Allow up to 4 MiB and 100,000 lines per input.
+
+Use `--out fresh.md --dry-run` to check the destination and local encoding.
+Omit `--dry-run` to create the file and check `data.written`. Existing files
+are protected. A `merge_conflict` error includes a report in `error.details`
+and leaves no output. Review competing edits before retrying. The command
+works on source lines, including markup and CSV. Check the result for
+syntax and meaning. For Office or PDF content use `diff`.
 
 ## Paths
 

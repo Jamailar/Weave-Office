@@ -88,6 +88,11 @@
 - 通常在输入暂停 2 秒后备份。连续输入时，纯文本、Markdown 和 HTML 按 UTF-8 源码大小计算，不超过 1 MiB 的目标间隔为 5 秒。更大的文本、Office 文档和 PDF 为 30 秒。磁盘或编辑器繁忙可能推迟备份。尚未确认的单元格输入、输入法组词和最近一次备份后的修改仍可能丢失，重要修改请及时手动保存。
 - 纯文本、Markdown 和 HTML 草稿可按恢复目录的 256 MiB 上限重新打开。正常打开文件的上限仍为 64 MiB。如果改成 UTF-16 后草稿变大，可以尝试转成 UTF-8 再保存。
 - 另存纯文本时可以保留 `.env`、`Makefile` 等原名。程序会拦截把纯文本直接写入 DOCX、XLSX、PPTX、PDF 等文件的操作。要创建这类文件，请先新建相应文档。
+- **检查外部修改**　窗口处于前台时，程序约每 3 秒在后台检查当前标签的文件。提示出现后可以对比、另存副本或忽略本次修改。如果文件信息没有变化，后台检查可能无法及时发现修改。即使忽略提示，保存时仍会重新核对原件内容。当前标签的改动都已保存时，可以点“重新加载…”，确认后会替换此标签内容并清空撤销记录。原文件消失或路径改指时不会重新加载。
+- **合并副本**　纯文本、代码、Markdown 或 HTML 的编辑稿与磁盘稿都有改动时，可以按上次打开或保存的内容合并。两边独立的修改都会保留，同一处有冲突时逐处选择。结果会在新的未保存标签里打开，沿用编辑稿的编码。原标签、撤销记录和磁盘文件都不变。在“全部保存”或关闭过程中创建副本会停止本次操作，已经保存的文件会保留。
+  - 按 ←、→ 逐处查看改动，Home、End 跳到首尾。F3 和 Shift+F3 在未处理的冲突间循环。全部选完后，可以用这两个快捷键复查所有冲突。
+  - 按 1 保留编辑稿，按 2 采用磁盘稿。每处都能改选。处理完所有冲突后，按 Ctrl+Enter（macOS 用 ⌘Enter）创建副本，再单独保存新标签。
+- 对于 Word、表格、演示文稿和 PDF，可以用“对比文档内容”按位置核对文字。两格显示相同结果时，勾选“仅对比公式”可检查公式差异。对比不包括样式、图片和隐藏的工作表。PDF 需要允许复制文字。这些格式可以对比和另存副本。
 - 保存纯文本、代码、Markdown 或 HTML 时，如果其他程序改动了原件，点“对比文本”可以只读查看两边的源码和编码。用 ← 和 → 切换差异，Esc 返回保存选项。对比会统一换行符，重复行可能合并成一组，过长的行只显示片段。每份预览限 4 MiB 和 10 万行，超过时可另存副本再对比。
 - **文件选择**优先使用系统原生面板。如果 Linux 桌面既没有文件选择门户也没有 Zenity，会自动启用内置面板，可以浏览目录、多选文件或输入完整路径。也可以在 Linux 上通过 `WEAVE_FILE_DIALOG=builtin weave-office` 直接启用。弹窗打开期间不能误切换或误关标签，外部打开的文件会排队等待。
 - **分屏查看**：同一窗口里可以左右、上下或嵌套显示多份已打开的文档，拖动分隔条调整大小。入口在标签栏旁的「分屏」菜单、标签右键菜单（在右侧打开 / 在下方打开），或快捷键 ⌘⌥→ / ⌘⌥↓（Windows 和 Linux 上是 Ctrl+Alt）；⌘⌥W 关闭当前窗格，文档本身不关。
@@ -139,12 +144,14 @@ weave-office view 报价.xlsx cells --json
 weave-office add 合同.docx /body --type paragraph text="甲乙双方……"
 weave-office find 合同.docx 甲乙双方 --json
 weave-office diff 报价.xlsx 修订.xlsx --formulas --json
+weave-office merge 原稿.md 编辑稿.md 审阅稿.md --out 合并.md --json
 weave-office view 路演.pptx outline
 weave-office export 合同.docx 合同.pdf
 weave-office help agent      # 打印给 AI 读的完整使用说明
 ```
 
-- 可用命令包括 `create` `info` `view` `find` `diff` `get` `set` `add` `remove` `commands` `run` `batch` `export` `help`。
+- 可用命令包括 `create` `info` `view` `find` `diff` `merge` `get` `set` `add` `remove` `commands` `run` `batch` `export` `help`。
+- [三方合并文本](docs/cli.md#三方合并文本)时省略 `--out` 可以只预览，检查 `data.clean` 判断是否有冲突。加上 `--out` 时，遇到冲突或目标文件已存在都会停止写入。
 - 用 [`diff`](docs/cli.md#对比两个文件) 对比两份文本的行，或按路径对比两份办公文档的文字。表格默认对比显示值，加 `--formulas` 可以单独核对公式。
 - [查找文本](docs/cli.md#查找文本)可以返回文档路径、行列号、字节范围和带有匹配位置的摘要。用 `--formulas` 搜工作表公式，或用 `--source` 直接搜源码和标记。
 - 支持按路径读写正文、[Word 表格](docs/cli.md#读写-word-表格)、工作表、幻灯片和 PDF，例如 `/body/table[1]/row[2]/cell[3]` 和 `/Sheet1/A1:C10`。

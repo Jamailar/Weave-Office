@@ -31,6 +31,7 @@ weave-office set --json --out=--副本.csv -- --订单.csv '/sheet[1]/B1' text=�
 | `view <文件> cells [路径]` | 只列出表格中实际有值或公式的单元格，可限定工作表或区域 |
 | `find <文件> <关键词> [--json]` | 查找正文、单元格、幻灯片、备注或 PDF 文字，返回路径和位置 |
 | `diff <原文件> <新文件> [--json]` | 按行对比源码，或按路径检查同类办公文件里的文字 |
+| `merge <原稿> <编辑稿> <审阅稿> [--out 新文件]` | 预览三方文本差异，确认没有冲突后可写出新文件 |
 | `get <文件> <路径>` | 读一个节点 |
 | `set <文件> <路径> key=value…` | 改节点属性:文字、样式、加粗、颜色、单元格值/格式、版式、旋转等 |
 | `add <文件> <父路径> --type 类型 [key=value…] [--after/--before 路径 \| --index N]` | 新增段落/标题/表格/分页符、工作表、幻灯片/文本框、PDF 页/文字 |
@@ -104,6 +105,24 @@ weave-office diff 旧订单.csv 新订单.csv --source
 `changes` 中每项包含 `op`（`add`、`remove` 或 `change`）和 `before`、`after`。源码差异给出两侧的起始行号 `beforeLine`、`afterLine` 和行数 `beforeLines`、`afterLines`，行号从 1 开始，行数为 0 时指向插入位置。办公文件返回 `path` 和 `field`，缺失一侧为 `null`。字段按位置配对，插入段落等操作可能使后续位置整体变化。结果不验证样式、图片或视觉版式。
 
 每份输入最多比较 4 MiB 文本和 10 万行或字段。超出上限时返回 `too_large`。源码同时检查原始大小和解码后大小。两份加密办公文件可用同一个 `--password` 打开。禁止复制的 PDF 不会输出正文。
+
+## 三方合并文本
+
+两个人各自修改了同一份文本时，把共同原稿放在第一个参数，本地编辑稿放第二个，另一人的审阅稿放第三个。命令按行检查三份源码，包括最后一行末尾有没有换行。纯文本、代码、Markdown 和 HTML 都可以用。CSV 和 TSV 按源码行处理，多行字段也可能跨越差异组。合并结果仍需检查文件语法和业务含义。
+
+```sh
+weave-office merge 原稿.md 编辑稿.md 审阅稿.md --json
+weave-office merge 原稿.md 编辑稿.md 审阅稿.md --out 新稿.md --dry-run --json
+weave-office merge 原稿.md 编辑稿.md 审阅稿.md --out 新稿.md --json
+```
+
+省略 `--out` 时只预览。成功读取并完成对比就返回 0，脚本应检查 `data.clean` 和 `data.conflicts`。独立修改会合并，两边相同的改动只取一次。重叠改动，或紧贴替换区域的插入，可能需要手动选择。`changes` 中的 `kind` 分为 `local`、`other`、`identical` 和 `conflict`。每组的 `base`、`local`、`other` 分别列出从 1 开始的起始行 `line`、行数 `lines` 和统一为 LF 的 `text`。行数为 0 表示插入位置。
+
+`--limit` 默认显示 100 组，允许 1 到 10,000。`total` 和 `conflicts` 统计所有改动。`truncated` 表示只显示部分改动，不会截断新文件。每份输入的原始字节和解码后文本均限 4 MiB，最多 10 万行。Office 和 PDF 请使用 [`diff`](#对比两个文件) 核对可见内容。
+
+`--out` 只允许新路径，不支持 `--force`。有冲突时退出码为 1，错误码为 `merge_conflict`，`error.details` 给出预览，文件中不会写入冲突标记。写出前会复查三份输入。检测到路径改指、内容变化、读取失败或目标已存在时会停止。`--dry-run` 配合 `--out` 可检查目标和编码，不会创建文件。
+
+输出沿用编辑稿的编码和 BOM。保留行使用原来的换行符，替换行沿用对应行的换行符，多出的行使用编辑稿的默认换行符。如果该编码无法无损表示新增字符，请先把编辑稿另存为 UTF-8，再重新检查。`written` 为 `true` 时表示已写出新文件。
 
 ## 读写 Word 表格
 

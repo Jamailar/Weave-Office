@@ -88,6 +88,11 @@ All four run in a single process and share one host:
 - Recovery normally waits for a two-second pause. During continuous input it targets a five-second interval for plain text, Markdown and HTML up to 1 MiB of UTF-8 source, and 30 seconds for larger files, Office documents and PDFs. A slow disk or a busy editor can delay a copy. Unconfirmed cell edits, unfinished input method compositions and changes since the latest copy can still be lost. Save important edits explicitly.
 - Text, Markdown and HTML drafts can be recovered up to the recovery store's 256 MiB limit. Normal opening is limited to 64 MiB. If a draft grew after switching to UTF-16, saving it as UTF-8 can bring it back under that limit.
 - Save As preserves names such as `.env` and `Makefile`. It blocks plain text from overwriting a DOCX, XLSX, PPTX or PDF file. To create one of these formats, start a document of that type.
+- **Review external changes.** While the window has focus, Weave checks the active file in the background about every three seconds. A notice lets you compare versions, save a copy or dismiss the current change. Changes that leave the file metadata unchanged may escape the background check. Saving checks the contents again, even after dismissal. A clean tab also offers **Reload…**. Confirming replaces its content and clears its undo history. A missing or redirected path never triggers a reload.
+- **Merge into Copy…** is available for unsaved text, code, Markdown and HTML when the source changes on disk. Compare both drafts with the last open or save. Keep independent edits from both sides and choose which version to use at each conflict. A new unsaved tab inherits the local encoding. The original draft, its undo history and the disk file are untouched. Creating a copy during Save All or close stops that operation and preserves previous saves.
+  - Use ← and → to review changes, or Home and End to jump to the first and last. F3 and Shift+F3 cycle through unresolved conflicts. Once all are resolved, they cycle through all conflicts.
+  - Press 1 to keep your edits or 2 to take the disk version. You can revise each choice. Ctrl+Enter (⌘Enter on macOS) creates the copy once all conflicts have a choice. Save the new tab separately.
+- For Word documents, spreadsheets, slides and PDFs, **Compare Content** shows text at matching paths. Use **Formulas only** to check formulas with equal displayed values. The comparison excludes styling, images and hidden sheets. PDFs must allow copying text. These documents support review and saving a separate copy.
 - If a text, code, Markdown or HTML file changes on disk, choose **Compare Text** in the save prompt for a read-only view of both sources and encodings. Use ← and → to move between changes, then Esc to return to the save options. The preview normalizes line endings, may group repeated lines together and shortens long lines. For files over 4 MiB or 100,000 lines, save a copy to compare them separately.
 - **File dialogs** use the system picker for opening, saving and selecting folders. On Linux without a file chooser portal or Zenity, the built-in picker lets you browse, select several files or enter a full path. To use it directly on Linux, start `WEAVE_FILE_DIALOG=builtin weave-office`. While a dialog is open, external files wait in a queue and the app prevents accidental tab switches and closures.
 - **Split view:** show open documents side by side, one above another, or in nested panes within one window; drag the divider to resize. Use the Split menu next to the tab bar, the tab's right-click menu (Open to the Right / Open Below), or ⌘⌥→ / ⌘⌥↓ (Ctrl+Alt on Windows and Linux); ⌘⌥W closes the focused pane without closing its document.
@@ -139,12 +144,14 @@ weave-office view quote.xlsx cells --json
 weave-office add contract.docx /body --type paragraph text="Both parties agree…"
 weave-office find contract.docx "both parties" --json
 weave-office diff quote.xlsx revised.xlsx --formulas --json
+weave-office merge original.md draft.md reviewed.md --out merged.md --json
 weave-office view pitch.pptx outline
 weave-office export contract.docx contract.pdf
 weave-office help agent      # prints the full guide written for AI agents
 ```
 
-- Available commands include `create` `info` `view` `find` `diff` `get` `set` `add` `remove` `commands` `run` `batch` `export` `help`.
+- Available commands include `create` `info` `view` `find` `diff` `merge` `get` `set` `add` `remove` `commands` `run` `batch` `export` `help`.
+- Use `merge` without `--out` for a read-only preview of a three-way text merge. Check `data.clean`. With `--out`, conflicts or an existing destination stop the write. Run `help merge` for details.
 - Use `diff` to compare source lines or the text at matching Office paths. It reports formula changes separately with `--formulas`. Use `help diff` for limits and the fields included.
 - Use `find` to locate text by document path, line, column and UTF-8 byte range. Use `--formulas` for spreadsheet formulas or `--source` to search code and markup directly.
 - Use paths such as `/body/p[3]`, `/body/table[1]/row[2]/cell[3]`, `/Sheet1/A1:C10`, `/slide[2]/shape[1]` and `/page[4]`.
