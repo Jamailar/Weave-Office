@@ -152,6 +152,7 @@ pub fn tr(text: &str) -> &str {
         "深色" => "Dark",
         "跟随系统" => "System",
         "界面缩放" => "Interface scale",
+        "还原默认缩放" => "Reset scale",
         "关于 Weave Office" => "About Weave Office",
         "文字 · 表格 · 演示 · PDF" => "Documents · Spreadsheets · Presentations · PDF",
         "编辑引擎基于 WordCraft、GridCraft、DeckCraft 和 PdfCraft。" => {

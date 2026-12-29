@@ -1,5 +1,6 @@
 mod close;
 mod closed_tabs;
+mod preferences;
 mod recent;
 mod restore;
 mod save;
@@ -1246,12 +1247,16 @@ impl WeaveApp {
             egui::Sense::hover(),
         );
         title_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &title));
-        ui.painter().text(
+        ui.painter().with_clip_rect(title_rect).text(
             title_rect.left_center(),
             egui::Align2::LEFT_CENTER,
             &title,
             egui::FontId::proportional(13.0),
-            ui.visuals().text_color(),
+            if focused {
+                ui.visuals().selection.stroke.color
+            } else {
+                ui.visuals().text_color()
+            },
         );
         ui.scope_builder(
             egui::UiBuilder::new()
@@ -1609,94 +1614,7 @@ impl WeaveApp {
             });
         }
         if self.preferences {
-            let mut open = self.preferences;
-            let mut selected_language = self.settings.language;
-            egui::Window::new(tr("设置"))
-                .frame(crate::theme::surface_frame(ctx))
-                .id(egui::Id::unique("weave-settings"))
-                .open(&mut open)
-                .collapsible(false)
-                .default_width(380.0)
-                .show(ctx, |ui| {
-                    ui.set_style(crate::theme::style(ctx));
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(
-                            &mut self.preferences_pane,
-                            SettingsPane::General,
-                            tr("常规"),
-                        );
-                        ui.selectable_value(
-                            &mut self.preferences_pane,
-                            SettingsPane::Language,
-                            tr("语言"),
-                        );
-                    });
-                    ui.separator();
-                    match self.preferences_pane {
-                        SettingsPane::General => {
-                            ui.horizontal(|ui| {
-                                ui.label(tr("外观"));
-                                for (value, label) in
-                                    [("light", "浅色"), ("dark", "深色"), ("system", "跟随系统")]
-                                {
-                                    if ui
-                                        .selectable_label(self.settings.theme == value, tr(label))
-                                        .clicked()
-                                    {
-                                        self.settings.theme = value.into();
-                                        ctx.set_theme(theme_preference(value));
-                                    }
-                                }
-                            });
-                            ui.label(tr("界面缩放"));
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut self.settings.scale, 0.75..=2.0)
-                                        .suffix("×"),
-                                )
-                                .changed()
-                            {
-                                ctx.set_zoom_factor(self.settings.scale);
-                            }
-                            ui.separator();
-                            self.history_preferences(ui);
-                        }
-                        SettingsPane::Language => {
-                            ui.horizontal(|ui| {
-                                ui.label(tr("界面语言"));
-                                egui::ComboBox::from_id_salt("weave-interface-language")
-                                    .selected_text(selected_language.name())
-                                    .show_ui(ui, |ui| {
-                                        for language in UiLanguage::ALL {
-                                            ui.selectable_value(
-                                                &mut selected_language,
-                                                language,
-                                                language.name(),
-                                            );
-                                        }
-                                    });
-                            });
-                            ui.label(
-                                RichText::new(tr("应用于所有文档窗口，不改变文档校对语言。"))
-                                    .small()
-                                    .weak(),
-                            );
-                            if let Some(status) = self
-                                .host
-                                .active()
-                                .and_then(|doc| doc.editor.proofing_status())
-                            {
-                                ui.add_space(8.0);
-                                ui.label(tr("校对语言"));
-                                ui.label(RichText::new(status).small().weak());
-                            }
-                        }
-                    }
-                });
-            self.preferences = open;
-            if selected_language != self.settings.language {
-                self.apply_interface_language(ctx, selected_language);
-            }
+            self.show_preferences(ctx);
         }
         if self.about {
             egui::Window::new(tr("关于 Weave Office"))
