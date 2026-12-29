@@ -28,6 +28,23 @@ python3 scripts/bench-tab-close.py --verify docs/benchmarks/tab-window-240-017-0
 
 仅在 A1 和右下角写入两个数，仍要把每个空字段和换行写进文件。v0.1.7 按行遍历非空单元格、公式和动态数组结果，连续空字段共用分隔符缓冲区。导出保留从 A1 到右下角的整个矩形。预计超过 512 MiB 时会在发布目标文件前报错。
 
+### 两个正式发布包的复测
+
+取 [v0.1.6](https://github.com/cfy114514/Weave-Office/releases/tag/v0.1.6) 和 [v0.1.7](https://github.com/cfy114514/Weave-Office/releases/tag/v0.1.7) 的 Linux x64 压缩包，按清单核对后解压。沿用下方本地测试的输入、核对方法和每版 8 轮交替顺序。每个单元格列出 8 次耗时的中位数，最后一列为两版中位数之比。
+
+| 目标与原始数据 | 输出和尺寸（行 × 列） | v0.1.6 | v0.1.7 | 耗时比 |
+| --- | --- | ---: | ---: | ---: |
+| [overlay](benchmarks/export-release-016-017.jsonl) | CSV 30,000 × 26 | 66.77 ms | 9.70 ms | 6.89 倍 |
+| overlay | CSV 2,400 × 16,384 | 3,554.99 ms | 64.32 ms | 55.27 倍 |
+| overlay | TSV 1,200 × 16,384 | 1,710.62 ms | 29.45 ms | 58.08 倍 |
+| [tmpfs](benchmarks/export-release-tmpfs-016-017.jsonl) | CSV 30,000 × 26 | 74.42 ms | 8.62 ms | 8.64 倍 |
+| tmpfs | CSV 2,400 × 16,384 | 3,673.11 ms | 21.74 ms | 168.93 倍 |
+| tmpfs | TSV 1,200 × 16,384 | 1,800.86 ms | 29.87 ms | 60.29 倍 |
+
+测试用可执行文件的 SHA-256 分别为 `521a17d711d44b1253ada28d75e419457fe4b95d8ddc4ddcb82d701932f5542c` 和 `abaa9eab539b27aeec2461af754270a7f16af4deb20f54c0e6d5a77483244006`。两组测试期间其他核心还在运行文档互操作检查。主机负载和文件同步延迟会影响绝对耗时，建议对比同一组里的两列。
+
+### 发布前的本地测试
+
 在 Linux x64 的同一台云主机上，使用校验过的 v0.1.6 发布包和 v0.1.7 本地 release 构建，固定在逻辑 CPU 2。对同一份 XLSX 文件，每版预热一次，再交替先后顺序各测 8 次。下表为中位数，含启动、读取 XLSX、导出、文件同步、原子发布和读取 JSON 响应。每次都写到不存在的目标路径，计时后逐字节核对整个输出和原文件。复测不需要 Excel 或第三方 Python 库。
 
 | 目标文件系统 | 输出和尺寸（行 × 列） | v0.1.6 | v0.1.7 | 耗时比 |
@@ -46,6 +63,8 @@ taskset -c 2 python3 scripts/bench-cli.py /path/v016/weave-office /path/v017/wea
 TMPDIR=/dev/shm taskset -c 2 python3 scripts/bench-cli.py /path/v016/weave-office /path/v017/weave-office --export --repeats 8
 python3 scripts/bench-cli.py --verify docs/benchmarks/export-016-017.jsonl --export --repeats 8
 python3 scripts/bench-cli.py --verify docs/benchmarks/export-tmpfs-016-017.jsonl --export --repeats 8
+python3 scripts/bench-cli.py --verify docs/benchmarks/export-release-016-017.jsonl --export --repeats 8
+python3 scripts/bench-cli.py --verify docs/benchmarks/export-release-tmpfs-016-017.jsonl --export --repeats 8
 ```
 
 ## 此前版本的测试范围
