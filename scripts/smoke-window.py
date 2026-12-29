@@ -38,8 +38,8 @@ def profile(root: Path, *, no_home: bool = False):
 def launch(binary: Path, env, current: Path, expected):
     subprocess.run([binary, "--smoke-startup"], env=env, check=True, timeout=90)
     settings = json.loads(current.read_bytes())
-    # The seeded profiles omit this key. A clean exit must write it back,
-    # even on macOS where the previous and current paths are identical.
+    # A clean exit must write this key back even when it was absent or
+    # when the old profile still holds entries after history was disabled.
     if settings.get("recent") != []:
         raise ValueError(f"Expected a saved profile with an empty recent list in {current}")
     for key, value in expected.items():
@@ -49,15 +49,30 @@ def launch(binary: Path, env, current: Path, expected):
 
 def check(binary: Path, root: Path):
     env, current, _ = profile(root / "新用户")
-    launch(binary, env, current, {"scale": 1, "theme": "light", "language": "zh-hans"})
+    launch(binary, env, current, {
+        "scale": 1, "theme": "light", "language": "zh-hans",
+        "pinned": [], "remember_recent": True,
+    })
     print("First launch wrote the default profile", flush=True)
+    # Use paths that do not exist. History is local metadata, so losing
+    # access to a folder must not silently unpin a document.
+    pin = str(current.parent / "项目 A" / "合同.docx")
+    preferences = {
+        "scale": 1.27, "theme": "dark", "language": "en",
+        "remember_recent": False, "pinned": [pin], "history_revision": 5,
+    }
+    stale = dict(preferences, pinned=[pin, pin, ""], recent=[str(current.parent / "old.txt")])
+    current.write_text(json.dumps(stale), encoding="utf-8")
+    launch(binary, env, current, preferences)
+    launch(binary, env, current, preferences)
+    print("Reopened 127% scale and pins without restoring disabled history", flush=True)
     for no_home in ([False, True] if os.name == "nt" else [False]):
         env, current, legacy = profile(root / ("临时目录" if no_home else "升级用户"), no_home=no_home)
         legacy.parent.mkdir(parents=True)
         previous = {"scale": 1.25, "theme": "dark", "language": "en"}
         original = json.dumps(previous).encode("utf-8")
         legacy.write_bytes(original)
-        launch(binary, env, current, previous)
+        launch(binary, env, current, dict(previous, pinned=[], remember_recent=True))
         if legacy != current:
             # After migration the old settings should never win over a new
             # preference or be overwritten by a subsequent startup.
