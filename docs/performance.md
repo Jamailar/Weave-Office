@@ -1,5 +1,27 @@
 # 编辑器、窗口和命令行性能基准
 
+## v0.1.10 多页 PDF 提取与导出
+
+在 Linux x64 上用两份本地优化构建处理同一个 512 页 PDF。每页有一个标题和 44 条采购明细，共 22,528 条。ReportLab 4.4.9 负责造样本，脚本从原始明细独立拼出正文、大纲和导出文件的预期字节，逐次核对。每个操作先预热一对，再交替先后顺序跑 8 对独立进程。表内给出耗时和进程峰值常驻内存的中位数。
+
+| 逻辑 CPU | 操作 | v0.1.9 耗时 | v0.1.10 耗时 | v0.1.9 峰值 | v0.1.10 峰值 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 0–3 | 提取正文 | 495.08 ms | 395.27 ms | 242.25 MiB | 41.69 MiB |
+| 0–3 | 查看大纲 | 471.72 ms | 361.81 ms | 242.90 MiB | 40.57 MiB |
+| 0–3 | 导出 TXT | 419.56 ms | 389.66 ms | 242.47 MiB | 40.85 MiB |
+| 2 | 提取正文 | 1483.10 ms | 1040.11 ms | 220.49 MiB | 31.75 MiB |
+| 2 | 查看大纲 | 1741.15 ms | 1053.29 ms | 222.75 MiB | 30.44 MiB |
+| 2 | 导出 TXT | 1377.59 ms | 1039.07 ms | 220.13 MiB | 30.44 MiB |
+
+新版逐页释放字形，按页码汇合各线程的文本结果，导出的 1,543,493 字节分段写入临时文件。正文和大纲命令还会保留需要输出的文字。测试含进程启动、读入和输出，排除造样本和核对结果的时间。这里用的是带文本层的规则明细表，复杂字体、图片和扫描文档的开销可能不同。两组原始记录均保留了共享主机上的慢样本，见[四个逻辑 CPU](benchmarks/pdf-text-4cpu-019-010.json)和[单个逻辑 CPU](benchmarks/pdf-text-1cpu-019-010.json)。
+
+```bash
+taskset -c 0-3 python3 scripts/bench-pdf-text.py /path/to/old /path/to/new > pdf-four.json
+taskset -c 2 python3 scripts/bench-pdf-text.py /path/to/old /path/to/new > pdf-one.json
+python3 scripts/bench-pdf-text.py --check docs/benchmarks/pdf-text-4cpu-019-010.json
+python3 scripts/bench-pdf-text.py --check docs/benchmarks/pdf-text-1cpu-019-010.json
+```
+
 ## v0.1.9 文本和 Markdown 编辑器
 
 下列测试对比 v0.1.8 和 v0.1.9 的本地优化构建。测试机运行 Linux x64，处理器为 AMD EPYC 9V74，使用 Rust 1.95.0 和 egui `6d518fc7`。每个示例固定在逻辑 CPU 2，先预热一对，再做 8 轮，每轮交换新旧版本的运行顺序。表中是各版中位数，耗时比按舍入前的数值计算。大文件和文件夹侧栏的图形测试用 egui 生成界面与三角网格，不含显卡绘制、系统合成或把文字送入操作系统剪贴板的时间。
