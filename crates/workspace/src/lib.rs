@@ -39,7 +39,11 @@ const TEXT_EXTENSIONS: &[&str] = &[
 impl DocumentKind {
     pub fn from_path(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-        match ext.as_str() {
+        Self::from_extension(&ext)
+    }
+
+    fn from_extension(ext: &str) -> Option<Self> {
+        match ext {
             "docx" | "docm" | "doc" | "odt" | "rtf" => Some(Self::Text),
             "xlsx" | "xlsm" | "xls" | "ods" | "csv" => Some(Self::Spreadsheet),
             "pptx" | "pptm" | "ppt" | "odp" => Some(Self::Presentation),
@@ -64,15 +68,21 @@ impl DocumentKind {
         }
     }
 
-    /// Whether this kind of document can be saved to `path`. Office documents and PDFs keep
-    /// their own format; a text file can be saved under any name, Markdown as Markdown.
+    /// A different extension does not convert bytes. Keep custom names for code and
+    /// data files while protecting formats that require an Office or PDF encoder.
     pub fn can_save_to(self, path: &Path) -> bool {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase);
         match self {
-            Self::PlainText => true,
+            Self::PlainText => {
+                ext.as_deref() == Some("csv")
+                    || !matches!(
+                        ext.as_deref().and_then(Self::from_extension),
+                        Some(Self::Text | Self::Spreadsheet | Self::Presentation | Self::Pdf)
+                    )
+            }
             Self::RichText => matches!(ext.as_deref(), Some("html" | "htm" | "xhtml" | "shtml")),
             Self::Markdown => matches!(
                 ext.as_deref(),
@@ -393,6 +403,29 @@ mod tests {
         assert!(!DocumentKind::Markdown.can_save_to(Path::new("a.docx")));
         assert!(DocumentKind::PlainText.can_save_to(Path::new("Makefile")));
         assert!(DocumentKind::PlainText.can_save_to(Path::new("a.json")));
+        for name in [
+            ".env",
+            "new.mydialect",
+            "data.CSV",
+            "rows.tsv",
+            "page.html",
+            "note.MD",
+        ] {
+            assert!(
+                DocumentKind::PlainText.can_save_to(Path::new(name)),
+                "{name}"
+            );
+        }
+        for ext in [
+            "docx", "DOCM", "doc", "odt", "rtf", "XLSX", "xlsm", "xls", "ods", "pptx", "PPTM",
+            "ppt", "odp", "PdF",
+        ] {
+            let name = format!("report.txt.{ext}");
+            assert!(
+                !DocumentKind::PlainText.can_save_to(Path::new(&name)),
+                "{name}"
+            );
+        }
         assert!(DocumentKind::RichText.can_save_to(Path::new("page.HTM")));
         assert!(!DocumentKind::RichText.can_save_to(Path::new("page.md")));
     }

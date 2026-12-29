@@ -191,7 +191,13 @@ impl Host {
         let kind = tab.kind;
         let destination = canonical_destination(requested)?;
         if !kind.can_save_to(requested) || !kind.can_save_to(&destination) {
-            return Err(format!("请使用 .{} 格式保存", extension(kind)));
+            if kind == weave_workspace::DocumentKind::PlainText {
+                return Err(tr(
+                    "不能将纯文本直接保存为 Office 文档或 PDF。请选择 .txt 或其他文本扩展名。",
+                )
+                .into());
+            }
+            return Err(tr("请使用 .{ext} 格式保存").replace("{ext}", extension(kind)));
         }
         if self.workspace.tabs().iter().any(|t| {
             t.id != id

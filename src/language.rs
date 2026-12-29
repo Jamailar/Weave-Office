@@ -113,6 +113,10 @@ pub fn tr(text: &str) -> &str {
             "Choose an existing folder and enter a file name"
         }
         "请使用以下扩展名" => "Use one of these file extensions",
+        "不能将纯文本直接保存为 Office 文档或 PDF。请选择 .txt 或其他文本扩展名。" => {
+            "Plain text cannot be saved directly as an Office document or PDF. Use .txt or another text extension."
+        }
+        "请使用 .{ext} 格式保存" => "Save in .{ext} format",
         "保存目标必须是普通文件" => "Choose a regular file as the destination",
         "替换已有文件？" => "Replace existing file?",
         "目标文件已变化，请重新核对" => {

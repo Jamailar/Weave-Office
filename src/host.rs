@@ -239,7 +239,10 @@ impl Host {
     /// highlighting and becomes the extension of its untitled name, which Save As keeps.
     pub fn new_text_file(&mut self, extension: &str) -> Result<TabId, String> {
         let extension = extension.trim_start_matches('.');
-        if extension.is_empty() || !extension.chars().all(|c| c.is_ascii_alphanumeric()) {
+        if extension.is_empty()
+            || !extension.chars().all(|c| c.is_ascii_alphanumeric())
+            || !DocumentKind::PlainText.can_save_to(Path::new(&format!("untitled.{extension}")))
+        {
             return Err(format!("不支持的扩展名：{extension}"));
         }
         self.new_untitled(DocumentKind::PlainText, Some(extension))

@@ -41,6 +41,41 @@ fn local_edit() -> weave_text_editor::edit::Edit {
     }
 }
 
+#[test]
+fn text_save_cannot_replace_an_office_file_even_through_an_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::default();
+    let source = dir.path().join("draft.txt");
+    fs::write(&source, " original").unwrap();
+    let id = host.open(&source).unwrap();
+    edit(&mut host, id);
+    for ext in ["docx", "xlsm", "PpTx", "PDF", "ods"] {
+        let target = dir.path().join(format!("report.{ext}"));
+        assert!(host.new_text_file(ext).is_err());
+        assert!(host.save_as(id, &target).is_err());
+        assert!(!target.exists());
+        fs::write(&target, EXTERNAL).unwrap();
+        assert!(host.save_as(id, &target).is_err());
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join(format!("{ext}.txt"));
+            std::os::unix::fs::symlink(&target, &alias).unwrap();
+            assert!(host.save_as(id, &alias).is_err());
+        }
+        assert_eq!(fs::read(&target).unwrap(), EXTERNAL);
+        assert_eq!(
+            host.path(id),
+            Some(source.canonicalize().unwrap().as_path())
+        );
+        assert!(host.dirty(id));
+    }
+    let retry = dir.path().join("稿件.tsv");
+    host.save_as(id, &retry).unwrap();
+    assert_eq!(fs::read_to_string(&source).unwrap(), " original");
+    assert_eq!(fs::read_to_string(&retry).unwrap(), "local original");
+    assert!(!host.dirty(id));
+}
+
 fn change_during_save(
     action: impl FnOnce(&Path) + Send + Sync + 'static,
 ) -> impl FnOnce(&mut Editor, &Path, SaveWriter) -> Result<(), String> {
