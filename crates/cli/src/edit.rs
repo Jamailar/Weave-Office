@@ -247,6 +247,7 @@ Position for add: --after PATH, --before PATH or --index N (1-based); default: a
 
 mod word {
     use super::*;
+    use wordcraft_doc::{Path, Pos, StoryRef};
 
     pub(super) const PROPS: &[&str] = &[
         "text",
@@ -277,31 +278,51 @@ mod word {
         ))
     }
 
-    fn select_all(log: &mut Log, i: u64, len: u64) -> Result<(), CliError> {
+    fn start(at: &Path) -> Pos {
+        Pos::new(StoryRef::Body, at.clone(), 0)
+    }
+
+    fn end(doc: &Doc, at: &Path) -> Result<Pos, CliError> {
+        let Doc::Word(s) = doc else {
+            return Err(CliError::new("engine", "no word processing document"));
+        };
+        let para = s
+            .doc
+            .para(StoryRef::Body, at)
+            .ok_or_else(|| CliError::new("engine", "no paragraph at the edit position"))?;
+        Ok(Pos::new(StoryRef::Body, at.clone(), para.len()))
+    }
+
+    fn select(log: &mut Log, at: &Path, through: &Pos) -> Result<(), CliError> {
         log.run(
             "select.range",
-            json!({"anchor": pos(i, 0), "focus": pos(i, len)}),
+            json!({"anchor": start(at), "focus": through}),
         )
         .map(drop)
     }
 
-    fn para_len(log: &Log, i: u64) -> Result<u64, CliError> {
-        view::word::blocks(log.doc)?
-            .get(i as usize)
-            .and_then(|b| b.as_para())
-            .map(|p| p.len() as u64)
-            .ok_or_else(|| CliError::new("engine", "no paragraph at the edit position"))
+    fn paragraph_style(log: &mut Log, props: &Map<String, Value>) -> Result<(), CliError> {
+        if let Some(s) = props.get("style") {
+            log.run("para.style", json!({"style": as_text(s)}))?;
+        }
+        if let Some(a) = props.get("align") {
+            log.run("para.align", json!({"value": as_text(a)}))?;
+        }
+        Ok(())
     }
 
-    /// Apply `props` to the paragraph at engine block `i`.
-    pub(super) fn apply(log: &mut Log, i: u64, props: &Map<String, Value>) -> Result<(), CliError> {
+    /// Use the selection left by text.insert to find the last paragraph.
+    /// A line break may be CRLF, CR, LF or U+2029. The engine also handles
+    /// lists and controls, so counting newlines can select unrelated text.
+    fn apply(log: &mut Log, at: &Path, props: &Map<String, Value>) -> Result<(), CliError> {
         check_props("a paragraph", props, PROPS)?;
+        let mut last = at.clone();
         if let Some(t) = props.get("text") {
-            let len = para_len(log, i)?;
-            select_all(log, i, len)?;
+            let through = end(log.doc, at)?;
+            select(log, at, &through)?;
             let t = as_text(t);
             if t.is_empty() {
-                if len > 0 {
+                if through.off > 0 {
                     log.run("text.delete", json!({}))?;
                 }
             } else {
@@ -310,15 +331,37 @@ mod word {
                     "text.insert",
                     json!({"text": t, "paragraphs": true, "raw": true}),
                 )?;
+                if let Doc::Word(s) = &*log.doc {
+                    let focus = &s.sel.focus;
+                    if focus.story != StoryRef::Body
+                        || focus.path.parent() != at.parent()
+                        || focus.path.last() < at.last()
+                    {
+                        return Err(CliError::new(
+                            "engine",
+                            "insertion left the requested paragraph container",
+                        ));
+                    }
+                    last = focus.path.clone();
+                }
             }
         }
-        log.run("caret.set", json!({"pos": pos(i, 0)}))?;
-        if let Some(s) = props.get("style") {
-            log.run("para.style", json!({"style": as_text(s)}))?;
+        if props.len() == 1 && props.contains_key("text") {
+            return log.run("caret.set", json!({"pos": start(at)})).map(drop);
         }
-        if let Some(a) = props.get("align") {
-            log.run("para.align", json!({"value": as_text(a)}))?;
+        let through = end(log.doc, &last)?;
+        let multiline = *at != last;
+        if !multiline {
+            log.run("caret.set", json!({"pos": start(at)}))?;
+        } else {
+            if through.off == 0 {
+                // A range ending at offset zero excludes that paragraph.
+                log.run("caret.set", json!({"pos": through}))?;
+                paragraph_style(log, props)?;
+            }
+            select(log, at, &through)?;
         }
+        paragraph_style(log, props)?;
         let chars: Vec<(&str, Value)> = props
             .iter()
             .filter(|(k, _)| !matches!(k.as_str(), "text" | "style" | "align"))
@@ -336,11 +379,16 @@ mod word {
             })
             .collect::<Result<_, _>>()?;
         if !chars.is_empty() {
-            let len = para_len(log, i)?;
-            select_all(log, i, len)?;
+            if !multiline {
+                select(log, at, &through)?;
+            }
             for (id, p) in chars {
                 log.run(id, p)?;
             }
+        } else if multiline {
+            // A subsequent typing command should insert at the start as
+            // it does for a single paragraph, not replace the whole range.
+            log.run("caret.set", json!({"pos": start(at)}))?;
         }
         Ok(())
     }
@@ -360,7 +408,7 @@ mod word {
             .suggest("weave-office commands word table"));
         }
         let mut log = Log::new(doc);
-        apply(&mut log, i, props)?;
+        apply(&mut log, &Path::top(i as usize), props)?;
         let node = view::get(log.doc, path)?;
         Ok(reply(path, log, Some(node)))
     }
@@ -472,7 +520,7 @@ mod word {
             }
             _ => {
                 props.entry("style").or_insert(json!("Normal"));
-                apply(&mut log, new_index, &props)?;
+                apply(&mut log, &Path::top(new_index as usize), &props)?;
             }
         }
         let path = new_path(log.doc, new_index)?;

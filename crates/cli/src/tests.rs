@@ -1636,6 +1636,47 @@ fn invalid_matrices_never_write_partial_cells_or_an_output_copy() {
 }
 
 #[test]
+fn multiline_word_styles_cover_the_inserted_paragraphs_and_stop_before_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    ok(d, &["create", "report.docx"]);
+    let steps = json!([
+        {"add": "/body", "type":"paragraph", "props":{"text":"before"}},
+        {"add": "/body", "type":"paragraph", "props":{"text":"replace me"}},
+        {"add": "/body", "type":"paragraph", "props":{"text":"after", "align":"right"}},
+        {"set": "/body/p[2]", "props":{
+            "text":"甲\r\nBeta\n\nFin🌍\r最后一行\u{2029}", "style":"Heading2", "align":"center", "bold":true, "color":"013359"
+        }}
+    ]);
+    ok(
+        d,
+        &["batch", "report.docx", "--commands", &steps.to_string()],
+    );
+    let body = ok(d, &["get", "report.docx", "/body"]);
+    let blocks = body["blocks"].as_array().unwrap();
+    assert_eq!(blocks.len(), 8, "{body:#}");
+    for (p, text) in blocks[1..7]
+        .iter()
+        .zip(["甲", "Beta", "", "Fin🌍", "最后一行", ""])
+    {
+        assert_eq!(p["text"], text, "{body:#}");
+        assert_eq!(p["style"], "Heading2", "{p:#}");
+        assert_eq!(p["props"]["align"], "center", "{p:#}");
+        if !text.is_empty() {
+            assert_eq!(p["runs"][0]["props"]["bold"], true, "{p:#}");
+            assert_eq!(p["runs"][0]["end"], text.len(), "{p:#}");
+        }
+    }
+    for i in [0, 7] {
+        assert_eq!(blocks[i]["style"], "Normal");
+        assert!(blocks[i].get("runs").is_none(), "{body:#}");
+    }
+    assert_eq!(blocks[0]["text"], "before");
+    assert_eq!(blocks[7]["text"], "after");
+    assert_eq!(blocks[7]["props"]["align"], "right");
+}
+
+#[test]
 fn deleting_a_heading_keeps_its_neighbours_formatting_after_reopen() {
     let temp = tempfile::tempdir().unwrap();
     let d = temp.path();
