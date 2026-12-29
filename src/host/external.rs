@@ -1,0 +1,210 @@
+//! The advisory disk check has no authority to save, reopen or replace a tab.
+//! A new observation starts on every open, reload and successful save, even
+//! when the exact same bytes are saved back to the same path.
+
+use super::{DiskChange, Document, Editor, Host, SaveConflict};
+use crate::language::tr;
+use eframe::egui;
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use weave_workspace::{DiskVersion, DocumentKind, FileStamp, TabId};
+
+#[cfg(test)]
+mod tests;
+
+const RETRY: &str = "磁盘版本已变化或无法读取。请重新检查文件。";
+const KEEP: &str = "当前文档有未保存的修改或操作尚未完成，已保留当前内容。";
+
+#[derive(Default)]
+pub(super) struct Observation {
+    generation: Arc<()>,
+    stamp: Option<FileStamp>,
+    change: Option<DiskChange>,
+    dismissed: bool,
+}
+
+pub(crate) struct DiskCheck {
+    generation: Arc<()>,
+    path: PathBuf,
+    previous: Option<FileStamp>,
+}
+
+pub(crate) struct DiskUpdate {
+    generation: Arc<()>,
+    stamp: Option<FileStamp>,
+    current: DiskChange,
+}
+
+impl Document {
+    pub(crate) fn disk_check(&self) -> Option<DiskCheck> {
+        Some(DiskCheck {
+            generation: self.observation.generation.clone(),
+            path: self.disk.as_ref()?.path().to_owned(),
+            previous: self.observation.stamp.clone(),
+        })
+    }
+
+    pub(crate) fn observe(&mut self, update: DiskUpdate) {
+        let observation = &mut self.observation;
+        if !Arc::ptr_eq(&update.generation, &observation.generation) {
+            return;
+        }
+        let original =
+            matches!(&update.current, DiskChange::Modified(v) if Some(v) == self.disk.as_ref());
+        let change = (!original).then_some(update.current);
+        if change != observation.change {
+            observation.dismissed = false;
+        }
+        observation.change = change;
+        observation.stamp = update.stamp;
+    }
+
+    pub(crate) fn external_change(&self) -> Option<&DiskChange> {
+        self.observation
+            .change
+            .as_ref()
+            .filter(|_| !self.observation.dismissed)
+    }
+
+    pub(crate) fn dismiss_change(&mut self) {
+        self.observation.dismissed = true;
+    }
+
+    pub(crate) fn review(&self, tab: TabId) -> Option<SaveConflict> {
+        let change = self.external_change()?;
+        Some(SaveConflict {
+            tab,
+            path: self.disk.as_ref()?.path().to_owned(),
+            change: change.clone(),
+        })
+    }
+}
+
+impl DiskCheck {
+    /// Run only on a worker. A read error (including a transient sharing
+    /// violation or a file changing mid-read) leaves the old state intact.
+    pub(crate) fn read(self) -> io::Result<Option<DiskUpdate>> {
+        let path = &self.path;
+        let update = |stamp, current| {
+            Some(DiskUpdate {
+                generation: self.generation,
+                stamp,
+                current,
+            })
+        };
+        let stamp = match FileStamp::read(path) {
+            Ok(stamp) => stamp,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(update(None, DiskChange::Missing));
+            }
+            Err(_) if path.symlink_metadata().is_ok_and(|meta| !meta.is_file()) => {
+                return Ok(update(None, DiskChange::Redirected));
+            }
+            Err(error) => return Err(error),
+        };
+        if path.canonicalize()? != *path {
+            return Ok(update(None, DiskChange::Redirected));
+        }
+        if self.previous.as_ref() == Some(&stamp) {
+            return Ok(None);
+        }
+        let current = DiskVersion::read(path)?;
+        if current.path() != path || FileStamp::read(path)? != stamp {
+            return Err(io::Error::other("file changed during the disk check"));
+        }
+        Ok(update(Some(stamp), DiskChange::Modified(current)))
+    }
+}
+
+impl Host {
+    /// Office readers can reopen a file after its digest has been computed.
+    /// Reject a replacement during decoding instead of pairing unrelated
+    /// contents with a save baseline or a cached modification time.
+    pub(super) fn read_document(
+        &self,
+        kind: DocumentKind,
+        path: &Path,
+    ) -> Result<Document, String> {
+        let stamp = FileStamp::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (mut editor, disk) = Editor::open_versioned(kind, path, &self.clipboard)?;
+        if disk.path() != path
+            || !path.canonicalize().is_ok_and(|p| p == path)
+            || !FileStamp::read(path).is_ok_and(|current| current == stamp)
+        {
+            return Err(tr(RETRY).into());
+        }
+        let file_services = self.install_services(&mut editor);
+        Ok(Document {
+            editor,
+            file_services,
+            memory: Default::default(),
+            fonts: None,
+            origin: None,
+            recovered: false,
+            disk: Some(disk),
+            observation: Observation {
+                stamp: Some(stamp),
+                ..Default::default()
+            },
+        })
+    }
+
+    pub(crate) fn can_reload(&self, id: TabId) -> bool {
+        self.workspace.active() == Some(id)
+            && self.documents.get(&id).is_some_and(|doc| {
+                !doc.dirty()
+                    && !doc.editor.blocks_host_navigation()
+                    && matches!(doc.external_change(), Some(DiskChange::Modified(_)))
+            })
+            && self.pending_background(&[id]).is_none()
+    }
+
+    /// Only a clean active document and the *reviewed* disk revision can be
+    /// swapped. Keep its id, pane, registry entry and neighbors throughout.
+    pub(crate) fn reload(
+        &mut self,
+        ctx: &egui::Context,
+        review: &SaveConflict,
+    ) -> Result<(), String> {
+        let id = review.tab;
+        let DiskChange::Modified(version) = &review.change else {
+            return Err(tr(RETRY).into());
+        };
+        if !self.can_reload(id) {
+            return Err(tr(KEEP).into());
+        }
+        let path = version.path();
+        if self.path(id) != Some(path)
+            || review.path != path
+            || self.documents[&id].external_change() != Some(&review.change)
+            || !path.canonicalize().is_ok_and(|current| current == path)
+        {
+            return Err(tr(RETRY).into());
+        }
+        let kind = self.workspace.tab(id).ok_or_else(|| tr(RETRY))?.kind;
+        let next = self.read_document(kind, path)?;
+        if next.disk.as_ref() != Some(version)
+            || !DiskVersion::read(path).is_ok_and(|v| &v == version)
+        {
+            return Err(tr(RETRY).into());
+        }
+
+        // A just-completed file picker or an input method can still commit
+        // an edit during flush. Never discard it, even after confirmation.
+        let editor = &mut self.documents.get_mut(&id).unwrap().editor;
+        editor.flush()?;
+        editor.prepare_close();
+        editor.deactivate(ctx)?;
+        self.sync_dirty();
+        if !self.can_reload(id) {
+            return Err(tr(KEEP).into());
+        }
+        self.documents[&id].file_services.cancel_all();
+        self.documents.insert(id, next);
+        self.sync_dirty();
+        Ok(())
+    }
+}

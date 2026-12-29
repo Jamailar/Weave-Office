@@ -47,9 +47,10 @@ impl WeaveApp {
         }
         self.print_dialog = None;
         self.open_comparison = None;
+        self.external.cancel();
         self.save_all = None;
         self.actions
-            .retain(|action| !matches!(action, Action::SaveAll));
+            .retain(|action| !matches!(action, Action::SaveAll | Action::External(_)));
         self.save_conflict = None;
         self.conflict_preview = None;
         self.cancel_file_dialogs();

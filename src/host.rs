@@ -8,6 +8,9 @@ use std::{
 };
 use weave_workspace::{CloseResult, DiskVersion, DocumentKind, TabId, Workspace};
 
+mod external;
+use external::Observation;
+pub(crate) use external::{DiskCheck, DiskUpdate};
 mod save;
 pub(crate) use save::{DiskChange, SaveConflict, SaveOutcome};
 
@@ -23,6 +26,8 @@ pub struct Document {
     pub recovered: bool,
     /// File contents at open or the last completed save. Never polled per frame.
     disk: Option<DiskVersion>,
+    /// Advisory information for the active tab. Never used to authorize a save.
+    observation: Observation,
 }
 
 impl Document {
@@ -213,6 +218,7 @@ impl Host {
                 origin: None,
                 recovered: false,
                 disk: None,
+                observation: Observation::default(),
             },
         );
         self.sync_dirty();
@@ -303,6 +309,7 @@ impl Host {
                 origin: None,
                 recovered: false,
                 disk: None,
+                observation: Observation::default(),
             },
         );
         self.sync_dirty();
@@ -334,8 +341,7 @@ impl Host {
             None if looks_like_text_file(&path) => DocumentKind::PlainText,
             None => return Err("不支持此文件类型".into()),
         };
-        let (mut editor, disk) = Editor::open_versioned(kind, &path, &self.clipboard)?;
-        let file_services = self.install_services(&mut editor);
+        let document = self.read_document(kind, &path)?;
         let title = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -344,18 +350,7 @@ impl Host {
             .workspace
             .add(kind, title, Some(path.clone()))
             .ok_or("标签标识已耗尽")?;
-        self.documents.insert(
-            id,
-            Document {
-                editor,
-                file_services,
-                memory: Default::default(),
-                fonts: None,
-                origin: None,
-                recovered: false,
-                disk: Some(disk),
-            },
-        );
+        self.documents.insert(id, document);
         protected.insert(path);
         drop(protected);
         self.sync_dirty();
@@ -397,6 +392,7 @@ impl Host {
                 origin: origin.map(Path::to_path_buf),
                 recovered: true,
                 disk: None,
+                observation: Observation::default(),
             },
         );
         self.sync_dirty();

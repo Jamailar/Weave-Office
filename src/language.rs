@@ -205,6 +205,22 @@ pub fn tr(text: &str) -> &str {
         "确定" => "OK",
         "保存更改？" => "Save changes?",
         "文件已在外部修改" => "File changed on disk",
+        "磁盘版本已变化或无法读取。请重新检查文件。" => {
+            "The file changed again or could not be read. Check the file and try again."
+        }
+        "当前文档有未保存的修改或操作尚未完成，已保留当前内容。" => {
+            "There are unsaved changes or an operation is still in progress. Your work was kept."
+        }
+        "忽略本次" => "Dismiss",
+        "重新加载…" => "Reload…",
+        "重新加载" => "Reload",
+        "重新加载磁盘版本？" => "Reload from disk?",
+        "将重新打开此文件并清除当前标签的撤销记录。其他标签保持不变。" => {
+            "Reopening this file clears the undo history in this tab. Other tabs stay open."
+        }
+        "保留当前内容。保存时仍会检查磁盘版本。" => {
+            "Keep this version. Weave will check the file again when you save."
+        }
         "磁盘上的版本已更改。另存副本可以保留两个版本。" => {
             "Another app changed this file. Save a copy to keep both versions."
         }
@@ -302,9 +318,6 @@ pub fn tr(text: &str) -> &str {
         }
         "仅预览不超过 4 MiB、10 万行的文本。请另存副本后对比。" => {
             "Previews support up to 4 MiB and 100,000 lines per file. Save a copy to compare larger files."
-        }
-        "磁盘版本已变化或无法读取。请取消保存后重试。" => {
-            "The disk copy changed again or could not be read. Cancel the save and try again."
         }
         "无法读取文本，请另存副本后对比。" => {
             "Unable to read the text. Save a copy to compare the files."

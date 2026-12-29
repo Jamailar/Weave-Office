@@ -21,7 +21,7 @@ pub(crate) enum DiskChange {
     Redirected,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SaveConflict {
     pub tab: TabId,
     pub path: PathBuf,
@@ -266,6 +266,7 @@ impl Host {
         }
         document.recovered = false;
         document.disk = Some(committed.clone());
+        document.observation = Default::default();
         if let Some(old) = &tab.path {
             protected.remove(old);
         }

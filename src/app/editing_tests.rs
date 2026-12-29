@@ -4,6 +4,8 @@
 use super::tests::test_app;
 use super::*;
 
+mod external;
+
 const SHEET_BOLD: &str = if cfg!(target_os = "macos") {
     "粗体 (⌘B)"
 } else {

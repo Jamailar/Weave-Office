@@ -21,7 +21,7 @@ use weave_text_editor::file::{Format, decode, diff};
 
 const MAX_CHARS: usize = 360;
 const TOO_LARGE: &str = "仅预览不超过 4 MiB、10 万行的文本。请另存副本后对比。";
-const CHANGED: &str = "磁盘版本已变化或无法读取。请取消保存后重试。";
+const CHANGED: &str = "磁盘版本已变化或无法读取。请重新检查文件。";
 const INVALID: &str = "无法读取文本，请另存副本后对比。";
 
 pub(super) struct Preview(Result<Comparison, &'static str>);

@@ -49,7 +49,7 @@ impl WeaveApp {
         Ok(false)
     }
 
-    fn pick_save_path(&mut self, id: TabId, copy: bool) -> Result<(), String> {
+    pub(super) fn pick_save_path(&mut self, id: TabId, copy: bool) -> Result<(), String> {
         let tab = self.host.workspace.tab(id).ok_or("标签不存在")?;
         let source = tab.path.as_deref().or(self.host.origin(id));
         let (file_name, filter) = suggested_name(tab.kind, &tab.title, source.is_some(), copy);
