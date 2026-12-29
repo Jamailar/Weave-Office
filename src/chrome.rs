@@ -59,51 +59,74 @@ fn draw_toolbar(
     let mut commands = Vec::new();
     let mac = ui.ctx().os().is_mac();
     let key = |apple, other| if mac { apple } else { other };
+    // Keep the menu anchored below the toolbar, including at high UI scale.
+    // A taller popup is otherwise clamped to the window top over its trigger.
+    let menu_height = (ui.ctx().content_rect().bottom() - ui.cursor().top() - 50.0).max(72.0);
     ui.menu_button(tr("文件"), |ui| {
-        let mut item = |ui: &mut egui::Ui, label, shortcut, command, enabled| {
-            let enabled = enabled && (navigation_enabled || command == "app.quit");
-            menu_item(ui, &mut commands, label, shortcut, command, enabled);
+        let mut contents = |ui: &mut egui::Ui| {
+            let mut item = |ui: &mut egui::Ui, label, shortcut, command, enabled| {
+                let enabled = enabled && (navigation_enabled || command == "app.quit");
+                menu_item(ui, &mut commands, label, shortcut, command, enabled);
+            };
+            item(ui, "新建", key("⌘N", "Ctrl+N"), "file.new", true);
+            item(ui, "打开", key("⌘O", "Ctrl+O"), "file.open", true);
+            item(ui, "最近文件", "", "file.show_recent", true);
+            item(
+                ui,
+                "重新打开关闭的标签",
+                key("⇧⌘R", "Ctrl+Shift+R"),
+                "file.reopen_closed",
+                navigation.can_reopen,
+            );
+            ui.separator();
+            item(ui, "保存", key("⌘S", "Ctrl+S"), "file.save", has_document);
+            item(
+                ui,
+                "全部保存",
+                "",
+                "file.save_all",
+                has_document && navigation.can_save_all,
+            );
+            item(
+                ui,
+                "另存为",
+                key("⇧⌘S / F12", "Ctrl+Shift+S / F12"),
+                "file.save_as",
+                has_document,
+            );
+            item(ui, "导出 PDF", "", "file.exportPdf", has_document);
+            item(ui, "打印", key("⌘P", "Ctrl+P"), "file.print", has_document);
+            ui.separator();
+            item(
+                ui,
+                "关闭",
+                key("⌘W / ⌘F4", "Ctrl+W / Ctrl+F4"),
+                "file.close",
+                has_document,
+            );
+            item(ui, "设置", key("⌘,", "Ctrl+,"), "file.options", true);
+            item(ui, "关于", "", "app.about", true);
+            ui.separator();
+            item(ui, "退出", key("⌘Q", "Ctrl+Q"), "app.quit", true);
         };
-        item(ui, "新建", key("⌘N", "Ctrl+N"), "file.new", true);
-        item(ui, "打开", key("⌘O", "Ctrl+O"), "file.open", true);
-        item(ui, "最近文件", "", "file.show_recent", true);
-        item(
-            ui,
-            "重新打开关闭的标签",
-            key("⇧⌘R", "Ctrl+Shift+R"),
-            "file.reopen_closed",
-            navigation.can_reopen,
-        );
-        ui.separator();
-        item(ui, "保存", key("⌘S", "Ctrl+S"), "file.save", has_document);
-        item(
-            ui,
-            "全部保存",
-            "",
-            "file.save_all",
-            has_document && navigation.can_save_all,
-        );
-        item(
-            ui,
-            "另存为",
-            key("⇧⌘S / F12", "Ctrl+Shift+S / F12"),
-            "file.save_as",
-            has_document,
-        );
-        item(ui, "导出 PDF", "", "file.exportPdf", has_document);
-        item(ui, "打印", key("⌘P", "Ctrl+P"), "file.print", has_document);
-        ui.separator();
-        item(
-            ui,
-            "关闭",
-            key("⌘W / ⌘F4", "Ctrl+W / Ctrl+F4"),
-            "file.close",
-            has_document,
-        );
-        item(ui, "设置", key("⌘,", "Ctrl+,"), "file.options", true);
-        item(ui, "关于", "", "app.about", true);
-        ui.separator();
-        item(ui, "退出", key("⌘Q", "Ctrl+Q"), "app.quit", true);
+        // Thirteen 28-point rows with inter-item spacing and three separators.
+        if menu_height >= 470.0 {
+            contents(ui);
+        } else {
+            ui.set_width(258.0);
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt("workspace-file-menu")
+                .auto_shrink([false, true])
+                .max_height(menu_height)
+                .animated(false);
+            // Popup runs a sizing pass each time it opens. Don't hide
+            // New and Open because a previous visit ended at the bottom.
+            if ui.is_sizing_pass() {
+                scroll = scroll.vertical_scroll_offset(0.0);
+            }
+            scroll.show(ui, contents);
+        }
     });
 
     for (icon, label, command, enabled) in [
@@ -179,7 +202,17 @@ fn menu_item(
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
             });
-            if response.hovered() {
+            if response.gained_focus() {
+                response.scroll_to_me(None);
+            }
+            if response.has_focus() {
+                ui.painter().rect_stroke(
+                    rect.shrink(1.0),
+                    3,
+                    egui::Stroke::new(1.5, ui.visuals().hyperlink_color),
+                    egui::StrokeKind::Inside,
+                );
+            } else if response.hovered() {
                 ui.painter()
                     .rect_filled(rect, 3, ui.visuals().widgets.hovered.weak_bg_fill);
             }

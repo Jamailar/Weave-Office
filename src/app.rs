@@ -4379,6 +4379,7 @@ mod tests {
         commands: Vec<egui::ViewportCommand>,
         shell_payloads: Vec<(Option<TabId>, Option<TabId>)>,
         screen_width: f32,
+        screen_height: f32,
         time: f64,
         maximized: bool,
         draw_chrome: bool,
@@ -4395,6 +4396,7 @@ mod tests {
                 commands: Vec::new(),
                 shell_payloads: Vec::new(),
                 screen_width: 1200.0,
+                screen_height: 800.0,
                 time: 0.0,
                 maximized: false,
                 draw_chrome: false,
@@ -4410,7 +4412,7 @@ mod tests {
             let mut input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(self.screen_width, 800.0),
+                    egui::vec2(self.screen_width, self.screen_height),
                 )),
                 time: Some(self.time),
                 focused: true,
@@ -4513,6 +4515,63 @@ mod tests {
                 "content interaction must not drag the native window: {:?}",
                 self.commands,
             );
+        }
+    }
+
+    #[test]
+    fn small_file_menu_scrolls_to_the_last_action_with_arrows_and_the_wheel() {
+        language::set_current(UiLanguage::ZhHans);
+        for keyboard in [true, false] {
+            let mut host = Host::default();
+            host.new_text_file("txt").unwrap();
+            let mut replay = ShellPointerReplay::new(host);
+            replay.screen_height = 292.0;
+            replay.screen_width = 490.0;
+            replay.draw_chrome = true;
+            replay.frame(vec![]);
+            replay.frame(vec![]);
+            let file = replay.widget_rect("文件");
+            replay.click(file.center());
+            replay.frame(vec![]);
+            replay.frame(vec![]);
+            let top = replay.widget_rect("新建");
+            assert!(top.top() >= file.bottom(), "{top:?} overlaps {file:?}");
+            if keyboard {
+                replay.frame(vec![shortcut_event(Key::ArrowUp, egui::Modifiers::NONE)]);
+            } else {
+                replay.frame(vec![
+                    egui::Event::PointerMoved(top.center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -4_000.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            for _ in 0..12 {
+                replay.frame(vec![]);
+            }
+            let quit = replay.widget_rect("退出");
+            assert!(
+                quit.bottom() <= replay.screen_height,
+                "{quit:?}, keyboard={keyboard}"
+            );
+            assert!(quit.top() > file.bottom());
+            if keyboard {
+                replay.frame(vec![shortcut_event(Key::Enter, egui::Modifiers::NONE)]);
+            } else {
+                replay.click(quit.center());
+            }
+            assert!(replay.app.close_plan.as_ref().is_some_and(|plan| plan.quit));
+            replay.app.close_plan = None;
+            replay.frame(vec![]);
+            replay.frame(vec![]);
+            replay.click(file.center());
+            replay.frame(vec![]);
+            replay.frame(vec![]);
+            assert!(replay.widget_rect("新建").top() >= file.bottom());
         }
     }
 
