@@ -1,6 +1,7 @@
 //! Read-only comparisons of two text buffers or a verified save conflict.
 //! Only the open-tab view offers navigation. The conflict view always
 //! returns to the pending overwrite choice.
+mod lines;
 mod office;
 mod open;
 use open::Side;
@@ -24,19 +25,12 @@ const INVALID: &str = "无法读取文本，请另存副本后对比。";
 pub(super) struct Preview(Result<Comparison, &'static str>);
 
 struct Comparison {
-    local_format: String,
-    disk_format: String,
-    groups: Vec<Group>,
+    docs: [lines::Document; 2],
+    groups: Vec<lines::Group>,
     index: usize,
 }
 
-struct Group {
-    local: Vec<Row>,
-    disk: Vec<Row>,
-    shortened: bool,
-}
-
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Row {
     number: usize,
     label: String,
@@ -152,22 +146,6 @@ fn excerpt_near_change(
     (out, changed, start != 0 || more)
 }
 
-fn rows(first: usize, lines: &[&str], other: &[&str], shortened: &mut bool) -> Vec<Row> {
-    lines
-        .iter()
-        .enumerate()
-        .map(|(i, line)| {
-            let (label, changed, truncated) = excerpt(line, other.get(i).copied().unwrap_or(""));
-            *shortened |= truncated;
-            Row {
-                number: first + i + 1,
-                label,
-                changed,
-            }
-        })
-        .collect()
-}
-
 impl Comparison {
     fn load(editor: &Editor, conflict: &SaveConflict) -> Result<Self, &'static str> {
         let (local, format) = source(editor).ok_or(INVALID)?;
@@ -192,33 +170,6 @@ impl Comparison {
             return Err(INVALID);
         }
         Self::between((local, format), (&disk, disk_format))
-    }
-
-    fn between(
-        (local, format): (&str, Format),
-        (disk, disk_format): (&str, Format),
-    ) -> Result<Self, &'static str> {
-        let local = diff::lines(local).ok_or(TOO_LARGE)?;
-        let disk = diff::lines(disk).ok_or(TOO_LARGE)?;
-        let groups = diff::compare(&local, &disk)
-            .into_iter()
-            .map(|change| {
-                let l = &local[change.local.clone()];
-                let d = &disk[change.disk.clone()];
-                let mut shortened = false;
-                Group {
-                    local: rows(change.local.start, l, d, &mut shortened),
-                    disk: rows(change.disk.start, d, l, &mut shortened),
-                    shortened,
-                }
-            })
-            .collect();
-        Ok(Self {
-            local_format: encoding(format),
-            disk_format: encoding(disk_format),
-            groups,
-            index: 0,
-        })
     }
 
     fn show(&mut self, ui: &mut egui::Ui, sides: Option<&[Side; 2]>) -> Option<(TabId, usize)> {
@@ -278,22 +229,10 @@ impl Comparison {
         let current = self.groups.get(self.index);
         let height = (ui.ctx().content_rect().height() - 280.0).clamp(80.0, 380.0);
         ui.columns(2, |cols| {
-            for (n, title, format, rows, color) in [
-                (
-                    0,
-                    "编辑中的内容",
-                    &self.local_format,
-                    current.map(|g| &g.local),
-                    left,
-                ),
-                (
-                    1,
-                    "磁盘上的内容",
-                    &self.disk_format,
-                    current.map(|g| &g.disk),
-                    right,
-                ),
-            ] {
+            for (n, title, color) in [(0, "编辑中的内容", left), (1, "磁盘上的内容", right)]
+            {
+                let format = encoding(self.docs[n].format);
+                let rows = current.map(|g| &g.lines[n]);
                 let ui = &mut cols[n];
                 if let Some(sides) = sides {
                     let side = &sides[n];
@@ -304,10 +243,11 @@ impl Comparison {
                     .on_hover_text(&side.path);
                     ui.horizontal_wrapped(|ui| {
                         ui.weak(format);
-                        if let Some(row) = rows.and_then(|r| r.first()) {
-                            let label = tr("转到第 {n} 行").replace("{n}", &row.number.to_string());
+                        if let Some(group) = rows.filter(|r| !r.is_empty()) {
+                            let number = group.start + 1;
+                            let label = tr("转到第 {n} 行").replace("{n}", &number.to_string());
                             if ui.link(label).clicked() {
-                                jump = Some((side.id, row.number));
+                                jump = Some((side.id, number));
                             }
                         }
                     });
@@ -317,7 +257,7 @@ impl Comparison {
                         ui.weak(format);
                     });
                 }
-                let Some(rows) = rows else {
+                let (Some(rows), Some(group)) = (rows, current) else {
                     continue;
                 };
                 let fill = color.gamma_multiply(if dark { 0.09 } else { 0.055 });
@@ -337,7 +277,8 @@ impl Comparison {
                             .auto_shrink([false, true])
                             .max_height(height.min(24.0 * rows.len() as f32 + 10.0))
                             .show_rows(ui, 20.0, rows.len(), |ui, range| {
-                                for row in &rows[range] {
+                                for offset in range {
+                                    let row = self.row(group, n, offset);
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(format!("{:>3}", row.number))

@@ -66,14 +66,23 @@ fn verified_disk_and_local_versions_are_compared_as_source_across_encodings() {
         &external,
     );
     let comparison = preview(&app).0.unwrap();
-    assert_eq!(comparison.local_format, "UTF-8");
-    assert_eq!(comparison.disk_format, "UTF-16 LE BOM");
+    assert_eq!(encoding(comparison.docs[0].format), "UTF-8");
+    assert_eq!(encoding(comparison.docs[1].format), "UTF-16 LE BOM");
     assert_eq!(comparison.groups.len(), 2);
-    assert_eq!(comparison.groups[0].local[0].number, 2);
-    assert_eq!(comparison.groups[0].local[0].label, "总价 15 元↵");
-    assert_eq!(comparison.groups[0].disk[0].label, "总价 45 元↵");
-    assert_eq!(comparison.groups[1].disk[0].number, 4);
-    assert_eq!(comparison.groups[1].disk[0].label, "说明⇥外部");
+    assert_eq!(comparison.row(&comparison.groups[0], 0, 0).number, 2);
+    assert_eq!(
+        comparison.row(&comparison.groups[0], 0, 0).label,
+        "总价 15 元↵"
+    );
+    assert_eq!(
+        comparison.row(&comparison.groups[0], 1, 0).label,
+        "总价 45 元↵"
+    );
+    assert_eq!(comparison.row(&comparison.groups[1], 1, 0).number, 4);
+    assert_eq!(
+        comparison.row(&comparison.groups[1], 1, 0).label,
+        "说明⇥外部"
+    );
     assert!(app.host.dirty(id));
     assert_eq!(fs::read(path).unwrap(), external);
 }
@@ -87,7 +96,15 @@ fn big_comparison_lays_out_only_visible_rows_in_a_short_window() {
     let mut view = preview(&app);
     let groups = &view.0.as_ref().unwrap().groups;
     assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].disk.len(), MAX_LINES);
+    assert_eq!(groups[0].lines[1].len(), MAX_LINES);
+    assert!(
+        view.0
+            .as_ref()
+            .unwrap()
+            .docs
+            .iter()
+            .all(|d| d.prepared() == 0)
+    );
     let ctx = egui::Context::default();
     for _ in 0..3 {
         let raw = egui::RawInput {
@@ -111,6 +128,28 @@ fn big_comparison_lays_out_only_visible_rows_in_a_short_window() {
     }
     assert!(app.host.dirty(id));
     assert_eq!(fs::read(path).unwrap(), disk.as_bytes());
+}
+
+#[test]
+fn only_long_pairs_are_prepared_and_clipping_preserves_the_complete_source() {
+    let prefix = "甲🐱".repeat(1024);
+    let a = format!("开头\n{prefix}尾\n短\n");
+    let b = format!("开头\n{prefix}末\n小\n");
+    let comparison = Comparison::between((&a, Format::default()), (&b, Format::default())).unwrap();
+    let group = &comparison.groups[0];
+    assert!(group.shortened);
+    for (side, last, row, original) in [(0, "尾", "短↵", a), (1, "末", "小↵", b)] {
+        let doc = &comparison.docs[side];
+        assert_eq!(doc.prepared(), 1);
+        let long = comparison.row(group, side, 0);
+        assert!(long.label.starts_with('…'));
+        assert_eq!(&long.label[long.changed], last);
+        assert_eq!(comparison.row(group, side, 1).label, row);
+        assert_eq!(
+            &doc.text[doc.bytes(&group.lines[side])],
+            original.trim_start_matches("开头\n")
+        );
+    }
 }
 
 #[test]
