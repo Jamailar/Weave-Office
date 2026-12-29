@@ -481,12 +481,8 @@ pub fn extension(kind: DocumentKind) -> &'static str {
 
 /// Whether a file with an extension the host does not know is text.
 fn looks_like_text_file(path: &Path) -> bool {
-    use std::io::Read;
-    let mut head = Vec::with_capacity(8192);
-    std::fs::File::open(path)
-        .and_then(|file| file.take(8192).read_to_end(&mut head))
-        .is_ok()
-        && weave_text_editor::file::looks_like_text(&head)
+    DiskVersion::read_prefix(path, 8192)
+        .is_ok_and(|head| weave_text_editor::file::looks_like_text(&head))
 }
 
 /// A path registered when a tab opened can since have been replaced with

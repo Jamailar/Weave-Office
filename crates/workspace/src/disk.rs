@@ -155,6 +155,20 @@ impl DiskVersion {
         Ok(Self::inspect(path, false, None)?.version)
     }
 
+    /// Probe the beginning of a regular file before committing to a full
+    /// read (e.g. for unknown extensions). A prefix is never a save baseline.
+    pub fn read_prefix(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+        let file = Self::open_regular(path, false)?;
+        let before = FileStamp::from_file(&file)?;
+        let size = before.size.min(limit as u64);
+        let mut bytes = Vec::new();
+        file.take(size).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != size || after_open(FileStamp::read(path))? != before {
+            return Err(io::Error::other(ChangedWhileReading));
+        }
+        Ok(bytes)
+    }
+
     /// Capture bytes and the version of those exact bytes through one open
     /// handle. Allow an existing alias, but reject retargeting it mid-read.
     pub fn read_bounded(path: &Path, limit: usize) -> io::Result<(Self, Vec<u8>)> {
@@ -197,7 +211,12 @@ impl DiskVersion {
         if snapshot.is_some() && path != requested {
             return Err(io::Error::other(ChangedWhileReading));
         }
-        if !path.metadata()?.is_file() {
+        let file = Self::open_regular(&path, replacing)?;
+        Self::read_opened(requested, path, file, snapshot)
+    }
+
+    fn open_regular(path: &Path, replacing: bool) -> io::Result<File> {
+        if !path.symlink_metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "expected a regular file",
@@ -212,7 +231,7 @@ impl DiskVersion {
             // wait on a FIFO or follow a newly introduced symbolic link.
             options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
         }
-        let file = options.open(&path)?;
+        let file = options.open(path)?;
         if replacing {
             match file.try_lock() {
                 Ok(()) => {}
@@ -225,7 +244,7 @@ impl DiskVersion {
                 Err(TryLockError::Error(e)) => return Err(e),
             }
         }
-        Self::read_opened(requested, path, file, snapshot)
+        Ok(file)
     }
 
     fn read_opened(
@@ -359,6 +378,10 @@ mod tests {
         let file = dir.path().join("预算.txt");
         let content = "采购\n".as_bytes();
         fs::write(&file, content).unwrap();
+        assert_eq!(DiskVersion::read_prefix(&file, 0).unwrap(), b"");
+        assert_eq!(DiskVersion::read_prefix(&file, 3).unwrap(), "采".as_bytes());
+        assert_eq!(DiskVersion::read_prefix(&file, 4096).unwrap(), content);
+        assert!(DiskVersion::read_prefix(dir.path(), 4).is_err());
         let (version, bytes) = DiskVersion::read_bounded(&file, content.len()).unwrap();
         assert_eq!(bytes, content);
         assert_eq!(
@@ -376,12 +399,14 @@ mod tests {
         {
             let alias = dir.path().join("alias");
             std::os::unix::fs::symlink(&file, &alias).unwrap();
+            assert!(DiskVersion::read_prefix(&alias, 4).is_err());
             assert_eq!(
                 DiskVersion::read_bounded(&alias, 128).unwrap(),
                 (version, bytes)
             );
             let socket = dir.path().join("socket");
             let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            assert!(DiskVersion::read_prefix(&socket, 4).is_err());
             assert!(DiskVersion::read_bounded(&socket, 128).is_err());
         }
     }

@@ -30,22 +30,41 @@ fn text_kind(kind: DocumentKind) -> weave_text_editor::Kind {
 }
 
 impl Editor {
-    /// The host supplies a canonical path. The text readers enforce the
-    /// editor size limit before reading and expose the exact bytes they used.
+    /// Read and hash source bytes through one checked handle. The disk
+    /// baseline describes bytes before decoding and newline normalization.
     pub(crate) fn open_versioned(
         kind: DocumentKind,
         path: &Path,
         clipboard: &Clipboard,
     ) -> Result<(Self, DiskVersion), String> {
-        let (editor, bytes) = match kind {
+        let read = || {
+            use weave_text_editor::file::MAX_BYTES;
+            DiskVersion::read_bounded(path, MAX_BYTES).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::FileTooLarge {
+                    format!(
+                        "{}: {}",
+                        path.display(),
+                        language::tr("文本文件超过 64 MB 的打开限制。")
+                    )
+                } else {
+                    format!("{}: {err}", path.display())
+                }
+            })
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let (editor, version) = match kind {
             DocumentKind::Markdown | DocumentKind::PlainText => {
-                let (app, bytes) =
-                    weave_text_editor::TextApp::open_with_bytes(text_kind(kind), path)?;
-                (Self::text_app(app), bytes)
+                let (version, bytes) = read()?;
+                let mut app =
+                    weave_text_editor::TextApp::from_bytes(text_kind(kind), &name, &bytes)?;
+                app.set_path(Some(path.to_path_buf()));
+                (Self::text_app(app), version)
             }
             DocumentKind::RichText => {
-                let (app, bytes) = weave_rich_editor::RichApp::open_with_bytes(path)?;
-                (Self::rich_app(app, clipboard), bytes)
+                let (version, bytes) = read()?;
+                let mut app = weave_rich_editor::RichApp::from_bytes(&name, &bytes)?;
+                app.set_path(Some(path.to_path_buf()));
+                (Self::rich_app(app, clipboard), version)
             }
             _ => {
                 let disk =
@@ -53,7 +72,7 @@ impl Editor {
                 return Ok((Self::create(kind, Some(path), clipboard)?, disk));
             }
         };
-        Ok((editor, DiskVersion::from_bytes(path, &bytes)))
+        Ok((editor, version))
     }
 
     fn text_app(mut app: weave_text_editor::TextApp) -> Self {

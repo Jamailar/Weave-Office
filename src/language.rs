@@ -90,6 +90,9 @@ pub fn tr(text: &str) -> &str {
         "导出 PDF 副本" => "Export PDF Copy",
         "选择文件" => "Choose File",
         "保存文件" => "Save File",
+        "文本文件超过 64 MB 的打开限制。" => {
+            "This text file exceeds the 64 MB opening limit."
+        }
         "选择文件夹" => "Choose Folder",
         "主目录" => "Home Folder",
         "上一级文件夹" => "Parent Folder",
