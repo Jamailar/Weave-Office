@@ -1396,20 +1396,50 @@ fn decorations_in(items: &[Decoration], lines: Range<usize>) -> impl Iterator<It
         .filter(move |d| decoration_range(d).end >= lines.start)
 }
 
-/// The byte ranges of the lines the cursor or selection is on, while the text has focus.
+fn tables_in(parsed: &Parsed, range: Range<usize>) -> &[markdown::Table] {
+    let tables = &parsed.tables;
+    let start = tables.partition_point(|table| table.range.end < range.start);
+    let end = tables.partition_point(|table| table.range.start <= range.end);
+    &tables[start..end]
+}
+
+/// The byte ranges whose Markdown source is visible during editing.
 fn revealed_lines(app: &TextApp, focused: bool) -> Vec<Range<usize>> {
     if !focused || app.kind != Kind::Markdown || app.view != View::Live {
         return Vec::new();
     }
-    let selection = app.selection();
     let text = &app.text;
-    let range = selection.range();
+    let range = app.selection().range();
     let range = range.start.min(text.len())..range.end.min(text.len());
+    // Keep the preview stable across large selections. Revealing every
+    // marker on Select All can reshape the entire document on the next
+    // frame (often Copy), even though the clipboard always uses the source.
+    // A selected table needs its source shown for cell highlighting.
+    let parsed = app
+        .cache
+        .parsed
+        .as_ref()
+        .filter(|_| app.cache.renders(text));
+    if !range.is_empty()
+        && let Some(parsed) = parsed
+        && app.lines().line_of(range.end) - app.lines().line_of(range.start) >= 128
+        && tables_in(parsed, range.clone()).is_empty()
+    {
+        let mut first = reveal_block(text, Some(parsed), range.start..range.start);
+        let last = reveal_block(text, Some(parsed), range.end..range.end);
+        if first.end < last.start {
+            return vec![first, last];
+        }
+        first.end = first.end.max(last.end);
+        return vec![first];
+    }
+    vec![reveal_block(text, parsed, range)]
+}
+
+fn reveal_block(text: &str, parsed: Option<&Parsed>, range: Range<usize>) -> Range<usize> {
     let mut lines = edit::line_start(text, range.start)..edit::line_end(text, range.end);
     // Inside a code block its fences show too, as in Obsidian.
-    if let Some(parsed) = &app.cache.parsed
-        && app.cache.renders(text)
-    {
+    if let Some(parsed) = parsed {
         for decoration in decorations_in(&parsed.decorations, lines.clone()) {
             if let Decoration::CodeBlock { range: block, .. } = decoration
                 && block.start <= range.end
@@ -1419,18 +1449,12 @@ fn revealed_lines(app: &TextApp, focused: bool) -> Vec<Range<usize>> {
                 lines.end = lines.end.max(block.end);
             }
         }
-        let first = parsed
-            .tables
-            .partition_point(|table| table.range.end < range.start);
-        for table in parsed.tables[first..]
-            .iter()
-            .take_while(|table| table.range.start <= range.end)
-        {
+        for table in tables_in(parsed, range) {
             lines.start = lines.start.min(table.range.start);
             lines.end = lines.end.max(table.range.end);
         }
     }
-    vec![lines]
+    lines
 }
 
 fn editor(app: &mut TextApp, ui: &mut Ui, passes: input::Passes) {
@@ -2486,6 +2510,66 @@ mod tests {
         app.replace_current();
         assert_eq!(app.text(), "猫 and 猫");
         assert_eq!(app.find.current, None);
+    }
+
+    #[test]
+    fn large_live_selections_keep_the_preview_and_copy_complete_markdown() {
+        let tasks = "- [x] **完成** [文档](note.md) 🐱\n".repeat(256);
+        let text = format!("# Title\n{tasks}**last**");
+        let mut app = TextApp::from_bytes(Kind::Markdown, "tasks.md", text.as_bytes()).unwrap();
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, 850., vec![]).drop_without_applying_deltas();
+        }
+        let select = |app: &mut TextApp, selection| {
+            app.select(selection);
+            let output = frame(app, &ctx, 850., vec![egui::Event::Copy]);
+            assert_eq!(app.selection(), selection);
+            assert!(output.platform_output.commands.iter().any(|cmd|
+                matches!(cmd, egui::OutputCommand::CopyText(s) if s == &text[selection.range()])
+            ));
+            output.drop_without_applying_deltas();
+            assert_eq!(app.text(), text);
+            assert!(!app.dirty());
+        };
+        for selection in [Selection::new(0, text.len()), Selection::new(text.len(), 0)] {
+            select(&mut app, selection);
+            let reveal = revealed_lines(&app, true);
+            assert_eq!(reveal, [0..7, text.find("**last").unwrap()..text.len()]);
+            let galley = &app.cache.layout.as_ref().unwrap().galley;
+            assert_eq!(galley.text(), text);
+            let marker = text.find("**完成").unwrap();
+            assert!(galley.job.sections.iter().any(|part| {
+                part.byte_range
+                    .contains(&egui::epaint::text::ByteIndex(marker))
+                    && part.format.color == Color32::TRANSPARENT
+            }));
+        }
+        select(&mut app, Selection::new(0, 10));
+        let small = revealed_lines(&app, true);
+        assert_eq!(small.len(), 1);
+        assert_eq!(small[0], 0..edit::line_end(&text, 10));
+        app.view = View::Source;
+        assert!(revealed_lines(&app, true).is_empty());
+    }
+
+    #[test]
+    fn large_selections_keep_code_fences_and_selected_table_sources_visible() {
+        for (block, table) in [
+            ("~~~rust\nlet x = 3;\n~~~\n", false),
+            ("| A | B |\n| --- | --- |\n| a | b |\n", true),
+        ] {
+            let text = format!("{block}{}last", "text\n".repeat(300));
+            let mut app = TextApp::from_bytes(Kind::Markdown, "a.md", text.as_bytes()).unwrap();
+            let ctx = egui::Context::default();
+            frame(&mut app, &ctx, 840., vec![]).drop_without_applying_deltas();
+            app.select(Selection::new(10, text.len()));
+            let reveal = revealed_lines(&app, true);
+            assert_eq!(reveal.len(), if table { 1 } else { 2 });
+            assert_eq!(reveal[0].start, 0);
+            assert!(reveal[0].end >= block.len() - 1);
+            assert_eq!(reveal.last().unwrap().end, text.len());
+        }
     }
 
     #[test]
