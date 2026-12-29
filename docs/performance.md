@@ -1,5 +1,54 @@
 # 编辑器、窗口和命令行性能基准
 
+## v0.1.11 前台窗口空闲时的 CPU 占用
+
+打开文档，保持键盘焦点，停止输入 12 秒，再连续采样 5 秒。表中是三轮的中位数，单位为平均占用的逻辑 CPU 核数。1.0 表示进程所有线程合计用了相当于一个逻辑核心的 CPU 时间。每轮都启动独立进程，第二轮交换新旧版顺序。[原始记录](benchmarks/idle-focused-019-011.json)保留了 48 次采样的时钟滴答和实际时长。
+
+| 窗口 | v0.1.9 正式包 | v0.1.11 本地优化构建 |
+| --- | ---: | ---: |
+| 首页 | 0.0000 | 0.0000 |
+| 纯文本 | 0.2056 | 0.0020 |
+| Markdown | 0.0800 | 0.0020 |
+| HTML | 0.0020 | 0.0000 |
+| DOCX | 0.8627 | 0.1118 |
+| XLSX | 0.0000 | 0.0020 |
+| PPTX | 0.0000 | 0.0000 |
+| PDF | 0.0020 | 0.0020 |
+
+后台检查由一个线程计时，文件未变时不再为它重绘应用窗口。纯文本和 Markdown 的光标在闲置约 10 秒后保持可见，一输入就恢复闪烁。Word 仍然闪烁，闲置时省去渐变的中间帧。这次用的本地版本已经包含这两项调整，之后又补充了合并窗口的快捷键。采样时没有打开合并窗口。
+
+测量使用 Linux x64、Xvfb 和软件渲染。每秒 100 个时钟滴答，5 秒内多一个滴答约为 0.002 核。0 表示本轮没有测到增加。小到一个滴答的差别不足以判断快慢。旧版纯文本三次分别用了 33、103、105 个滴答，波动较大。测试期间同一主机还有编译和文档检查任务。结果反映这些小样本窗口的进程开销，不能用来估算整机功耗或电池续航。
+
+复测需要 `xwininfo`、`xvfb-run` 和 Python 的 `python-xlib`。脚本验证窗口属于待测进程，在每次采样前后检查焦点，并核对文件没有被修改。旧的 v0.1.5 对 v0.1.6 数据没有主动设置焦点，测量条件不同。
+
+```sh
+xvfb-run -a -s "-screen 0 1280x860x24 -noreset -nolisten tcp" \
+  python3 scripts/bench-idle.py --focus --warmup 12 /path/v019/weave-office /path/v011/weave-office > idle.json
+python3 scripts/bench-idle.py --verify docs/benchmarks/idle-focused-019-011.json --focus --warmup 12
+```
+
+## v0.1.6 到 v0.1.11 的稀疏表格导出
+
+用 v0.1.6 的 Linux x64 正式包和 v0.1.11 的本地优化构建对照。每份工作簿只在 A1 和右下角有值。两个版本都要把完整矩形写到新路径。固定在逻辑 CPU 2，每版预热一次，交替先后顺序各测 8 次。中位数包括进程启动、打开 XLSX、导出、同步、发布文件和读取 JSON 回复。计时后逐字节核对输出和原文件。
+
+| 位置和原始样本 | 格式，行 × 列 | v0.1.6 | v0.1.11 | 耗时比 |
+| --- | --- | ---: | ---: | ---: |
+| [临时目录，overlay](benchmarks/export-016-011.jsonl) | CSV 30,000 × 26 | 78.43 ms | 16.86 ms | 4.65 倍 |
+| overlay | CSV 2,400 × 16,384 | 2,998.41 ms | 107.39 ms | 27.92 倍 |
+| overlay | TSV 1,200 × 16,384 | 1,540.20 ms | 51.75 ms | 29.76 倍 |
+| [内存文件系统，tmpfs](benchmarks/export-tmpfs-016-011.jsonl) | CSV 30,000 × 26 | 64.14 ms | 9.31 ms | 6.89 倍 |
+| tmpfs | CSV 2,400 × 16,384 | 2,773.46 ms | 19.88 ms | 139.52 倍 |
+| tmpfs | TSV 1,200 × 16,384 | 1,456.45 ms | 15.81 ms | 92.11 倍 |
+
+这组复测沿用 v0.1.7 的导出工作负载。宽表 CSV 的新版耗时在 overlay 上为 71.93 到 170.40 ms，在 tmpfs 上为 17.54 到 26.19 ms。内存文件系统减少了写盘等待。绝对耗时受主机和存储负载影响，不同批次的倍数不能相乘。这些数据只适用于表中列出的稀疏导出，不能推算日常打开、保存或密集表格的速度。
+
+```sh
+taskset -c 2 python3 scripts/bench-cli.py /path/v016/weave-office /path/v011/weave-office --export --repeats 8
+TMPDIR=/dev/shm taskset -c 2 python3 scripts/bench-cli.py /path/v016/weave-office /path/v011/weave-office --export --repeats 8
+python3 scripts/bench-cli.py --verify docs/benchmarks/export-016-011.jsonl --export --repeats 8
+python3 scripts/bench-cli.py --verify docs/benchmarks/export-tmpfs-016-011.jsonl --export --repeats 8
+```
+
 ## v0.1.10 多页 PDF 提取与导出
 
 在 Linux x64 上用两份本地优化构建处理同一个 512 页 PDF。每页有一个标题和 44 条采购明细，共 22,528 条。ReportLab 4.4.9 负责造样本，脚本从原始明细独立拼出正文、大纲和导出文件的预期字节，逐次核对。每个操作先预热一对，再交替先后顺序跑 8 对独立进程。表内给出耗时和进程峰值常驻内存的中位数。
