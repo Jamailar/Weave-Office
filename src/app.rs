@@ -1,5 +1,6 @@
 mod restore;
 mod save;
+mod shortcuts;
 mod storage;
 #[cfg(test)]
 mod tab_bar_perf;
@@ -1114,128 +1115,6 @@ impl WeaveApp {
                 self.error = Some(format!(
                     "只能打开网页（http、https）和邮件（mailto）链接：{url}"
                 ))
-            }
-        }
-    }
-    fn shortcuts(&mut self, ctx: &egui::Context) {
-        // Windows 和 Linux 上 Alt+F4 退出。macOS 的退出键是 ⌘Q，Option+F4 不退出。
-        let alt_f4_quits = !ctx.os().is_mac();
-        let quit = ctx.input_mut(|input| {
-            let alt_f4 =
-                alt_f4_quits && consume_exact_shortcut(input, egui::Modifiers::ALT, Key::F4);
-            let command_q = consume_exact_shortcut(input, egui::Modifiers::COMMAND, Key::Q);
-            alt_f4 || command_q
-        });
-        if quit {
-            self.request_quit(ctx);
-            return;
-        }
-        let blocked = self.host_dialog_open()
-            || self.editor_blocks_host_navigation()
-            || ctx.memory(|memory| memory.top_modal_layer().is_some());
-        let mut pressed = Vec::new();
-        ctx.input_mut(|i| {
-            // Office 风格文件快捷键：F12 另存为，Shift+F12 保存，Ctrl/⌘+F4 关闭当前文档。
-            for (modifiers, key, action) in [
-                (
-                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                    Key::O,
-                    10,
-                ),
-                (egui::Modifiers::COMMAND, Key::O, 0),
-                (egui::Modifiers::COMMAND, Key::N, 1),
-                (egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::S, 3),
-                (egui::Modifiers::COMMAND, Key::S, 2),
-                (egui::Modifiers::NONE, Key::F12, 3),
-                (egui::Modifiers::SHIFT, Key::F12, 2),
-                (egui::Modifiers::COMMAND, Key::W, 4),
-                (egui::Modifiers::COMMAND, Key::F4, 4),
-                (egui::Modifiers::COMMAND, Key::Comma, 6),
-                (egui::Modifiers::COMMAND, Key::P, 9),
-            ] {
-                if consume_exact_shortcut(i, modifiers, key) {
-                    pressed.push(action);
-                }
-            }
-            if consume_exact_shortcut(i, egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::Tab) {
-                pressed.push(8);
-            }
-            if consume_exact_shortcut(i, egui::Modifiers::CTRL, Key::Tab) {
-                pressed.push(7);
-            }
-        });
-        // Consume owned chords even while blocked: leaving them in the stream would let an
-        // editor forward the same file command back through its hosted request channel.
-        if blocked {
-            return;
-        }
-        self.pdf_history_shortcuts(ctx);
-        let close_pane = self.panes.is_split();
-        let split = ctx.input_mut(|input| {
-            let right = consume_exact_shortcut(
-                input,
-                egui::Modifiers::COMMAND | egui::Modifiers::ALT,
-                Key::ArrowRight,
-            );
-            let down = consume_exact_shortcut(
-                input,
-                egui::Modifiers::COMMAND | egui::Modifiers::ALT,
-                Key::ArrowDown,
-            );
-            let close = close_pane
-                && consume_exact_shortcut(
-                    input,
-                    egui::Modifiers::COMMAND | egui::Modifiers::ALT,
-                    Key::W,
-                );
-            (right, down, close)
-        });
-        if split.0 {
-            self.actions.push_back(Action::Split(
-                crate::panes::SplitAxis::LeftRight,
-                None,
-                None,
-            ));
-        }
-        if split.1 {
-            self.actions.push_back(Action::Split(
-                crate::panes::SplitAxis::TopBottom,
-                None,
-                None,
-            ));
-        }
-        if split.2 {
-            self.actions
-                .push_back(Action::ClosePane(self.panes.focused_id()));
-        }
-        for action in pressed {
-            match action {
-                0 => self.actions.push_back(Action::OpenDialog),
-                1 => {
-                    let kind = self
-                        .host
-                        .workspace
-                        .active()
-                        .and_then(|id| self.host.workspace.tab(id))
-                        .map(|t| t.kind)
-                        .unwrap_or(DocumentKind::Text);
-                    self.actions.push_back(Action::New(kind));
-                }
-                2 | 3 => {
-                    if let Some(id) = self.host.workspace.active() {
-                        self.actions.push_back(Action::Save(id, action == 3));
-                    }
-                }
-                4 => {
-                    if let Some(id) = self.host.workspace.active() {
-                        self.window_close(ctx, WindowClose::Tab(id));
-                    }
-                }
-                6 => self.preferences = true,
-                7 | 8 => self.next_tab(action == 8),
-                9 => self.begin_print(ctx),
-                10 => self.start_tab_search(ctx),
-                _ => {}
             }
         }
     }
@@ -2471,25 +2350,6 @@ fn short_title(title: &str) -> String {
     }
 }
 
-/// Host shortcuts must leave modified editor commands (e.g. ⇧⌘P) in the event stream.
-/// egui's consume_key deliberately ignores additional Shift/Alt modifiers.
-fn consume_exact_shortcut(
-    input: &mut egui::InputState,
-    modifiers: egui::Modifiers,
-    key: Key,
-) -> bool {
-    let mut consumed = false;
-    input.events.retain(|event| {
-        let matches = matches!(event,
-            egui::Event::Key { key: actual, modifiers: actual_modifiers, pressed: true, .. }
-                if *actual == key && actual_modifiers.matches_exact(modifiers)
-        );
-        consumed |= matches;
-        !matches
-    });
-    consumed
-}
-
 #[cfg(test)]
 mod editing_tests;
 
@@ -2593,6 +2453,20 @@ mod tests {
         );
         ctx.end_pass().textures_delta.clear();
 
+        // Each chord is an independent press. A held F4 is a repeat even
+        // when the modifiers change, and must not close another document.
+        let release_f4 = |ctx: &egui::Context| {
+            let mut release = shortcut_event(Key::F4, egui::Modifiers::NONE);
+            if let egui::Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            ctx.begin_pass(egui::RawInput {
+                events: vec![release],
+                ..Default::default()
+            });
+            ctx.end_pass().textures_delta.clear();
+        };
+        release_f4(&ctx);
         ctx.set_os(egui::os::OperatingSystem::Mac);
         ctx.begin_pass(egui::RawInput {
             events: vec![shortcut_event(Key::F4, egui::Modifiers::ALT)],
@@ -2602,6 +2476,7 @@ mod tests {
         assert!(app.close_plan.is_none(), "Option+F4 does not quit on macOS");
         assert_eq!(ctx.input(|input| input.events.len()), 1);
         ctx.end_pass().textures_delta.clear();
+        release_f4(&ctx);
 
         ctx.begin_pass(egui::RawInput {
             events: vec![shortcut_event(Key::F4, egui::Modifiers::COMMAND)],
@@ -2630,6 +2505,7 @@ mod tests {
         assert!(app.close_plan.is_none());
         assert_eq!(ctx.input(|input| input.events.len()), 1);
         ctx.end_pass().textures_delta.clear();
+        release_f4(&ctx);
 
         ctx.begin_pass(egui::RawInput {
             events: vec![shortcut_event(Key::F4, egui::Modifiers::ALT)],
