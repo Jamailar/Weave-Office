@@ -1,5 +1,29 @@
 # 编辑器、窗口和命令行性能基准
 
+## v0.1.8 批量打开文本文件和关闭窗口
+
+启动时传入一组只有一行文字的 UTF-8 文件。新版给连续打开的文本和 Markdown 文件分组，处理完每个文件后检查一次时间，累计到 6 毫秒或 24 份后让出窗口。单个文件的读取可能超过 6 毫秒。关闭时先检查整组文档，仅切换到需要确认的标签。窗口移除任何标签之前，还会再次检查后台任务和刚变成未保存的文档。
+
+下表对比两份本地优化构建。v0.1.8 的样本来自加入分组打开和批量关闭后的代码，保留了两个可执行文件的 SHA-256。测试使用 Linux x64、Xvfb、软件渲染和独立的临时配置。每版各预热一次，再交替顺序测 8 轮，取中位数。每轮检查正常退出和写回的最近文件，全部测完逐一核对源文件。
+
+| 文本文件 | 时段 | v0.1.7 | v0.1.8 | 耗时比 |
+| ---: | --- | ---: | ---: | ---: |
+| [120 份](benchmarks/tab-window-017-018.json) | 启动到标题显示最后一份文件 | 2,871.56 ms | 311.67 ms | 9.21 倍 |
+| 120 份 | 发送关闭事件到进程退出 | 4,044.20 ms | 51.59 ms | 78.40 倍 |
+| [240 份](benchmarks/tab-window-240-017-018.json) | 启动到标题显示最后一份文件 | 5,058.64 ms | 397.93 ms | 12.71 倍 |
+| 240 份 | 发送关闭事件到进程退出 | 8,302.41 ms | 47.02 ms | 176.57 倍 |
+
+标题出现 500 毫秒后发送 `WM_DELETE_WINDOW`。关闭耗时包含事件队列中尚未完成的重绘、应用处理、设置落盘和进程退出。旧版逐个切换文档会积累窗口事件。该测试只反映批量打开后很快退出的情况，无法推断长时间空闲后退出、单份大型文档、保存草稿或其他操作系统的耗时。新版 120 份和 240 份的关闭时间很接近，先后次序可能随主机负载变化。
+
+复测需安装 `python-xlib`、Xvfb 和 D-Bus。只校验原始数据时使用 Python 标准库即可。
+
+```sh
+xvfb-run -a -s "-screen 0 1280x860x24 -nolisten tcp" dbus-run-session -- python3 scripts/bench-tab-close.py /path/v017/weave-office /path/v018/weave-office --files 120 --rounds 8
+xvfb-run -a -s "-screen 0 1280x860x24 -nolisten tcp" dbus-run-session -- python3 scripts/bench-tab-close.py /path/v017/weave-office /path/v018/weave-office --files 240 --rounds 8
+python3 scripts/bench-tab-close.py --verify docs/benchmarks/tab-window-017-018.json
+python3 scripts/bench-tab-close.py --verify docs/benchmarks/tab-window-240-017-018.json
+```
+
 ## v0.1.7 的稀疏 CSV 和 TSV 导出
 
 仅在 A1 和右下角写入两个数，仍要把每个空字段和换行写进文件。v0.1.7 按行遍历非空单元格、公式和动态数组结果，连续空字段共用分隔符缓冲区。导出保留从 A1 到右下角的整个矩形。预计超过 512 MiB 时会在发布目标文件前报错。
