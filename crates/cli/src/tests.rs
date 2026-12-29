@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use super::*;
 
 mod delimited;
+mod diff;
 mod find;
 mod word_tables;
 

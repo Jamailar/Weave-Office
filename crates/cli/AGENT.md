@@ -61,6 +61,7 @@ weave-office info    <file>
 weave-office view    <file> [outline|text|json]
 weave-office view    <file> cells [path]
 weave-office find    <file> <query> [--whole-word] [--match-case] [--limit N] [--json]
+weave-office diff    <before> <after> [--source | --formulas] [--limit N] [--json]
 weave-office get     <file> <path>
 weave-office set     <file> <path> key=value ...
 weave-office add     <file> <parent> --type T [key=value ...] [--after PATH|--before PATH|--index N]
@@ -114,6 +115,28 @@ This includes markup and comments in HTML and Markdown. The result reports
 `encoding` and `bom`. The path `/` with field `source` denotes that buffer.
 Its UTF-8 offsets exclude the BOM and keep original line endings. Use those
 coordinates in the source file. They are independent of `get` document paths.
+
+## Compare revisions
+
+`weave-office diff old.xlsx new.xlsx --json` reads both inputs. A successful
+comparison exits 0 even with changes. Inspect `data.equal`, `total`, `count` and
+`truncated` before claiming that a report is complete. Each change has an
+`op` of `add`, `remove` or `change`, plus `before` and `after`. By default up
+to 100 changes are returned. Raise `--limit` to at most 10000.
+
+* Source files use LF-normalized lines. The original `byteEqual` flag and
+  the two format records distinguish equivalent text from identical bytes.
+  Line positions start at 1, counts can be zero, and each slice includes its
+  original final newline if present. Apply edits from the end toward the start.
+* Two Office documents of one kind use the same visible text fields as `find`.
+  Match by `path` and `field`, including paragraphs in table cells, slide notes
+  and text on PDF pages with copy permission. A missing field is JSON null.
+  Insertions may shift later paths. The report does not check layout, styles,
+  graphics or hidden sheets. Verify those separately if the edit affects them.
+* For spreadsheets compare displayed cell text first. Run again with
+  `--formulas` to detect formula changes with identical results. Use
+  `--csv-as-text` to preserve identifiers, or `--source` to inspect CSV lines.
+* Limit each side to 4 MiB of text and 100000 source lines or document fields.
 
 ## Paths
 

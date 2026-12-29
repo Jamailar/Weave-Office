@@ -6,6 +6,7 @@
 //! `{"ok":true,"data":…}` or `{"ok":false,"error":{"code","message","suggestion"}}`.
 
 pub mod content;
+mod diff;
 pub mod edit;
 pub mod engines;
 pub mod error;
@@ -27,8 +28,8 @@ use error::CliError;
 
 /// The verbs the CLI answers. `weave-office <verb>` runs the CLI instead of the app.
 pub const VERBS: &[&str] = &[
-    "help", "create", "info", "view", "find", "get", "set", "add", "remove", "commands", "run",
-    "batch", "export",
+    "help", "create", "info", "view", "find", "diff", "get", "set", "add", "remove", "commands",
+    "run", "batch", "export",
 ];
 
 /// The guide for AI agents (`weave-office help agent`).
@@ -43,6 +44,7 @@ Reading
   view     <file> [outline|text|json]   Outline with paths (default), plain text, or the full structure
   view     <file> cells [path]          Populated cells only. Optional sheet or range path
   find     <file> <query>               Search literal text and print paths for get (help find)
+  diff     <before> <after>             Compare source lines or text at document paths (help diff)
   get      <file> <path>                One node: /body/p[3]  /Sheet1/A1:C5  /slide[2]/shape[1]  /page[4]
 
 Changing
@@ -70,9 +72,9 @@ Options
   --csv-as-text   Read CSV or TSV fields as text, including long identifiers and leading zeros
   --match-case    find: distinguish uppercase and lowercase letters
   --whole-word    find: reject matches touching a letter, number or underscore
-  --formulas      find: search spreadsheet formulas instead of the displayed cells
-  --source        find: search original text, code or markup, up to 64 MiB
-  --limit N       find: return up to N matches (default 100, maximum 10000)
+  --formulas      find/diff: inspect spreadsheet formulas instead of displayed cells
+  --source        find/diff: read text, code or markup directly, including CSV
+  --limit N       find/diff: return up to N matches or changes (default 100, maximum 10000)
   --keep-going    batch: run every command even after one fails (still writes nothing on failure)
   --save          run/batch: write the file even when the commands changed nothing
   --password PW   Open a password-protected file
@@ -495,12 +497,15 @@ impl Opts {
             return Err(CliError::usage("choose --input or --commands"));
         }
         let edits = matches!(verb, "add" | "set" | "remove" | "run" | "batch");
+        let diff = verb == "diff";
         if self.csv_as_text
-            && (!(edits || matches!(verb, "info" | "view" | "find" | "get" | "export"))
+            && (!(edits || diff || matches!(verb, "info" | "view" | "find" | "get" | "export"))
                 || !self
                     .positional
-                    .get(1)
-                    .is_some_and(|file| save::delimited::is_delimited(Path::new(file))))
+                    .iter()
+                    .skip(1)
+                    .take(if diff { 2 } else { 1 })
+                    .any(|file| save::delimited::is_delimited(Path::new(file))))
         {
             return Err(CliError::usage(
                 "--csv-as-text needs a .csv or .tsv input file",
@@ -511,9 +516,9 @@ impl Opts {
             (self.out.is_some(), edits, "--out"),
             (self.match_case, verb == "find", "--match-case"),
             (self.whole_word, verb == "find", "--whole-word"),
-            (self.formulas, verb == "find", "--formulas"),
-            (self.source, verb == "find", "--source"),
-            (self.limit.is_some(), verb == "find", "--limit"),
+            (self.formulas, diff || verb == "find", "--formulas"),
+            (self.source, diff || verb == "find", "--source"),
+            (self.limit.is_some(), diff || verb == "find", "--limit"),
             (self.save, edits, "--save"),
             (self.force, verb == "create", "--force"),
             (self.template.is_some(), verb == "create", "--template"),
@@ -623,6 +628,7 @@ fn dispatch(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
         }
         "view" => view_cmd(o),
         "find" => find::command(o),
+        "diff" => diff::command(o),
         "get" => {
             let mut doc = open(o, 1)?;
             let path = o.arg(2, "path (e.g. /body/p[1]; `weave-office help paths`)")?;
@@ -676,6 +682,7 @@ fn help(o: &Opts) -> Result<Reply, CliError> {
         Some("agent" | "ai" | "skill") => AGENT_GUIDE.to_string(),
         Some("paths" | "path") => PATHS_HELP.to_string(),
         Some("find") => find::HELP.to_string(),
+        Some("diff") => diff::HELP.to_string(),
         Some("props" | "properties" | "set" | "add") => edit::PROPS_HELP.to_string(),
         Some(verb) if VERBS.contains(&verb) => {
             let lines: Vec<&str> = USAGE

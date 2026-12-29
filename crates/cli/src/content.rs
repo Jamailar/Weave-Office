@@ -184,6 +184,30 @@ impl<'a> Scanner<'a> {
         self.field(text, || Location::Page { page })
     }
 
+    pub fn word(&mut self, blocks: &Blocks) -> ControlFlow<()> {
+        self.visit_word(blocks)
+    }
+
+    pub fn sheet(&mut self, wb: &Workbook, formulas: bool) -> ControlFlow<()> {
+        self.visit_sheet(wb, formulas)
+    }
+
+    pub fn slides(&mut self, deck: &Presentation) -> ControlFlow<()> {
+        self.visit_slides(deck)
+    }
+}
+
+impl Visit for Scanner<'_> {
+    fn field(&mut self, text: &str, location: impl Fn() -> Location) -> ControlFlow<()> {
+        Scanner::field(self, text, location)
+    }
+}
+
+/// Traverse the same fields in the same order for search and comparison.
+/// Build a location only when it is needed. A visitor can stop the traversal.
+pub(crate) trait Visit {
+    fn field(&mut self, text: &str, location: impl Fn() -> Location) -> ControlFlow<()>;
+
     fn paragraph(&mut self, p: &Paragraph, location: impl Fn() -> Location) -> ControlFlow<()> {
         if p.text.contains(wordcraft_doc::para::OBJ) {
             self.field(&p.plain_text(), location)
@@ -192,7 +216,7 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    pub fn word(&mut self, blocks: &Blocks) -> ControlFlow<()> {
+    fn visit_word(&mut self, blocks: &Blocks) -> ControlFlow<()> {
         let (mut paragraph, mut table) = (0, 0);
         for (block, item) in blocks.iter().enumerate() {
             match item.as_ref() {
@@ -229,7 +253,7 @@ impl<'a> Scanner<'a> {
         ControlFlow::Continue(())
     }
 
-    pub fn sheet(&mut self, wb: &Workbook, formulas: bool) -> ControlFlow<()> {
+    fn visit_sheet(&mut self, wb: &Workbook, formulas: bool) -> ControlFlow<()> {
         for (index, sheet) in wb.sheets.iter().enumerate() {
             // A result must not make the UI activate a hidden sheet or
             // present private model data in another document's picker.
@@ -259,7 +283,7 @@ impl<'a> Scanner<'a> {
         ControlFlow::Continue(())
     }
 
-    pub fn slides(&mut self, deck: &Presentation) -> ControlFlow<()> {
+    fn visit_slides(&mut self, deck: &Presentation) -> ControlFlow<()> {
         for (index, slide) in deck.slides.iter().enumerate() {
             for (j, shape) in slide.shapes.iter().enumerate() {
                 self.shape(shape, index, j, &mut Vec::new())?;

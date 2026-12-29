@@ -30,6 +30,7 @@ weave-office set --json --out=--副本.csv -- --订单.csv '/sheet[1]/B1' text=�
 | `view <文件> [outline\|text\|json]` | 带路径的大纲(默认)、纯文本、完整结构 |
 | `view <文件> cells [路径]` | 只列出表格中实际有值或公式的单元格，可限定工作表或区域 |
 | `find <文件> <关键词> [--json]` | 查找正文、单元格、幻灯片、备注或 PDF 文字，返回路径和位置 |
+| `diff <原文件> <新文件> [--json]` | 按行对比源码，或按路径检查同类办公文件里的文字 |
 | `get <文件> <路径>` | 读一个节点 |
 | `set <文件> <路径> key=value…` | 改节点属性:文字、样式、加粗、颜色、单元格值/格式、版式、旋转等 |
 | `add <文件> <父路径> --type 类型 [key=value…] [--after/--before 路径 \| --index N]` | 新增段落/标题/表格/分页符、工作表、幻灯片/文本框、PDF 页/文字 |
@@ -81,6 +82,28 @@ weave-office find 笔记.md "## 待办" --source --json
 每个结果的 `line` 和 `column` 从字段内的第 1 行、第 1 列起算，列按 Unicode 标量值计数。`startByte` 到 `endByte` 指向原字段中的 UTF-8 字节范围，从 0 开始，不含末端。`previewStartByte` 到 `previewEndByte` 标出摘要中的对应部分。长摘要带省略号，写回前请用 `get` 重新读取完整字段。
 
 `--source` 可直接查找 64 MiB 以内的文本、代码、HTML 或 Markdown 源码，包括标记和注释。返回的 `kind` 为 `source`，另有 `encoding` 和 `bom`。此时 `/` 和 `source` 代表整份解码文本，字节位置按去除 BOM 后的 UTF-8 文本计算，保留原换行符。UTF-16 文件的磁盘字节位置与这里的结果不同。该模式独立于文档路径，不与 `--formulas`、`--csv-as-text` 或 `--password` 同用。
+
+## 对比两个文件
+
+```bash
+weave-office diff 初稿.md 终稿.md --json
+weave-office diff 合同原件.docx 合同修订.docx --limit 40
+weave-office diff 原表.xlsx 修订.xlsx --formulas --json
+weave-office diff 旧订单.csv 新订单.csv --csv-as-text --json
+weave-office diff 旧订单.csv 新订单.csv --source
+```
+
+对比只读。执行成功时退出码为 0，即使发现差异也一样。检查 `data.equal` 判断比较范围内的内容是否一致。`total` 是全部差异数，`count` 是本次返回的条数，`truncated` 表示还有未返回的差异。默认返回前 100 条，`--limit` 可取 1 至 10000。终端缩短超过 240 个字符的片段，`--json` 保留返回项的完整内容。
+
+| 范围 | 判定方式 |
+| --- | --- |
+| 纯文本、源码、Markdown 和 HTML | 按行比较，统一为 LF 后保留最后一行是否有换行。`byteEqual` 另行核对文件字节。`beforeFormat`、`afterFormat` 分别给出编码、BOM 和换行方式。 |
+| 文字、演示、PDF | 按 `find` 能读取的路径和字段核对文字。包括表格单元格里的直接段落、形状、备注及允许复制的 PDF 页。 |
+| 电子表格 | 默认按工作表序号和单元格位置比较显示文字。加 `--formulas` 时只检查可见公式。隐藏的工作表不参与。CSV、TSV 可用 `--csv-as-text` 按文本读入单元格，也可以用 `--source` 按行对比。 |
+
+`changes` 中每项包含 `op`（`add`、`remove` 或 `change`）和 `before`、`after`。源码差异给出两侧的起始行号 `beforeLine`、`afterLine` 和行数 `beforeLines`、`afterLines`，行号从 1 开始，行数为 0 时指向插入位置。办公文件返回 `path` 和 `field`，缺失一侧为 `null`。字段按位置配对，插入段落等操作可能使后续位置整体变化。结果不验证样式、图片或视觉版式。
+
+每份输入最多比较 4 MiB 文本和 10 万行或字段。超出上限时返回 `too_large`。源码同时检查原始大小和解码后大小。两份加密办公文件可用同一个 `--password` 打开。禁止复制的 PDF 不会输出正文。
 
 ## 读写 Word 表格
 

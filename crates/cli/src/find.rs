@@ -95,7 +95,15 @@ fn source(
     path: &Path,
     o: &Opts,
 ) -> Result<(ControlFlow<()>, &'static str, bool), CliError> {
-    use weave_text_format::{MAX_BYTES, decode_raw, looks_like_text};
+    use weave_text_format::{MAX_BYTES, decode_raw};
+    let bytes = read_source(path, o, MAX_BYTES)?;
+    let (text, encoding, bom) = decode_raw(&bytes)
+        .map_err(|_| CliError::new("format", "could not decode the source file without loss"))?;
+    Ok((scanner.source(&text), encoding.label(), bom))
+}
+
+pub(super) fn read_source(path: &Path, o: &Opts, max: usize) -> Result<Vec<u8>, CliError> {
+    use weave_text_format::looks_like_text;
     if o.formulas || o.csv_as_text || o.password.is_some() {
         return Err(CliError::usage(
             "--source cannot be combined with --formulas, --csv-as-text or --password",
@@ -116,25 +124,28 @@ fn source(
     if !meta.is_file() {
         return Err(CliError::usage("--source needs a regular file"));
     }
-    let too_large = || CliError::new("too_large", "--source accepts up to 64 MiB");
-    if meta.len() > MAX_BYTES as u64 {
+    let too_large = || {
+        CliError::new(
+            "too_large",
+            format!("--source accepts up to {} MiB", max >> 20),
+        )
+    };
+    if meta.len() > max as u64 {
         return Err(too_large());
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
     std::fs::File::open(path)
         .map_err(io)?
-        .take(MAX_BYTES as u64 + 1)
+        .take(max as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(io)?;
-    if bytes.len() > MAX_BYTES {
+    if bytes.len() > max {
         return Err(too_large());
     }
     if !looks_like_text(&bytes) || bytes.starts_with(b"%PDF-") {
         return Err(CliError::new("format", "expected a text source file"));
     }
-    let (text, encoding, bom) = decode_raw(&bytes)
-        .map_err(|_| CliError::new("format", "could not decode the source file without loss"))?;
-    Ok((scanner.source(&text), encoding.label(), bom))
+    Ok(bytes)
 }
 
 fn pdf(scanner: &mut Scanner<'_>, doc: &Doc) -> Result<ControlFlow<()>, CliError> {
@@ -144,7 +155,7 @@ fn pdf(scanner: &mut Scanner<'_>, doc: &Doc) -> Result<ControlFlow<()>, CliError
         .map_err(|e| CliError::new("engine", e))
 }
 
-fn address(location: &Location) -> (String, std::borrow::Cow<'static, str>) {
+pub(super) fn address(location: &Location) -> (String, std::borrow::Cow<'static, str>) {
     match location {
         Location::Source => ("/".into(), "source".into()),
         Location::Paragraph { ordinal, .. } => (format!("/body/p[{}]", ordinal + 1), "text".into()),
@@ -195,7 +206,7 @@ fn describe(hit: Hit) -> Value {
 }
 
 /// Each text result stays on one terminal line, even with multiline cells.
-fn write_preview(out: &mut String, text: &str) {
+pub(super) fn write_preview(out: &mut String, text: &str) {
     for c in text.chars() {
         match c {
             '\\' => out.push_str("\\\\"),

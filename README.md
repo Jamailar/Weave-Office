@@ -136,12 +136,14 @@ weave-office set quote.xlsx /Sheet1/B2 value=1280
 weave-office view quote.xlsx cells --json
 weave-office add contract.docx /body --type paragraph text="Both parties agree…"
 weave-office find contract.docx "both parties" --json
+weave-office diff quote.xlsx revised.xlsx --formulas --json
 weave-office view pitch.pptx outline
 weave-office export contract.docx contract.pdf
 weave-office help agent      # prints the full guide written for AI agents
 ```
 
-- Available commands include `create` `info` `view` `find` `get` `set` `add` `remove` `commands` `run` `batch` `export` `help`.
+- Available commands include `create` `info` `view` `find` `diff` `get` `set` `add` `remove` `commands` `run` `batch` `export` `help`.
+- Use `diff` to compare source lines or the text at matching Office paths. It reports formula changes separately with `--formulas`. Use `help diff` for limits and the fields included.
 - Use `find` to locate text by document path, line, column and UTF-8 byte range. Use `--formulas` for spreadsheet formulas or `--source` to search code and markup directly.
 - Use paths such as `/body/p[3]`, `/body/table[1]/row[2]/cell[3]`, `/Sheet1/A1:C10`, `/slide[2]/shape[1]` and `/page[4]`.
 - `--json` returns one envelope, `{"ok":…,"data"|"error":…}`; errors carry a code, a suggested fix and the closest matching commands.
