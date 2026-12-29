@@ -38,15 +38,28 @@ fn trim(mut a: Range<usize>, mut b: Range<usize>, left: &[&str], right: &[&str])
     Change { local: a, disk: b }
 }
 
-fn unique_indices<'a>(lines: &'a [&str], range: Range<usize>) -> HashMap<&'a str, Option<usize>> {
-    let mut indices = HashMap::new();
-    for index in range {
+// A usable anchor occurs exactly once on both sides. Store only lines of
+// the left document, then join each right line once. Repeated right matches
+// must clear the first result and never revive it on the third occurrence.
+fn unique_matches(left: &[&str], right: &[&str]) -> Vec<Option<usize>> {
+    let mut indices = HashMap::with_capacity(left.len().min(4096));
+    for (i, &line) in left.iter().enumerate() {
         indices
-            .entry(lines[index])
+            .entry(line)
             .and_modify(|slot| *slot = None)
-            .or_insert(Some(index));
+            .or_insert(Some(i));
     }
-    indices
+    let mut positions = vec![None; left.len()];
+    for (j, &line) in right.iter().enumerate() {
+        if let Some(slot) = indices.get_mut(line)
+            && let Some(i) = *slot
+            && positions[i].replace(j).is_some()
+        {
+            positions[i] = None;
+            *slot = None;
+        }
+    }
+    positions
 }
 
 #[derive(Clone, Copy)]
@@ -149,20 +162,14 @@ pub fn compare(local: &[&str], disk: &[&str]) -> Vec<Change> {
     if let Some(changes) = shortest(local, disk, &range) {
         return changes;
     }
-    let a = unique_indices(local, range.local.clone());
-    let b = unique_indices(disk, range.disk.clone());
+    let matched = unique_matches(&local[range.local.clone()], &disk[range.disk.clone()]);
     // Longest increasing subsequence of matching disk positions. Tails
     // stores the best last pair for each length. Reconstruct via links.
     let mut pairs: Vec<(usize, usize, Option<usize>)> = Vec::new();
     let mut tails: Vec<usize> = Vec::new();
-    for i in range.local.clone() {
-        let line = local[i];
-        if a[line].is_none() {
-            continue;
-        }
-        let Some(&Some(j)) = b.get(line) else {
-            continue;
-        };
+    for (i, offset) in range.local.clone().zip(matched) {
+        let Some(offset) = offset else { continue };
+        let j = range.disk.start + offset;
         let n = tails.partition_point(|&k| pairs[k].1 < j);
         let previous = n.checked_sub(1).map(|k| tails[k]);
         let index = pairs.len();
@@ -251,6 +258,20 @@ mod tests {
                     disk: 99_900..99_901
                 }
             ]
+        );
+    }
+
+    #[test]
+    fn anchors_are_unique_on_both_sides_even_if_a_line_occurs_three_times() {
+        let a = ["a", "b", "c", "a", "d", "e", "f", "g"];
+        let b = ["a", "b", "d", "f", "b", "b", "e", "d", "z"];
+        assert_eq!(
+            unique_matches(&a, &b),
+            [None, None, None, None, None, Some(6), Some(3), None]
+        );
+        assert_eq!(
+            unique_matches(&b, &a),
+            [None, None, None, Some(6), None, None, Some(5), None, None]
         );
     }
 
