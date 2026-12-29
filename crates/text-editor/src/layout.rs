@@ -121,6 +121,34 @@ impl Style {
 
 /// Lay out code: monospace, with syntax colors.
 pub fn code_job(text: &str, tokens: &[(Range<usize>, Token)], style: &Style) -> LayoutJob {
+    colored_job(text, tokens.iter().cloned(), style)
+}
+
+/// Format a slice of the source using tokens from the whole file. A string
+/// or comment may span both ends of the slice.
+pub(super) fn code_fragment(
+    text: &str,
+    offset: usize,
+    tokens: &[(Range<usize>, Token)],
+    style: &Style,
+) -> LayoutJob {
+    let first = tokens.partition_point(|(r, _)| r.end <= offset);
+    let clipped = tokens[first..]
+        .iter()
+        .take_while(|(r, _)| r.start < offset + text.len())
+        .map(|(r, token)| {
+            let start = r.start.saturating_sub(offset);
+            let end = r.end.saturating_sub(offset).min(text.len());
+            (start..end, *token)
+        });
+    colored_job(text, clipped, style)
+}
+
+fn colored_job(
+    text: &str,
+    tokens: impl Iterator<Item = (Range<usize>, Token)>,
+    style: &Style,
+) -> LayoutJob {
     let base = TextFormat {
         font_id: style.font(style.size, &style.mono),
         color: style.palette.text,
@@ -151,8 +179,8 @@ pub fn code_job(text: &str, tokens: &[(Range<usize>, Token)], style: &Style) -> 
             continue;
         }
         push(&mut job, at..range.start, style.palette.text);
-        push(&mut job, range.clone(), style.palette.token(*token));
         at = range.end;
+        push(&mut job, range, style.palette.token(token));
     }
     push(&mut job, at..text.len(), style.palette.text);
     if job.sections.is_empty() {

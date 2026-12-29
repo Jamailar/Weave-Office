@@ -3,14 +3,28 @@
 //! The editor can then keep fast redraws without reshaping all the other
 //! paragraphs on the first keystroke after a pause.
 
+mod window;
+
+use crate::layout::{self, Style};
+use crate::syntax::Token;
 use egui::epaint::text::TextDirection;
 use egui::text::{Galley, LayoutJob};
+use std::ops::Range;
 use std::sync::Arc;
+pub(super) use window::Viewport;
+use window::{Band, Geometry};
+
+pub(super) struct Code<'a> {
+    pub view: Viewport,
+    pub tokens: &'a [(Range<usize>, Token)],
+    pub style: &'a Style,
+}
 
 #[derive(Default)]
 pub(super) struct Paragraphs {
     measure: Option<Arc<Galley>>,
     rows: Vec<Arc<Galley>>,
+    band: Option<Band>,
 }
 
 impl Paragraphs {
@@ -29,31 +43,50 @@ impl Paragraphs {
         false
     }
 
-    pub fn layout(&mut self, ui: &egui::Ui, mut job: LayoutJob) -> Arc<Galley> {
+    pub fn covers(&self, view: Option<Viewport>) -> bool {
+        match (&self.band, view) {
+            (None, None) => true,
+            (Some(band), Some(view)) => band.covers(view),
+            _ => false,
+        }
+    }
+
+    pub fn layout(
+        &mut self,
+        ui: &egui::Ui,
+        mut job: LayoutJob,
+        code: Option<Code<'_>>,
+    ) -> Arc<Galley> {
+        self.band = code.as_ref().map(|c| Band::new(c.view));
         if !job.text.contains('\n') {
             self.rows.clear();
+            if let Some(code) = code {
+                job = layout::code_job(&job.text, code.tokens, code.style);
+            }
             return ui.fonts_mut(|fonts| fonts.layout_job(job));
         }
         // These jobs come from code_job and markdown_job. Match egui's
         // rounding so a fractional window width still hits the same cache.
         job.wrap.max_width = job.wrap.max_width.round();
-        let count = job.text.split_terminator('\n').count();
+        let count = memchr::memchr_iter(b'\n', job.text.as_bytes()).count()
+            + usize::from(!job.text.ends_with('\n'));
         let previous = std::mem::replace(&mut self.rows, Vec::with_capacity(count));
         let mut start = 0;
         let mut section = 0;
         let mut rtl = false;
+        let scale = ui.pixels_per_point();
         ui.fonts_mut(|fonts| {
+            let mut geometry = self
+                .band
+                .as_ref()
+                .map(|_| Geometry::new(fonts, job.sections[0].format.font_id.clone()));
             for (i, raw) in job.text.split_inclusive('\n').enumerate() {
                 // Galley::concat restores the newline between paragraphs.
                 // A final trailing newline belongs to the last paragraph.
                 let next = start + raw.len();
                 let end = next - usize::from(next < job.text.len());
                 let text = &job.text[start..end];
-                let mut paragraph = LayoutJob {
-                    text: text.to_owned(),
-                    wrap: job.wrap.clone(),
-                    ..Default::default()
-                };
+                let mut direction = TextDirection::default();
                 // Directionless lines (numbers, punctuation, blank lines)
                 // inherit the preceding strong paragraph direction.
                 if rtl || !text.is_ascii() {
@@ -61,28 +94,32 @@ impl Paragraphs {
                         unicode_bidi::Direction::Rtl => rtl = true,
                         unicode_bidi::Direction::Ltr => rtl = false,
                         unicode_bidi::Direction::Mixed if rtl => {
-                            paragraph.direction = TextDirection::RightToLeft
+                            direction = TextDirection::RightToLeft
                         }
                         _ => {}
                     }
                 }
-                while section < job.sections.len()
-                    && job.sections[section].byte_range.end.0 <= start
+                if !rtl
+                    && i != 0
+                    && next < job.text.len()
+                    && let Some(geom) = &mut geometry
+                    && let Some(band) = &mut self.band
+                    && let Some(row) =
+                        geom.template(fonts, band, text, start..next, job.wrap.max_width)
                 {
-                    section += 1;
+                    geom.advance(&row, scale);
+                    self.rows.push(row);
+                    start = next;
+                    continue;
                 }
-                for span in job.sections[section..]
-                    .iter()
-                    .take_while(|s| s.byte_range.start.0 <= end)
-                {
-                    let mut part = span.clone();
-                    part.byte_range = span.byte_range.start.0.saturating_sub(start).into()
-                        ..(span.byte_range.end.0.min(end) - start).into();
-                    if span.byte_range.start.0 < start {
-                        part.leading_space = 0.0;
-                    }
-                    paragraph.sections.push(part);
-                }
+                let mut paragraph = if let Some(code) = &code {
+                    let mut fragment = layout::code_fragment(text, start, code.tokens, code.style);
+                    fragment.wrap = job.wrap.clone();
+                    fragment
+                } else {
+                    styled_fragment(&job, start..end, &mut section)
+                };
+                paragraph.direction = direction;
                 // Look from both ends so inserting or removing a line does
                 // not invalidate all the paragraphs below the edit.
                 let cached = previous.get(i).filter(|g| *g.job == paragraph).or_else(|| {
@@ -92,11 +129,13 @@ impl Paragraphs {
                         .and_then(|j| previous.get(j))
                         .filter(|g| *g.job == paragraph)
                 });
-                self.rows.push(
-                    cached
-                        .cloned()
-                        .unwrap_or_else(|| fonts.layout_job(paragraph)),
-                );
+                let row = cached
+                    .cloned()
+                    .unwrap_or_else(|| fonts.layout_job(paragraph));
+                if let Some(geom) = &mut geometry {
+                    geom.advance(&row, scale);
+                }
+                self.rows.push(row);
                 start = next;
             }
         });
@@ -108,15 +147,43 @@ impl Paragraphs {
     }
 }
 
+/// Clip the precomputed styles, retaining a cursor across paragraphs.
+fn styled_fragment(job: &LayoutJob, bytes: Range<usize>, section: &mut usize) -> LayoutJob {
+    let Range { start, end } = bytes;
+    let mut paragraph = LayoutJob {
+        text: job.text[start..end].to_owned(),
+        wrap: job.wrap.clone(),
+        ..Default::default()
+    };
+    while *section < job.sections.len() && job.sections[*section].byte_range.end.0 <= start {
+        *section += 1;
+    }
+    for span in job.sections[*section..]
+        .iter()
+        .take_while(|s| s.byte_range.start.0 <= end)
+    {
+        let mut part = span.clone();
+        part.byte_range = span.byte_range.start.0.saturating_sub(start).into()
+            ..(span.byte_range.end.0.min(end) - start).into();
+        if span.byte_range.start.0 < start {
+            part.leading_space = 0.0;
+        }
+        paragraph.sections.push(part);
+    }
+    paragraph
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::layout::{self, Palette, Reveal, Style};
     use egui::{Color32, FontFamily, text::CCursor};
 
+    mod windowed;
+
     fn compare(ui: &egui::Ui, cache: &mut Paragraphs, job: LayoutJob) {
         let expected = ui.fonts_mut(|f| f.layout_job(job.clone()));
-        let actual = cache.layout(ui, job);
+        let actual = cache.layout(ui, job, None);
         assert_eq!(actual.job, expected.job);
         assert_eq!(actual.rect, expected.rect);
         assert_eq!(actual.rows.len(), expected.rows.len());

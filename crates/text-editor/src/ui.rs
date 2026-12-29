@@ -6,6 +6,7 @@ mod input;
 use crate::edit::{self, Selection};
 use crate::layout::{self, BOLD_FAMILY, MONO_FAMILY, Palette, Reveal, Style};
 use crate::markdown::{self, Decoration, Parsed};
+use crate::paragraphs::{Code, Viewport};
 use crate::syntax::{self, Language, Token};
 use crate::{Kind, TextApp, View};
 use egui::text::{CCursor, Galley};
@@ -20,6 +21,15 @@ use std::sync::Arc;
 /// Above this size, code is shown without syntax colors so typing stays fluid.
 pub const HIGHLIGHT_LIMIT: usize = 2 << 20;
 
+/// Small files fit comfortably in the paragraph cache. Avoid rebuilding
+/// their layout during scrolling.
+const WINDOWED_LAYOUT: usize = 96 << 10;
+
+struct Target<'a> {
+    measure: &'a Arc<Galley>,
+    viewport: Option<Viewport>,
+}
+
 /// What the layouter derived from the text, kept until the text changes.
 #[derive(Default)]
 pub struct Cache {
@@ -29,7 +39,24 @@ pub struct Cache {
     parsed: Option<Parsed>,
     layout: Option<Layout>,
     paragraphs: crate::paragraphs::Paragraphs,
+    anchor: Option<ScrollAnchor>,
     composing: bool,
+}
+
+/// Reflow changes the pixel height of the text above the viewport. Follow
+/// the character being edited, or the top row if the user scrolled away.
+#[derive(Clone, Copy)]
+struct ScrollAnchor {
+    character: usize,
+    offset: f32,
+    metrics: TextMetrics,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct TextMetrics {
+    width: f32,
+    size: f32,
+    scale: f32,
 }
 
 /// A galley and its cell geometry must share the same source, view,
@@ -62,6 +89,44 @@ impl Layout {
             .saturating_sub(1);
         self.galley.rows.get(row).map_or(0.0, |row| row.min_y())
     }
+
+    fn preserve_position(
+        &self,
+        ui: &Ui,
+        origin: f32,
+        caret: usize,
+        metrics: TextMetrics,
+        previous: Option<ScrollAnchor>,
+    ) -> Option<ScrollAnchor> {
+        let clip = ui.clip_rect();
+        if !clip.is_positive() || self.galley.rows.is_empty() {
+            return None;
+        }
+        let top = clip.top() - origin;
+        if let Some(old) = previous {
+            let offset = old
+                .offset
+                .min((clip.height() - 2.0 * metrics.size).max(0.0));
+            let shift = offset - (self.row_top(old.character) - top);
+            if shift.abs() > 0.5 {
+                ui.scroll_with_delta(vec2(0.0, shift));
+                ui.ctx()
+                    .request_discard("keep the same text in view after wrapping");
+            }
+        }
+        let caret_y = self.row_top(caret);
+        let character = if caret_y >= top && caret_y < top + clip.height() {
+            caret
+        } else {
+            let row = self.galley.rows.partition_point(|r| r.min_y() < top);
+            *self.row_starts.get(row)?
+        };
+        Some(ScrollAnchor {
+            character,
+            offset: self.row_top(character) - top,
+            metrics,
+        })
+    }
 }
 
 impl Cache {
@@ -79,6 +144,7 @@ impl Cache {
         }
         self.kind = Some(kind);
         self.layout = None;
+        self.anchor = None;
         self.language = language.name;
         self.tokens.clear();
         self.parsed = None;
@@ -95,6 +161,7 @@ impl Cache {
 
     pub(super) fn release_layout(&mut self) {
         self.layout = None;
+        self.anchor = None;
         self.paragraphs = Default::default();
     }
 
@@ -105,9 +172,10 @@ impl Cache {
         style: Style,
         view: View,
         revealed: &[Range<usize>],
-        measure: &Arc<Galley>,
+        target: Target<'_>,
     ) -> Arc<Galley> {
-        if self.paragraphs.check_fonts(measure)
+        if self.paragraphs.check_fonts(target.measure)
+            && self.paragraphs.covers(target.viewport)
             && let Some(layout) = &self.layout
             && layout.style == style
             && layout.view == view
@@ -116,6 +184,7 @@ impl Cache {
             return Arc::clone(&layout.galley);
         }
         let mut tables = Vec::new();
+        let mut code = None;
         let job = if let Some(parsed) = &self.parsed {
             let reveal = match view {
                 View::Source => Reveal::All,
@@ -125,10 +194,19 @@ impl Cache {
             let mut job = layout::markdown_job(text, parsed, reveal, &style);
             tables = crate::tables::prepare(ui, &mut job, parsed, reveal, &style);
             job
+        } else if let Some(view) = target.viewport {
+            code = Some(Code {
+                view,
+                tokens: &self.tokens,
+                style: &style,
+            });
+            // Preserve the full source for TextEdit. Apply syntax colors
+            // while building each paragraph that actually needs glyphs.
+            layout::code_job(text, &[], &style)
         } else {
             layout::code_job(text, &self.tokens, &style)
         };
-        let galley = self.paragraphs.layout(ui, job);
+        let galley = self.paragraphs.layout(ui, job, code);
         let mut offset = 0;
         let row_starts = galley
             .rows
@@ -1347,8 +1425,17 @@ fn editor(app: &mut TextApp, ui: &mut Ui, passes: input::Passes) {
     let view = app.view;
     let kind = app.kind;
     let language = app.language;
+    let metrics = TextMetrics {
+        width: style.wrap_width.round(),
+        size,
+        scale: ui.pixels_per_point(),
+    };
+    let reflow = app.cache.anchor.is_some_and(|a| a.metrics != metrics);
     let scroll = egui::ScrollArea::new([!wrap, true])
         .id_salt(app.id.with("scroll"))
+        // An animated scroll target can be canceled by a pending wheel
+        // event before the new offset is applied.
+        .animated(!reflow)
         .auto_shrink(false);
     // A newly opened document starts with the caret at the top.
     if egui::TextEdit::load_state(&ctx, text_id).is_none() {
@@ -1375,7 +1462,16 @@ fn editor(app: &mut TextApp, ui: &mut Ui, passes: input::Passes) {
             .horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(gutter + side);
+                // Input batches can run intermediate TextEdits in a clipped
+                // child Ui. Use the actual viewport for every pass.
+                let viewport =
+                    if !markdown && app.text.len() >= WINDOWED_LAYOUT && app.lines().len() > 512 {
+                        Viewport::new(ui, text_id)
+                    } else {
+                        None
+                    };
                 let show_edit = |app: &mut TextApp, ui: &mut Ui| {
+                    let viewport = viewport.map(|v| v.at_caret(app.selection().head));
                     let cache = &mut app.cache;
                     let reveal_lines = &reveal_lines;
                     let mut layouter =
@@ -1384,7 +1480,17 @@ fn editor(app: &mut TextApp, ui: &mut Ui, passes: input::Passes) {
                             cache.update(text, kind, language);
                             let mut style = style.clone();
                             style.wrap_width = if wrap { wrap_width } else { f32::INFINITY };
-                            cache.layout(ui, text, style, view, reveal_lines, &measure)
+                            cache.layout(
+                                ui,
+                                text,
+                                style,
+                                view,
+                                reveal_lines,
+                                Target {
+                                    measure: &measure,
+                                    viewport,
+                                },
+                            )
                         };
                     let mut buffer = crate::history::Buffer {
                         text: &mut app.text,
@@ -1747,6 +1853,13 @@ fn editor(app: &mut TextApp, ui: &mut Ui, passes: input::Passes) {
                 app.typewriter_at = Some(key);
             }
         }
+        if !markdown {
+            let previous = cache
+                .anchor
+                .filter(|_| reflow && scroll_to.is_none() && !output.response.changed());
+            let caret = app.lines().char_at(&app.text, app.selection().head);
+            app.cache.anchor = layout.preserve_position(ui, origin.y, caret, metrics, previous);
+        }
     });
     if let Some(marker) = clicked_task {
         let selection = app.selection();
@@ -1900,6 +2013,7 @@ mod tests {
     }
 
     mod coalesced_input;
+    mod windowed;
 
     #[test]
     fn decorations_near_the_viewport_match_a_full_scan_including_nested_markers() {
