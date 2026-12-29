@@ -59,6 +59,7 @@ fn draw_toolbar(
         };
         item(ui, "新建", key("⌘N", "Ctrl+N"), "file.new", true);
         item(ui, "打开", key("⌘O", "Ctrl+O"), "file.open", true);
+        item(ui, "最近文件", "", "file.show_recent", true);
         item(
             ui,
             "重新打开关闭的标签",
@@ -148,7 +149,7 @@ fn menu_item(
     let icon = match command {
         "file.new" => Icon::New,
         "file.open" => Icon::OpenFolder,
-        "file.reopen_closed" => Icon::Recent,
+        "file.reopen_closed" | "file.show_recent" => Icon::Recent,
         "file.save" => Icon::Save,
         "file.save_as" => Icon::SaveAs,
         "file.exportPdf" => Icon::ExportPdf,

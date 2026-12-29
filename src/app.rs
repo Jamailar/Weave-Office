@@ -1,5 +1,6 @@
 mod close;
 mod closed_tabs;
+mod recent;
 mod restore;
 mod save;
 mod shortcuts;
@@ -65,6 +66,9 @@ struct PendingFileDialog {
 #[serde(default)]
 struct Settings {
     recent: Vec<PathBuf>,
+    pinned: Vec<PathBuf>,
+    remember_recent: bool,
+    history_revision: u64,
     scale: f32,
     theme: String,
     language: UiLanguage,
@@ -88,6 +92,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             recent: Vec::new(),
+            pinned: Vec::new(),
+            remember_recent: true,
+            history_revision: 0,
             scale: 1.0,
             theme: "light".into(),
             language: UiLanguage::default(),
@@ -127,6 +134,7 @@ pub struct WeaveApp {
     file_dialogs: VecDeque<PendingFileDialog>,
     allow_exit: bool,
     settings: Settings,
+    profile: Option<recent::Profile>,
     ui_font: Option<crate::ui_fonts::UiFonts>,
     /// One font set for all open editors; see [`crate::font_set`].
     fonts: crate::font_set::FontSet,
@@ -195,7 +203,7 @@ impl WeaveApp {
             .is_some_and(|document| document.editor.blocks_host_navigation())
     }
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
-        let settings = storage::current().load();
+        let (profile, settings) = recent::Profile::open(storage::current());
         language::set_current(settings.language);
         // One scan of the installed fonts serves every editor's font lists and lookups.
         weave_system_fonts::start_scan();
@@ -235,6 +243,7 @@ impl WeaveApp {
             file_dialogs: VecDeque::new(),
             allow_exit: false,
             settings,
+            profile: Some(profile),
             ui_font,
             fonts,
             tab_scroll: 0.0,
@@ -374,12 +383,6 @@ impl WeaveApp {
         self.reveal_tab = next;
         ctx.request_repaint();
         Ok(())
-    }
-    fn remember(&mut self, path: PathBuf) {
-        self.closed_tabs.forget(&path);
-        self.settings.recent.retain(|p| p != &path);
-        self.settings.recent.insert(0, path);
-        self.settings.recent.truncate(16);
     }
     fn file_directory(&self) -> Option<PathBuf> {
         self.settings
@@ -865,6 +868,7 @@ impl WeaveApp {
                 }
                 HostRequest::Open { path: None } => self.actions.push_back(Action::OpenDialog),
                 HostRequest::ReopenClosed => self.actions.push_back(Action::ReopenClosed),
+                HostRequest::ShowRecent => self.start_recent_search(ctx),
                 HostRequest::Save { path, save_as } => {
                     if let Some(tab) = current {
                         self.actions.push_back(match path {
@@ -1427,8 +1431,8 @@ impl WeaveApp {
                         if new_file.clicked() {
                             self.new_picker = !self.new_picker;
                         }
+                        self.tab_search_button(ui);
                         ui.add_enabled_ui(!self.host.workspace.tabs().is_empty(), |ui| {
-                            self.tab_search_button(ui);
                             ui.menu_button(tr("分屏"), |ui| {
                                 let mac = ui.ctx().os().is_mac();
                                 if ui
@@ -1550,67 +1554,7 @@ impl WeaveApp {
                                 }
                             });
                             ui.add_space(36.0);
-                            ui.label(RichText::new(tr("最近文件")).size(16.0).strong());
-                            ui.add_space(12.0);
-                            if self.settings.recent.is_empty() {
-                                ui.label(
-                                    RichText::new(tr("打开或新建文件，开始办公"))
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                            }
-                            for path in self.settings.recent.clone() {
-                                let name = path
-                                    .file_name()
-                                    .map(|s| s.to_string_lossy())
-                                    .unwrap_or_default();
-                                let (rect, response) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), 52.0),
-                                    egui::Sense::click(),
-                                );
-                                response.widget_info(|| {
-                                    egui::WidgetInfo::labeled(
-                                        egui::Role::Button,
-                                        true,
-                                        name.as_ref(),
-                                    )
-                                });
-                                if response.hovered() {
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        3,
-                                        ui.visuals().widgets.hovered.weak_bg_fill,
-                                    );
-                                }
-                                if let Some(kind) = DocumentKind::from_path(&path) {
-                                    crate::icons::document(
-                                        ui.painter(),
-                                        egui::Rect::from_center_size(
-                                            egui::pos2(rect.left() + 18.0, rect.center().y),
-                                            egui::vec2(30.0, 30.0),
-                                        ),
-                                        kind,
-                                    );
-                                }
-                                ui.painter().text(
-                                    egui::pos2(rect.left() + 44.0, rect.top() + 15.0),
-                                    egui::Align2::LEFT_CENTER,
-                                    name,
-                                    egui::FontId::proportional(13.0),
-                                    ui.visuals().text_color(),
-                                );
-                                ui.painter().text(
-                                    egui::pos2(rect.left() + 44.0, rect.top() + 35.0),
-                                    egui::Align2::LEFT_CENTER,
-                                    path.parent()
-                                        .map(|p| p.display().to_string())
-                                        .unwrap_or_default(),
-                                    egui::FontId::proportional(11.0),
-                                    ui.visuals().weak_text_color(),
-                                );
-                                if response.on_hover_text(path.display().to_string()).clicked() {
-                                    self.actions.push_back(Action::Open(path));
-                                }
-                            }
+                            self.home_history(ui);
                         });
                     });
                 });
@@ -1714,6 +1658,8 @@ impl WeaveApp {
                             {
                                 ctx.set_zoom_factor(self.settings.scale);
                             }
+                            ui.separator();
+                            self.history_preferences(ui);
                         }
                         SettingsPane::Language => {
                             ui.horizontal(|ui| {
@@ -2043,7 +1989,9 @@ impl eframe::App for WeaveApp {
         }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Err(error) = self.settings.save(&storage::current().settings) {
+        if let Some(profile) = &mut self.profile
+            && let Err(error) = profile.update(&mut self.settings, None)
+        {
             eprintln!("cannot save settings: {error}");
         }
     }
@@ -3816,6 +3764,7 @@ mod tests {
             file_dialogs: VecDeque::new(),
             allow_exit: false,
             settings: Settings::default(),
+            profile: None,
             ui_font: None,
             fonts: crate::font_set::FontSet::new(egui::FontDefinitions::default()),
             tab_scroll: 0.0,

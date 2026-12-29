@@ -42,6 +42,7 @@ pub enum HostRequest {
         path: Option<PathBuf>,
     },
     ReopenClosed,
+    ShowRecent,
     Save {
         path: Option<PathBuf>,
         save_as: bool,
@@ -126,6 +127,7 @@ fn classify_known(id: &str, params: &Value) -> Option<HostRequest> {
         "file.reopen_closed" if params.is_null() || params.as_object()?.is_empty() => {
             R::ReopenClosed
         }
+        "file.show_recent" if params.is_null() || params.as_object()?.is_empty() => R::ShowRecent,
         "file.save" | "file.saveAs" | "file.save_as" | "app.saveAsDialog" => {
             if ["password", "format", "data"]
                 .iter()

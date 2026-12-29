@@ -1,6 +1,7 @@
-//! Search the open tabs, including unsaved ones. Take the display names once,
-//! on opening. Never rescan directories or open a path to select a result.
+//! Search open tabs (including unsaved documents) and local file history.
+//! Filter in memory. Only opening an explicit recent result can read a file.
 
+use super::recent::Change;
 use super::*;
 use crate::icons::{self, Icon};
 use egui::{Align2, FontId, Modifiers, Sense, vec2};
@@ -8,6 +9,8 @@ use egui::{Align2, FontId, Modifiers, Sense, vec2};
 const ROW: f32 = 45.0;
 
 pub(super) struct Search {
+    scope: Scope,
+    history_off: bool,
     entries: Vec<Entry>,
     rows: Vec<usize>,
     query: String,
@@ -17,10 +20,23 @@ pub(super) struct Search {
     previous_focus: Option<egui::Id>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    Tabs,
+    Recent,
+}
+
+#[derive(Debug, Hash)]
+enum Target {
+    Tab(TabId),
+    File(PathBuf),
+}
+
 struct Entry {
-    id: TabId,
+    target: Target,
     kind: DocumentKind,
     dirty: bool,
+    pinned: bool,
     title: String,
     location: String,
     name_folded: String,
@@ -29,10 +45,50 @@ struct Entry {
 
 impl WeaveApp {
     pub(super) fn start_tab_search(&mut self, ctx: &egui::Context) {
-        if !self.blocking_dialog_open() && !self.host.workspace.tabs().is_empty() {
+        if self.host.workspace.tabs().is_empty() {
+            self.start_recent_search(ctx);
+        } else {
+            self.search_files(ctx, Scope::Tabs);
+        }
+    }
+
+    pub(super) fn start_recent_search(&mut self, ctx: &egui::Context) {
+        self.search_files(ctx, Scope::Recent);
+    }
+
+    fn search_files(&mut self, ctx: &egui::Context, scope: Scope) {
+        if !self.blocking_dialog_open() && !self.editor_blocks_host_navigation() {
             self.new_picker = false;
-            self.tab_search = Some(Search::new(&self.host, ctx.memory(|m| m.focused())));
+            let mut search = Search::new(&self.host, ctx.memory(|m| m.focused()));
+            search.load_recent(&self.settings);
+            search.switch(scope);
+            self.tab_search = Some(search);
             ctx.request_repaint();
+        }
+    }
+
+    pub(super) fn home_history(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new(tr("最近文件")).size(16.0).strong());
+        ui.add_space(10.0);
+        let mut choice = Choice::Pending;
+        if self.settings.history().next().is_none() {
+            ui.weak(if self.settings.remember_recent {
+                tr("打开或新建文件，开始办公")
+            } else {
+                tr("未记录最近文件")
+            });
+        }
+        for (path, pinned) in self.settings.history() {
+            let row = Entry::file(path, pinned);
+            let picked = row.button(ui, false);
+            if picked != Choice::Pending {
+                choice = picked;
+            }
+        }
+        match choice {
+            Choice::File(path) => self.actions.push_back(Action::Open(path)),
+            Choice::Edit(change) => self.change_history(change),
+            _ => {}
         }
     }
 
@@ -61,6 +117,16 @@ impl WeaveApp {
             Choice::Open(id) if self.host.workspace.tab(id).is_some() => {
                 self.actions.push_front(Action::Activate(id));
             }
+            Choice::File(path) => self.actions.push_front(Action::Open(path)),
+            Choice::Edit(change) => {
+                self.change_history(change);
+                if self.error.is_none() {
+                    search.load_recent(&self.settings);
+                    self.tab_search = Some(search);
+                    ctx.request_repaint();
+                    return true;
+                }
+            }
             Choice::Pending => {
                 self.tab_search = Some(search);
                 return true;
@@ -76,6 +142,8 @@ impl WeaveApp {
 #[derive(Debug, PartialEq)]
 enum Choice {
     Open(TabId),
+    File(PathBuf),
+    Edit(Change),
     Pending,
     Cancel,
 }
@@ -95,9 +163,10 @@ impl Search {
                     .map(tabs::display_path)
                     .unwrap_or_else(|| kind_name(t.kind).to_owned());
                 Entry {
-                    id: t.id,
+                    target: Target::Tab(t.id),
                     kind: t.kind,
                     dirty: t.is_dirty(),
+                    pinned: false,
                     title: t.title.clone(),
                     name_folded: t.title.to_lowercase(),
                     path_folded: location.to_lowercase(),
@@ -107,9 +176,11 @@ impl Search {
             .collect();
         let highlighted = entries
             .iter()
-            .position(|e| Some(e.id) == workspace.active())
+            .position(|e| matches!(e.target,Target::Tab(id) if Some(id)==workspace.active()))
             .unwrap_or(0);
         Self {
+            scope: Scope::Tabs,
+            history_off: false,
             rows: (0..entries.len()).collect(),
             entries,
             query: String::new(),
@@ -117,6 +188,29 @@ impl Search {
             reveal: true,
             composing: false,
             previous_focus,
+        }
+    }
+
+    fn load_recent(&mut self, settings: &Settings) {
+        self.entries
+            .retain(|entry| matches!(entry.target, Target::Tab(_)));
+        self.entries.extend(
+            settings
+                .history()
+                .map(|(path, pinned)| Entry::file(path, pinned)),
+        );
+        self.history_off = !settings.remember_recent;
+        if self.scope == Scope::Recent {
+            let old = self.highlighted;
+            self.filter();
+            self.highlighted = old.min(self.rows.len().saturating_sub(1));
+        }
+    }
+
+    fn switch(&mut self, scope: Scope) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.filter();
         }
     }
 
@@ -135,6 +229,9 @@ impl Search {
         let words: Vec<_> = folded.split_whitespace().collect();
         self.rows.clear();
         for (i, entry) in self.entries.iter().enumerate() {
+            if self.scope != entry.scope() {
+                continue;
+            }
             if words
                 .iter()
                 .all(|word| entry.name_folded.contains(word) || entry.path_folded.contains(word))
@@ -166,6 +263,14 @@ impl Search {
         if ime {
             return (false, false, false, false);
         }
+        if input.consume_key(Modifiers::NONE, Key::Tab)
+            || input.consume_key(Modifiers::SHIFT, Key::Tab)
+        {
+            self.switch(match self.scope {
+                Scope::Tabs => Scope::Recent,
+                Scope::Recent => Scope::Tabs,
+            });
+        }
         (
             input.consume_key(Modifiers::NONE, Key::ArrowUp),
             input.consume_key(Modifiers::NONE, Key::ArrowDown),
@@ -185,9 +290,18 @@ impl Search {
                 ui.visuals().weak_text_color(),
             );
             let width = (ui.available_width() - 38.0).max(1.0);
+            // This modal owns typing even after a scope click or a navigation
+            // key. Establish focus before the field consumes this pass's text.
+            let id = ui.scope_id().with("file-search-input");
+            ui.memory_mut(|memory| memory.request_focus(id));
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text(tr("搜索已打开的文件名或目录…"))
+                    .id(id)
+                    .lock_focus(true)
+                    .hint_text(match self.scope {
+                        Scope::Tabs => tr("搜索已打开的文件名或目录…"),
+                        Scope::Recent => tr("搜索最近的文件名或目录…"),
+                    })
                     .font(FontId::proportional(15.0))
                     .frame(egui::Frame::NONE)
                     .margin(vec2(2.0, 7.0))
@@ -215,7 +329,7 @@ impl Search {
             return Choice::Cancel;
         }
         let width = (ctx.content_rect().width() - 40.0).clamp(1.0, 560.0);
-        let max_height = (ctx.content_rect().height() - 170.0).clamp(ROW, ROW * 8.0);
+        let max_height = (ctx.content_rect().height() - 204.0).clamp(ROW, ROW * 8.0);
         let mut choice = Choice::Pending;
         let modal = egui::Modal::new(id)
             .area(
@@ -231,10 +345,30 @@ impl Search {
             )
             .show(ctx, |ui| {
                 ui.set_width(width);
+                ui.horizontal(|ui| {
+                    for (scope, label) in [
+                        (Scope::Tabs, tr("已打开的标签")),
+                        (Scope::Recent, tr("最近文件")),
+                    ] {
+                        if ui
+                            .selectable_label(self.scope == scope, label)
+                            .on_hover_text("Tab")
+                            .clicked()
+                        {
+                            self.switch(scope);
+                        }
+                    }
+                });
                 self.field(ui);
                 let count = self.rows.len();
                 if count == 0 {
-                    ui.label(RichText::new(tr("没有匹配的标签")).weak());
+                    ui.weak(match self.scope {
+                        Scope::Tabs => tr("没有匹配的标签"),
+                        Scope::Recent if self.history_off && self.query.is_empty() => {
+                            tr("未记录最近文件")
+                        }
+                        Scope::Recent => tr("没有匹配的文件"),
+                    });
                     return;
                 }
                 if up || down {
@@ -242,7 +376,7 @@ impl Search {
                     self.reveal = true;
                 }
                 if enter {
-                    choice = Choice::Open(self.entries[self.rows[self.highlighted]].id);
+                    choice = self.entries[self.rows[self.highlighted]].open();
                 }
                 let mut list = egui::ScrollArea::vertical()
                     .max_height(max_height)
@@ -257,17 +391,21 @@ impl Search {
                 list.show_rows(ui, ROW, count, |ui, visible| {
                     for row in visible {
                         let entry = &self.entries[self.rows[row]];
-                        if entry.button(ui, row == self.highlighted) {
-                            choice = Choice::Open(entry.id);
+                        let picked = entry.button(ui, row == self.highlighted);
+                        if picked != Choice::Pending {
+                            choice = picked;
                         }
                     }
                 });
                 ui.add_space(5.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(tr("↑ ↓ 选择    Enter 切换    Esc 取消"))
-                            .small()
-                            .weak(),
+                        RichText::new(match self.scope {
+                            Scope::Tabs => tr("↑ ↓ 选择    Enter 切换    Esc 取消"),
+                            Scope::Recent => tr("↑ ↓ 选择    Enter 打开    Esc 取消"),
+                        })
+                        .small()
+                        .weak(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
@@ -287,9 +425,89 @@ impl Search {
 }
 
 impl Entry {
-    fn button(&self, ui: &mut egui::Ui, selected: bool) -> bool {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-        let response = ui.interact(rect, ui.scope_id().with(self.id), Sense::click());
+    fn file(path: &Path, pinned: bool) -> Self {
+        let title = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let location = path.parent().map(tabs::display_path).unwrap_or_default();
+        Self {
+            target: Target::File(path.to_owned()),
+            kind: DocumentKind::from_path(path).unwrap_or(DocumentKind::PlainText),
+            pinned,
+            dirty: false,
+            name_folded: title.to_lowercase(),
+            path_folded: location.to_lowercase(),
+            title,
+            location,
+        }
+    }
+
+    fn scope(&self) -> Scope {
+        match self.target {
+            Target::File(_) => Scope::Recent,
+            Target::Tab(_) => Scope::Tabs,
+        }
+    }
+
+    fn open(&self) -> Choice {
+        match &self.target {
+            Target::Tab(id) => Choice::Open(*id),
+            Target::File(path) => Choice::File(path.clone()),
+        }
+    }
+
+    fn button(&self, ui: &mut egui::Ui, selected: bool) -> Choice {
+        let (mut rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+        let id = ui.scope_id().with(&self.target);
+        if let Target::File(path) = &self.target {
+            let right = rect.right_center();
+            rect.max.x = (rect.right() - 68.0).max(rect.left());
+            let control = |offset, icon: Icon, text: &str, on: bool| {
+                let bounds =
+                    egui::Rect::from_center_size(right - vec2(offset, 0.0), vec2(30.0, 30.0));
+                let response = ui.interact(bounds, id.with(icon as u8), Sense::click());
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        ui.is_enabled(),
+                        format!("{text}  {}", self.title),
+                    )
+                });
+                let colors = ui.visuals();
+                let hovered = response.hovered() || response.has_focus();
+                let ink = if on {
+                    ui.painter()
+                        .rect_filled(bounds, 5, colors.selection.bg_fill);
+                    colors.selection.stroke.color
+                } else if hovered {
+                    ui.painter()
+                        .rect_filled(bounds, 5, colors.widgets.hovered.weak_bg_fill);
+                    colors.widgets.hovered.fg_stroke.color
+                } else {
+                    colors.weak_text_color()
+                };
+                icons::paint(ui.painter(), bounds.shrink(6.0), icon, ink);
+                response.on_hover_text(text).clicked()
+            };
+            let pin = if self.pinned {
+                tr("取消固定")
+            } else {
+                tr("固定到列表顶部")
+            };
+            if control(50.0, Icon::Pin, pin, self.pinned) {
+                return Choice::Edit(if self.pinned {
+                    Change::Unpin(path.clone())
+                } else {
+                    Change::Pin(path.clone())
+                });
+            }
+            if control(16.0, Icon::Close, tr("从列表移除"), false) {
+                return Choice::Edit(Change::Remove(path.clone()));
+            }
+        }
+        let response = ui.interact(rect, id, Sense::click());
         let label = if self.dirty {
             format!("• {}", self.title)
         } else {
@@ -304,7 +522,7 @@ impl Entry {
             )
         });
         let visuals = ui.visuals();
-        if selected || response.hovered() {
+        if selected || response.hovered() || response.has_focus() {
             let fill = if selected {
                 visuals.selection.bg_fill
             } else {
@@ -312,15 +530,19 @@ impl Entry {
             };
             ui.painter().rect_filled(rect.shrink(1.0), 5, fill);
         }
-        if tabs::document_caption(ui, rect, self.kind, &label, &self.location, selected) {
-            response
-                .on_hover_ui(|ui| {
+        let response =
+            if tabs::document_caption(ui, rect, self.kind, &label, &self.location, selected) {
+                response.on_hover_ui(|ui| {
                     ui.label(&self.title);
                     ui.weak(&self.location);
                 })
-                .clicked()
+            } else {
+                response
+            };
+        if response.clicked() {
+            self.open()
         } else {
-            response.clicked()
+            Choice::Pending
         }
     }
 }
@@ -473,5 +695,59 @@ mod tests {
             show(&mut search, &ctx, vec![press(Key::Enter)]),
             Choice::Open(host.workspace.tabs()[0].id)
         );
+    }
+
+    #[test]
+    fn recent_search_preserves_the_query_and_opens_only_the_chosen_path() {
+        let host = names();
+        let ctx = egui::Context::default();
+        let settings = Settings {
+            recent: vec![
+                "north/收支.csv".into(),
+                "south/收支.csv".into(),
+                "memo.md".into(),
+            ],
+            pinned: vec!["south/收支.csv".into()],
+            ..Default::default()
+        };
+        let mut search = Search::new(&host, None);
+        search.load_recent(&settings);
+        show(&mut search, &ctx, vec![]);
+        show(&mut search, &ctx, vec![egui::Event::Text("收支".into())]);
+        assert_eq!(search.rows, [0, 1]);
+        show(&mut search, &ctx, vec![press(Key::Tab)]);
+        assert_eq!(search.scope, Scope::Recent);
+        assert_eq!(search.query, "收支");
+        assert_eq!(search.rows.len(), 2);
+        assert!(search.entries[search.rows[0]].pinned);
+        assert_eq!(
+            show(&mut search, &ctx, vec![press(Key::Enter)]),
+            Choice::File("south/收支.csv".into())
+        );
+        show(&mut search, &ctx, vec![egui::Event::Text(" north".into())]);
+        assert_eq!(search.rows.len(), 1);
+        assert_eq!(
+            show(&mut search, &ctx, vec![press(Key::Enter)]),
+            Choice::File("north/收支.csv".into())
+        );
+    }
+
+    #[test]
+    fn search_from_the_start_page_uses_recent_files_and_respects_modals() {
+        let mut app = crate::app::tests::test_app(Host::default());
+        let ctx = egui::Context::default();
+        app.remember("one.txt".into());
+        app.start_tab_search(&ctx);
+        let search = app.tab_search.take().unwrap();
+        assert_eq!(search.scope, Scope::Recent);
+        assert_eq!(search.rows.len(), 1);
+        assert!(app.host.documents.is_empty());
+        app.preferences = true;
+        app.start_recent_search(&ctx);
+        assert!(app.tab_search.is_none());
+        assert!(matches!(
+            commands::classify("file.show_recent", &json!({"index":0})),
+            HostRequest::Unsupported { .. }
+        ));
     }
 }

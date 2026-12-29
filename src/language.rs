@@ -129,6 +129,23 @@ pub fn tr(text: &str) -> &str {
         "关闭标签" => "Close Tab",
         "新建文件" => "New File",
         "最近文件" => "Recent Files",
+        "已打开的标签" => "Open Tabs",
+        "固定到列表顶部" => "Pin to top",
+        "取消固定" => "Unpin",
+        "从列表移除" => "Remove from list",
+        "已固定 16 个文件，请先取消固定一个。" => {
+            "Unpin one of the 16 pinned files first."
+        }
+        "未能更新最近文件设置。" => "Could not update recent files.",
+        "记录最近文件和已关闭的标签" => "Remember recent files and closed tabs",
+        "清除记录" => "Clear history",
+        "关闭记录或清除记录会保留固定项，不会删除文件。" => {
+            "Turning this off or clearing history keeps pins and all files on disk."
+        }
+        "未记录最近文件" => "Recent file history is off",
+        "没有匹配的文件" => "No matching files",
+        "搜索最近的文件名或目录…" => "Find recent files by name or folder…",
+        "↑ ↓ 选择    Enter 打开    Esc 取消" => "↑ ↓ Select    Enter Open    Esc Cancel",
         "打开或新建文件，开始办公" => "Open or create a file to get started",
         "外观" => "Appearance",
         "浅色" => "Light",

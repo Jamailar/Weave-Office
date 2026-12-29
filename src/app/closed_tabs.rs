@@ -26,7 +26,7 @@ impl WeaveApp {
     /// Called only after the entire close plan succeeded. A cancelled
     /// multi-tab close must not put any of the still-open files in history.
     pub(super) fn close_approved_tab(&mut self, id: TabId, quit: bool, discard: bool) -> bool {
-        let previous = if quit {
+        let previous = if quit || !self.settings.remember_recent {
             None
         } else {
             self.host
