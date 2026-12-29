@@ -5,7 +5,6 @@ use super::{CliError, Doc, Kind, Opts, Reply, open, view};
 use crate::content::{Hit, PdfText, Scanner};
 use serde_json::{Value, json};
 use std::fmt::Write;
-use std::io::Read;
 use std::ops::ControlFlow;
 use std::path::Path;
 
@@ -107,49 +106,42 @@ fn source(
 }
 
 pub(super) fn read_source(path: &Path, o: &Opts, max: usize) -> Result<Vec<u8>, CliError> {
-    use weave_text_format::looks_like_text;
     if o.formulas || o.csv_as_text || o.password.is_some() {
         return Err(CliError::usage(
             "--source cannot be combined with --formulas, --csv-as-text or --password",
         ));
     }
+    source_revision(path, max).map(|(_, bytes)| bytes)
+}
+
+pub(super) fn source_revision(
+    path: &Path,
+    max: usize,
+) -> Result<(weave_workspace::DiskVersion, Vec<u8>), CliError> {
+    use std::io::ErrorKind;
+    use weave_workspace::DiskVersion;
     if !weave_workspace::DocumentKind::PlainText.can_save_to(path) {
-        return Err(CliError::usage("--source needs a text file"));
+        return Err(CliError::usage("expected a text file"));
     }
-    let io = |e: std::io::Error| {
-        let code = if e.kind() == std::io::ErrorKind::NotFound {
-            "not_found"
-        } else {
-            "io"
+    let (version, bytes) = DiskVersion::read_bounded(path, max).map_err(|e| {
+        let code = match e.kind() {
+            ErrorKind::FileTooLarge => {
+                return CliError::new(
+                    "too_large",
+                    format!("source files can contain up to {} MiB", max >> 20),
+                );
+            }
+            ErrorKind::InvalidInput => return CliError::usage("expected a regular file"),
+            ErrorKind::NotFound => "not_found",
+            _ if DiskVersion::is_read_conflict(&e) => "file_changed",
+            _ => "io",
         };
         CliError::new(code, format!("{}: {e}", path.display()))
-    };
-    let meta = path.metadata().map_err(io)?;
-    if !meta.is_file() {
-        return Err(CliError::usage("--source needs a regular file"));
-    }
-    let too_large = || {
-        CliError::new(
-            "too_large",
-            format!("--source accepts up to {} MiB", max >> 20),
-        )
-    };
-    if meta.len() > max as u64 {
-        return Err(too_large());
-    }
-    let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
-    std::fs::File::open(path)
-        .map_err(io)?
-        .take(max as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(io)?;
-    if bytes.len() > max {
-        return Err(too_large());
-    }
-    if !looks_like_text(&bytes) || bytes.starts_with(b"%PDF-") {
+    })?;
+    if !weave_text_format::looks_like_text(&bytes) || bytes.starts_with(b"%PDF-") {
         return Err(CliError::new("format", "expected a text source file"));
     }
-    Ok(bytes)
+    Ok((version, bytes))
 }
 
 fn pdf(scanner: &mut Scanner<'_>, doc: &Doc) -> Result<ControlFlow<()>, CliError> {

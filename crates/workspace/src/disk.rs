@@ -1,6 +1,6 @@
 //! A saved file's identity and content, shared by the desktop and command line.
-//! Compare at open/save boundaries only. An editor or sync tool can replace a
-//! file with bytes of the same length and even restore the old modification time.
+//! Check revisions at open, review and save boundaries. An editor or sync tool
+//! can replace a file with bytes of the same length and restore the old mtime.
 
 mod publish;
 pub use publish::{PublishError, StagedFile};
@@ -155,12 +155,28 @@ impl DiskVersion {
         Ok(Self::inspect(path, false, None)?.version)
     }
 
+    /// Capture bytes and the version of those exact bytes through one open
+    /// handle. Allow an existing alias, but reject retargeting it mid-read.
+    pub fn read_bounded(path: &Path, limit: usize) -> io::Result<(Self, Vec<u8>)> {
+        let resolved = path.canonicalize()?;
+        let capture = Self::capture(&resolved, limit)?;
+        if after_open(path.canonicalize())? != resolved {
+            return Err(io::Error::other(ChangedWhileReading));
+        }
+        Ok(capture)
+    }
+
+    fn capture(resolved: &Path, limit: usize) -> io::Result<(Self, Vec<u8>)> {
+        let mut bytes = Vec::new();
+        let checked = Self::inspect(resolved, false, Some((&mut bytes, limit)))?;
+        Ok((checked.version, bytes))
+    }
+
     /// Return a bounded copy of this exact revision, e.g. for a preview in
     /// a save conflict dialog. Never show bytes from a substituted file.
     pub fn snapshot(&self, limit: usize) -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        let checked = Self::inspect(&self.path, false, Some((&mut bytes, limit)))?;
-        if checked.version != *self {
+        let (current, bytes) = Self::capture(&self.path, limit)?;
+        if current != *self {
             return Err(io::Error::other(ChangedWhileReading));
         }
         Ok(bytes)
@@ -334,6 +350,39 @@ mod tests {
             assert!(DiskVersion::is_busy(&err), "{err:?}");
             drop(holder);
             assert_eq!(DiskVersion::read(&path).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn bounded_reads_include_the_exact_revision_and_reject_special_or_oversized_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("预算.txt");
+        let content = "采购\n".as_bytes();
+        fs::write(&file, content).unwrap();
+        let (version, bytes) = DiskVersion::read_bounded(&file, content.len()).unwrap();
+        assert_eq!(bytes, content);
+        assert_eq!(
+            version,
+            DiskVersion::from_bytes(&file.canonicalize().unwrap(), content)
+        );
+        assert_eq!(
+            DiskVersion::read_bounded(&file, content.len() - 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        assert!(DiskVersion::read_bounded(dir.path(), 1024).is_err());
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(&file, &alias).unwrap();
+            assert_eq!(
+                DiskVersion::read_bounded(&alias, 128).unwrap(),
+                (version, bytes)
+            );
+            let socket = dir.path().join("socket");
+            let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            assert!(DiskVersion::read_bounded(&socket, 128).is_err());
         }
     }
 
