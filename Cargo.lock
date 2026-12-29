@@ -8055,7 +8055,7 @@ version = "0.1.0"
 
 [[package]]
 name = "weave-office"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "arboard",
  "craft-quit",
