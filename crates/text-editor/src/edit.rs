@@ -545,16 +545,7 @@ pub fn toggle_task(text: &str, marker: usize) -> Option<Edit> {
     })
 }
 
-/// Byte ranges of the first 100,000 matches. The editor indexes all matches
-/// separately so navigation and highlighting can continue past this limit.
-pub fn find_all(text: &str, query: &str, match_case: bool, whole_word: bool) -> Vec<Range<usize>> {
-    let mut out = Vec::new();
-    crate::search::Matcher::new(query, match_case, whole_word).visit(text, |range| {
-        out.push(range);
-        out.len() < crate::search::MATCH_LIMIT
-    });
-    out
-}
+pub use weave_text_format::search::find_all;
 
 /// Reformat JSON with `indent` per level (`None` = minify). The document is checked first;
 /// key order, number spelling and string escapes are kept exactly.

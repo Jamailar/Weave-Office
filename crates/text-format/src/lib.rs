@@ -4,12 +4,12 @@
 //! detected format. Use decode_raw to inspect the original line endings.
 
 mod lines;
+pub mod search;
 pub use lines::{LineChange, MixedLines, restore_line_endings};
 
 use encoding_rs::Encoding;
 
-/// Files larger than this are refused: the editor keeps the whole text in memory and lays it
-/// out at once.
+/// Files larger than this are refused. The editor keeps the whole text in memory.
 pub const MAX_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

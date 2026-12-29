@@ -16,7 +16,7 @@ pub mod markdown;
 mod matches;
 pub mod palette;
 mod paragraphs;
-mod search;
+use weave_text_format::search;
 pub mod sidebar;
 pub mod syntax;
 mod tables;
@@ -479,6 +479,15 @@ impl TextApp {
     /// Select `selection` and scroll it into view.
     pub fn select(&mut self, selection: Selection) {
         self.set_cursor(selection);
+    }
+
+    /// Pick a result from a host search. Local Find must not reselect its
+    /// previous result over the host's choice when this tab is restored.
+    pub fn reveal_match(&mut self, range: Range<usize>) {
+        self.find.open = false;
+        self.clear_find_scope();
+        self.focus_text = true;
+        self.select(Selection::new(range.start, range.end));
     }
 
     fn set_cursor(&mut self, selection: Selection) {

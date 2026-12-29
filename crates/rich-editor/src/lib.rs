@@ -145,6 +145,14 @@ impl RichApp {
         self.source.text()
     }
 
+    /// A workspace search returns offsets in the original HTML, including
+    /// markup that may have no visible counterpart in the design view.
+    pub fn reveal_source_match(&mut self, range: std::ops::Range<usize>) {
+        self.view = View::Source;
+        self.ribbon_tab = Some("home".into());
+        self.source.reveal_match(range);
+    }
+
     /// Current text encoding and line-ending settings for source comparisons.
     pub fn source_format(&self) -> weave_text_editor::Format {
         self.source.format()

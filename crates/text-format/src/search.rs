@@ -1,4 +1,4 @@
-//! Literal search shared by Find, Replace All and the folder sidebar.
+//! Literal search shared by the editor, folder sidebar and command line.
 //! Matches are non-overlapping byte ranges in the *original* UTF-8 text.
 
 use memchr::{memchr2_iter, memchr3_iter};
@@ -6,9 +6,22 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 /// Preserve the public `edit::find_all` limit for callers requesting a vector.
-pub(crate) const MATCH_LIMIT: usize = 100_000;
+pub const MATCH_LIMIT: usize = 100_000;
 
-pub(crate) struct Matcher<'a> {
+/// Byte ranges of the first 100,000 matches. The editor indexes all matches
+/// separately so navigation and highlighting can continue past this limit.
+pub fn find_all(text: &str, query: &str, match_case: bool, whole_word: bool) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    Matcher::new(query, match_case, whole_word).visit(text, |range| {
+        out.push(range);
+        out.len() < MATCH_LIMIT
+    });
+    out
+}
+
+/// A compiled literal query. Reuse it for multiple fields to share the
+/// prefix table and scratch buffer. An empty query never matches.
+pub struct Matcher<'a> {
     query: &'a str,
     match_case: bool,
     whole_word: bool,
@@ -20,7 +33,9 @@ pub(crate) struct Matcher<'a> {
 }
 
 impl<'a> Matcher<'a> {
-    pub(crate) fn new(query: &'a str, match_case: bool, whole_word: bool) -> Self {
+    /// Case-insensitive search compares per-character Unicode lowercase mappings.
+    /// Whole-word matches cannot touch letters, numbers or underscores.
+    pub fn new(query: &'a str, match_case: bool, whole_word: bool) -> Self {
         // A query such as "项目" or "2026" cannot gain a match by lowercasing.
         // Check this shortcut against every Unicode scalar in the tests below.
         let match_case = match_case || query.chars().all(caseless);
@@ -48,7 +63,8 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    pub(crate) fn first(&mut self, text: &str) -> Option<Range<usize>> {
+    /// Return the first matching range, if any.
+    pub fn first(&mut self, text: &str) -> Option<Range<usize>> {
         let mut found = None;
         self.visit(text, |range| {
             found = Some(range);
@@ -58,13 +74,17 @@ impl<'a> Matcher<'a> {
     }
 
     /// Stop as soon as the consumer returns false, without materializing every hit.
-    pub(crate) fn visit(&mut self, text: &str, emit: impl FnMut(Range<usize>) -> bool) {
+    pub fn visit(&mut self, text: &str, emit: impl FnMut(Range<usize>) -> bool) {
         self.visit_range(text, 0..text.len(), emit);
     }
 
     /// Emit offsets relative to the requested slice. Word boundaries always
     /// see the original neighboring characters, even outside the selection.
-    pub(crate) fn visit_range(
+    ///
+    /// # Panics
+    ///
+    /// Panics for invalid UTF-8 slice bounds with a nonempty query.
+    pub fn visit_range(
         &mut self,
         source: &str,
         bounds: Range<usize>,
@@ -332,7 +352,6 @@ fn word_boundaries(text: &str, range: &Range<usize>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::edit::find_all;
 
     #[test]
     fn unicode_lowercase_respects_fast_path_assumptions() {
