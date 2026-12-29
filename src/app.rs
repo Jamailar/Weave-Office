@@ -45,7 +45,11 @@ enum Action {
     ExportPdf(TabId, Option<PathBuf>),
     Close(Vec<TabId>, bool),
     Command(&'static str),
-    Reorder(TabId, TabId),
+    Reorder {
+        from: TabId,
+        target: TabId,
+        after: bool,
+    },
     /// 拆分指定窗格；窗格缺省时拆分当前窗格。新窗格显示给出的文档，没有则显示另一份已打开的文档。
     Split(crate::panes::SplitAxis, Option<TabId>, Option<u64>),
     ShowInPane(u64, TabId),
@@ -140,6 +144,7 @@ pub struct WeaveApp {
     /// One font set for all open editors; see [`crate::font_set`].
     fonts: crate::font_set::FontSet,
     tab_scroll: f32,
+    tab_view_width: f32,
     tab_search: Option<tab_search::Search>,
     closed_tabs: closed_tabs::ClosedTabs,
     reveal_tab: Option<TabId>,
@@ -248,6 +253,7 @@ impl WeaveApp {
             ui_font,
             fonts,
             tab_scroll: 0.0,
+            tab_view_width: 0.0,
             tab_search: None,
             closed_tabs: Default::default(),
             reveal_tab: None,
@@ -735,8 +741,19 @@ impl WeaveApp {
                     .active_mut()
                     .ok_or_else(|| "请先打开文件".to_string())
                     .and_then(|d| d.editor.command(command, json!({})).map(|_| ())),
-                Action::Reorder(from, to) => {
-                    self.host.workspace.reorder(from, to);
+                Action::Reorder {
+                    from,
+                    target,
+                    after,
+                } => {
+                    let moved = if after {
+                        self.host.workspace.reorder_after(from, target)
+                    } else {
+                        self.host.workspace.reorder(from, target)
+                    };
+                    if moved {
+                        self.reveal_tab = Some(from);
+                    }
                     Ok(())
                 }
                 Action::Split(axis, tab, pane) => {
@@ -3686,6 +3703,7 @@ mod tests {
             ui_font: None,
             fonts: crate::font_set::FontSet::new(egui::FontDefinitions::default()),
             tab_scroll: 0.0,
+            tab_view_width: 0.0,
             tab_search: None,
             closed_tabs: Default::default(),
             reveal_tab: None,
@@ -4311,6 +4329,7 @@ mod tests {
         output: egui::FullOutput,
         commands: Vec<egui::ViewportCommand>,
         shell_payloads: Vec<(Option<TabId>, Option<TabId>)>,
+        screen_width: f32,
         time: f64,
         maximized: bool,
         draw_chrome: bool,
@@ -4326,6 +4345,7 @@ mod tests {
                 output: egui::FullOutput::default(),
                 commands: Vec::new(),
                 shell_payloads: Vec::new(),
+                screen_width: 1200.0,
                 time: 0.0,
                 maximized: false,
                 draw_chrome: false,
@@ -4341,7 +4361,7 @@ mod tests {
             let mut input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(1200.0, 800.0),
+                    egui::vec2(self.screen_width, 800.0),
                 )),
                 time: Some(self.time),
                 focused: true,
@@ -4418,11 +4438,15 @@ mod tests {
         }
 
         fn button(&mut self, pos: egui::Pos2, pressed: bool) {
+            self.pointer_button(pos, egui::PointerButton::Primary, pressed);
+        }
+
+        fn pointer_button(&mut self, pos: egui::Pos2, button: egui::PointerButton, pressed: bool) {
             self.frame(vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
                     pos,
-                    button: egui::PointerButton::Primary,
+                    button,
                     pressed,
                     modifiers: egui::Modifiers::NONE,
                 },
@@ -4552,6 +4576,136 @@ mod tests {
         assert!(egui::DragAndDrop::payload::<TabId>(&replay.ctx).is_none());
         replay.assert_no_window_drag();
         assert!(replay.app.error.is_none());
+    }
+
+    #[test]
+    fn shell_pointer_tab_drop_at_the_end_including_the_close_target_never_closes() {
+        language::set_current(UiLanguage::ZhHans);
+        for close_area in [false, true] {
+            let mut host = Host::default();
+            let [a, b, c] = ["One.txt", "Two.txt", "Three.txt"].map(|name| {
+                let id = host.new_text_file("txt").unwrap();
+                host.workspace.set_path(id, name.into());
+                id
+            });
+            let mut replay = ShellPointerReplay::new(host);
+            let source = replay.widget_rect("One.txt").center();
+            let target = if close_area {
+                replay.widget_rect("关闭 Three.txt").center()
+            } else {
+                replay.widget_rect("Three.txt").right_center() - egui::vec2(5.0, 0.0)
+            };
+            replay.move_to(source);
+            replay.button(source, true);
+            replay.move_to(source + egui::vec2(20.0, 0.0));
+            replay.move_to(target);
+            replay.button(target, false);
+            assert_eq!(
+                replay
+                    .app
+                    .host
+                    .workspace
+                    .tabs()
+                    .iter()
+                    .map(|t| t.id)
+                    .collect::<Vec<_>>(),
+                [b, c, a]
+            );
+            assert_eq!(replay.app.host.workspace.active(), Some(c));
+            assert!(replay.app.close_plan.is_none());
+            replay.assert_no_window_drag();
+        }
+    }
+
+    #[test]
+    fn shell_pointer_middle_click_uses_the_unsaved_close_prompt() {
+        let mut host = Host::default();
+        let id = host.new_document(DocumentKind::Text).unwrap();
+        host.workspace.set_path(id, "Draft.docx".into());
+        host.active_mut()
+            .unwrap()
+            .editor
+            .command("text.insert", json!({"text":"Needs approval"}))
+            .unwrap();
+        let mut replay = ShellPointerReplay::new(host);
+        let pos = replay.widget_rect("Draft.docx •").center();
+        for pressed in [true, false] {
+            replay.pointer_button(pos, egui::PointerButton::Middle, pressed);
+        }
+        assert_eq!(replay.app.close_plan.as_ref().unwrap().ids, [id]);
+        replay.app.advance_close(&replay.ctx);
+        assert_eq!(replay.app.close_prompt, Some(id));
+        assert!(replay.app.host.dirty(id));
+        replay.assert_no_window_drag();
+    }
+
+    #[test]
+    fn shell_pointer_drag_to_offscreen_tab_keeps_going_when_the_pointer_stops() {
+        language::set_current(UiLanguage::ZhHans);
+        let mut host = Host::default();
+        let ids: Vec<_> = (0..10)
+            .map(|i| {
+                let id = host.new_text_file("txt").unwrap();
+                host.workspace.set_path(id, format!("{i}.txt").into());
+                id
+            })
+            .collect();
+        host.workspace.activate(ids[0]);
+        let mut replay = ShellPointerReplay::new(host);
+        let source = replay.widget_rect("0.txt").center();
+        let edge = egui::pos2(replay.widget_rect("新建文件").left() - 12.0, source.y);
+        replay.move_to(source);
+        replay.button(source, true);
+        replay.move_to(source + egui::vec2(20.0, 0.0));
+        replay.move_to(edge);
+        let first_step = replay.app.tab_scroll;
+        for _ in 0..60 {
+            replay.frame(vec![]);
+        }
+        assert!(replay.app.tab_scroll > first_step + 600.0);
+        let target = replay.widget_rect("9.txt").right_center() - egui::vec2(3.0, 0.0);
+        replay.move_to(target);
+        replay.button(target, false);
+        assert_eq!(replay.app.host.workspace.tabs().last().unwrap().id, ids[0]);
+        assert_eq!(replay.app.host.workspace.active(), Some(ids[0]));
+        replay.assert_no_window_drag();
+    }
+
+    #[test]
+    fn shell_pointer_tab_side_menus_prepare_only_the_chosen_neighbors() {
+        language::set_current(UiLanguage::ZhHans);
+        for (name, label, expected) in [
+            ("B.txt", "关闭左侧标签", vec![0]),
+            ("B.txt", "关闭右侧标签", vec![2, 3]),
+            ("A.txt", "关闭左侧标签", vec![]),
+            ("D.txt", "关闭右侧标签", vec![]),
+        ] {
+            let mut host = Host::default();
+            let ids = ["A.txt", "B.txt", "C.txt", "D.txt"].map(|name| {
+                let id = host.new_text_file("txt").unwrap();
+                host.workspace.set_path(id, name.into());
+                id
+            });
+            let mut replay = ShellPointerReplay::new(host);
+            let pos = replay.widget_rect(name).center();
+            for pressed in [true, false] {
+                replay.pointer_button(pos, egui::PointerButton::Secondary, pressed);
+            }
+            replay.frame(vec![]);
+            replay.frame(vec![]);
+            replay.click(replay.widget_rect(label).center());
+            if expected.is_empty() {
+                assert!(replay.app.close_plan.is_none());
+            } else {
+                let plan = replay.app.close_plan.as_ref().unwrap();
+                assert_eq!(
+                    plan.ids,
+                    expected.iter().map(|&i| ids[i]).collect::<Vec<_>>()
+                );
+                assert!(!plan.quit);
+            }
+            replay.assert_no_window_drag();
+        }
     }
 
     #[test]
@@ -5214,6 +5368,46 @@ mod tests {
             icon.top() >= complete_tab.top() && icon.bottom() <= complete_tab.bottom(),
             "active icon leaves the title-bar row: {icon:?}, tab {complete_tab:?}"
         );
+    }
+
+    #[test]
+    fn crowded_tabs_keep_the_active_file_visible_on_resize_but_allow_wheel_browsing() {
+        language::set_current(UiLanguage::ZhHans);
+        let mut host = Host::default();
+        for i in 0..16 {
+            host.workspace
+                .add(DocumentKind::PlainText, format!("{i}.txt"), None)
+                .unwrap();
+        }
+        let mut replay = ShellPointerReplay::new(host);
+        replay.app.reveal_tab = replay.app.host.workspace.active();
+        replay.frame(vec![]);
+        let offset = replay.app.tab_scroll;
+        replay.screen_width = 775.0;
+        replay.frame(vec![]);
+        replay.frame(vec![]);
+        assert!(replay.app.tab_scroll > offset + 390.0);
+        let width = replay.widget_rect("新建文件").left();
+        assert!(replay.widget_rect("关闭 15.txt").right() <= width);
+        let pos = replay.widget_rect("15.txt").center();
+        replay.frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 1000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        for _ in 0..24 {
+            replay.frame(vec![]);
+        }
+        assert!(replay.app.tab_scroll < offset);
+        let manual = replay.app.tab_scroll;
+        replay.screen_width = 720.0;
+        replay.frame(vec![]);
+        assert!(replay.app.tab_scroll <= manual + 1.0);
     }
 
     #[test]

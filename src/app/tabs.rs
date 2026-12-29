@@ -33,11 +33,13 @@ impl WeaveApp {
             ui.label(RichText::new("Weave Office").size(13.0));
             ui.add_space(12.0);
             self.tab_scroll = 0.0;
+            self.tab_view_width = 0.0;
             self.reveal_tab = None;
             return;
         }
         let extent = tabs.len() as f32 * STEP - GAP;
         let width = (ui.available_width() - BUTTONS).max(1.0);
+        let previous_width = std::mem::replace(&mut self.tab_view_width, width);
         if let Some(index) = self
             .reveal_tab
             .take()
@@ -45,10 +47,23 @@ impl WeaveApp {
         {
             let left = index as f32 * STEP;
             if left < self.tab_scroll || left + WIDTH > self.tab_scroll + width {
-                self.tab_scroll = left + (WIDTH - width) * 0.5;
+                self.tab_scroll = left + (WIDTH - width).min(0.0) * 0.5;
+            }
+        } else if width < previous_width
+            && let Some(active) = workspace.active()
+            && let Some(index) = tabs.iter().position(|t| t.id == active)
+        {
+            // Keep the current file visible when narrowing the window, but
+            // don't snap back from a part of the strip the user scrolled to.
+            let left = index as f32 * STEP;
+            let right = left + WIDTH;
+            if left >= self.tab_scroll - 1.0 && right <= self.tab_scroll + previous_width + 1.0 {
+                self.tab_scroll = self.tab_scroll.max((right - width).min(left));
             }
         }
         self.tab_scroll = self.tab_scroll.clamp(0.0, (extent - width).max(0.0));
+        // Also support a conventional vertical mouse wheel, only over this strip.
+        let wheel = std::mem::replace(&mut ui.style_mut().always_scroll_the_only_direction, true);
         let area = egui::ScrollArea::horizontal()
             .id_salt("file-tabs")
             .max_width(width)
@@ -76,7 +91,51 @@ impl WeaveApp {
                     );
                 }
             });
+        ui.style_mut().always_scroll_the_only_direction = wheel;
         self.tab_scroll = area.state.clamped_offset().x;
+        // The scroll bar is hidden. Holding a dragged tab near either end
+        // should reveal targets beyond the visible part of the strip.
+        if extent > width
+            && ui.is_enabled()
+            && egui::DragAndDrop::payload::<TabId>(ui.ctx()).is_some()
+            && let Some(pos) = ui.input(|input| {
+                input
+                    .pointer
+                    .interact_pos()
+                    .filter(|_| input.pointer.primary_down())
+            })
+        {
+            let speed = edge_speed(area.inner_rect, pos);
+            let elapsed = ui.input(|input| input.stable_dt.min(0.05));
+            let next = (self.tab_scroll + elapsed * speed).clamp(0.0, (extent - width).max(0.0));
+            if next != self.tab_scroll {
+                self.tab_scroll = next;
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+}
+
+fn edge_speed(rect: egui::Rect, point: egui::Pos2) -> f32 {
+    if !rect.expand(4.0).contains(point) || rect.width() < 4.0 {
+        return 0.0;
+    }
+    let zone = 46.0_f32.min(rect.width() * 0.3);
+    let left = (1.0 - (point.x - rect.left()) / zone).clamp(0.0, 1.0);
+    let right = (1.0 - (rect.right() - point.x) / zone).clamp(0.0, 1.0);
+    (right - left) * 850.0
+}
+
+#[test]
+fn tab_edge_scroll_stays_in_the_strip_and_speeds_up_gradually() {
+    for width in [15.0, 100.0, 800.0] {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 28.0));
+        let speed = |x| edge_speed(rect, egui::pos2(x, 14.0));
+        assert_eq!(speed(width * 0.5), 0.0);
+        assert!(speed(0.0) < speed(3.0) && speed(3.0) < 0.0);
+        assert!(speed(width) > speed(width - 3.0) && speed(width - 3.0) > 0.0);
+        assert_eq!(speed(width + 8.0), 0.0);
+        assert_eq!(edge_speed(rect, egui::pos2(0.0, 40.0)), 0.0);
     }
 }
 
@@ -196,23 +255,34 @@ fn tab_button(
         actions.push_back(Action::Activate(id));
     }
     response.dnd_set_drag_payload(id);
-    if let Some(from) = response.dnd_release_payload::<TabId>() {
-        actions.push_back(Action::Reorder(*from, id));
-    }
     response.context_menu(|ui| {
+        let tabs = workspace.tabs();
+        let Some(index) = tabs.iter().position(|item| item.id == id) else {
+            return;
+        };
         if ui.button(tr("关闭")).clicked() {
             actions.push_back(Action::Close(vec![id], false));
             ui.close();
         }
-        if ui.button(tr("关闭其他标签")).clicked() {
-            let ids = workspace
-                .tabs()
-                .iter()
-                .filter(|t| t.id != id)
-                .map(|t| t.id)
-                .collect();
+        if ui
+            .add_enabled(tabs.len() > 1, egui::Button::new(tr("关闭其他标签")))
+            .clicked()
+        {
+            let ids = tabs.iter().filter(|t| t.id != id).map(|t| t.id).collect();
             actions.push_back(Action::Close(ids, false));
             ui.close();
+        }
+        for (label, slice) in [
+            (tr("关闭左侧标签"), &tabs[..index]),
+            (tr("关闭右侧标签"), &tabs[index + 1..]),
+        ] {
+            if ui
+                .add_enabled(!slice.is_empty(), egui::Button::new(label))
+                .clicked()
+            {
+                actions.push_back(Action::Close(slice.iter().map(|t| t.id).collect(), false));
+                ui.close();
+            }
         }
         if ui
             .add_enabled(can_reopen, egui::Button::new(tr("重新打开关闭的标签")))
@@ -222,6 +292,12 @@ fn tab_button(
             ui.close();
         }
         ui.separator();
+        if let Some(path) = tab.path.as_deref().filter(|p| p.to_str().is_some())
+            && ui.button(tr("复制文件路径")).clicked()
+        {
+            ui.ctx().copy_text(display_path(path));
+            ui.close();
+        }
         if ui.button(tr("在右侧打开")).clicked() {
             actions.push_back(Action::Split(
                 crate::panes::SplitAxis::LeftRight,
@@ -239,7 +315,7 @@ fn tab_button(
             ui.close();
         }
     });
-    response.on_hover_ui(|ui| {
+    let response = response.on_hover_ui(|ui| {
         if let Some(path) = tab.path.as_deref() {
             ui.label(display_path(path));
         } else {
@@ -273,8 +349,35 @@ fn tab_button(
         crate::icons::Icon::Close,
         ui.visuals().weak_text_color(),
     );
-    if close.on_hover_text(tr("关闭标签")).clicked() {
+    let slot = response.union(close.clone());
+    if slot.middle_clicked() || close.on_hover_text(tr("关闭标签")).clicked() {
         actions.push_back(Action::Close(vec![id], false));
+    }
+    // Include the close area when dropping, without enlarging the region
+    // where a drag can start. The marker previews the exact insertion edge.
+    if slot.enabled()
+        && let Some(source) = slot.dnd_hover_payload::<TabId>()
+        && *source != id
+        && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
+    {
+        let after = pos.x > body.center().x;
+        let x = if after {
+            rect.right() - 1.5
+        } else {
+            rect.left() + 1.5
+        };
+        ui.painter().vline(
+            x,
+            rect.y_range().shrink(2.0),
+            egui::Stroke::new(2.5, ui.visuals().hyperlink_color),
+        );
+        if let Some(from) = slot.dnd_release_payload::<TabId>() {
+            actions.push_back(Action::Reorder {
+                from: *from,
+                target: id,
+                after,
+            });
+        }
     }
 }
 

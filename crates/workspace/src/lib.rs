@@ -162,22 +162,27 @@ impl Workspace {
         }
     }
     pub fn reorder(&mut self, id: TabId, before: TabId) -> bool {
-        if id == before {
+        self.move_next_to(id, before, false)
+    }
+    pub fn reorder_after(&mut self, id: TabId, after: TabId) -> bool {
+        self.move_next_to(id, after, true)
+    }
+    fn move_next_to(&mut self, id: TabId, anchor: TabId, after: bool) -> bool {
+        if id == anchor {
             return false;
         }
         let Some(from) = self.tabs.iter().position(|tab| tab.id == id) else {
             return false;
         };
-        if !self.tabs.iter().any(|tab| tab.id == before) {
+        let Some(to) = self.tabs.iter().position(|tab| tab.id == anchor) else {
             return false;
+        };
+        let dest = to + usize::from(after) - usize::from(from < to);
+        if dest > from {
+            self.tabs[from..=dest].rotate_left(1);
+        } else if dest < from {
+            self.tabs[dest..=from].rotate_right(1);
         }
-        let tab = self.tabs.remove(from);
-        let to = self
-            .tabs
-            .iter()
-            .position(|tab| tab.id == before)
-            .unwrap_or(self.tabs.len());
-        self.tabs.insert(to, tab);
         true
     }
     /// Call only after an editor has successfully opened or created its document.
@@ -267,6 +272,40 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn moving_before_and_after_works_at_every_position_without_changing_focus_or_dirty_state() {
+        for from in 0..6 {
+            for anchor in 0..6 {
+                for after in [false, true] {
+                    let mut w = Workspace::default();
+                    let mut expected: Vec<_> = (0..6)
+                        .map(|i| w.add(DocumentKind::PlainText, i.to_string(), None).unwrap())
+                        .collect();
+                    let active = expected[2];
+                    w.activate(active);
+                    let moved = expected[from];
+                    let target = expected[anchor];
+                    w.sync_dirty(moved, true);
+                    if from == anchor {
+                        assert!(!w.move_next_to(moved, target, after));
+                    } else {
+                        expected.remove(from);
+                        let dest = expected.iter().position(|id| *id == target).unwrap()
+                            + usize::from(after);
+                        expected.insert(dest, moved);
+                        assert!(w.move_next_to(moved, target, after));
+                    }
+                    assert_eq!(w.active(), Some(active));
+                    assert_eq!(
+                        w.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(),
+                        expected
+                    );
+                    assert!(w.tab(moved).unwrap().is_dirty());
+                    assert!(!w.reorder_after(moved, TabId(u64::MAX)));
+                }
+            }
+        }
+    }
     #[test]
     fn bulk_dirty_projection_tracks_ids_and_preserves_revision_semantics() {
         let mut w = Workspace::default();
