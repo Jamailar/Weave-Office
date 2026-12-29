@@ -122,6 +122,10 @@ pub fn tr(text: &str) -> &str {
             "↑ ↓ Select    Enter Switch    Esc Cancel"
         }
         "关闭其他标签" => "Close Other Tabs",
+        "重新打开关闭的标签" => "Reopen Closed Tab",
+        "文件仍在处理中，请稍后再关闭。" => {
+            "The file is still busy. Try closing it again in a moment."
+        }
         "关闭标签" => "Close Tab",
         "新建文件" => "New File",
         "最近文件" => "Recent Files",

@@ -41,6 +41,7 @@ pub enum HostRequest {
     Open {
         path: Option<PathBuf>,
     },
+    ReopenClosed,
     Save {
         path: Option<PathBuf>,
         save_as: bool,
@@ -121,6 +122,9 @@ fn classify_known(id: &str, params: &Value) -> Option<HostRequest> {
             // A PDF editor's recent index belongs to its own history, not the host's history.
             let path = optional_path(params)??;
             R::Open { path: Some(path) }
+        }
+        "file.reopen_closed" if params.is_null() || params.as_object()?.is_empty() => {
+            R::ReopenClosed
         }
         "file.save" | "file.saveAs" | "file.save_as" | "app.saveAsDialog" => {
             if ["password", "format", "data"]

@@ -8,6 +8,7 @@ use egui::Modifiers;
 enum Shortcut {
     Quit,
     Open,
+    ReopenClosed,
     New,
     Save,
     SaveAs,
@@ -34,6 +35,8 @@ impl Shortcut {
             Key::F4 if !mac && mods.matches_exact(Modifiers::ALT) => Self::Quit,
             Key::O if mods.matches_exact(command) => Self::Open,
             Key::O if mods.matches_exact(shifted) => Self::Search,
+            // Shift+Command+T belongs to hanging indents and AutoSum.
+            Key::R if mods.matches_exact(shifted) => Self::ReopenClosed,
             Key::N if mods.matches_exact(command) => Self::New,
             Key::S if mods.matches_exact(command) => Self::Save,
             Key::S if mods.matches_exact(shifted) => Self::SaveAs,
@@ -115,6 +118,7 @@ impl WeaveApp {
             match action {
                 Shortcut::Quit => unreachable!("quit is handled before other keys"),
                 Shortcut::Open => self.actions.push_back(Action::OpenDialog),
+                Shortcut::ReopenClosed => self.actions.push_back(Action::ReopenClosed),
                 Shortcut::New => {
                     let kind = current
                         .and_then(|id| self.host.workspace.tab(id))

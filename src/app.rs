@@ -1,3 +1,4 @@
+mod closed_tabs;
 mod restore;
 mod save;
 mod shortcuts;
@@ -30,6 +31,7 @@ enum Action {
     NewText(&'static str),
     OpenDialog,
     Open(PathBuf),
+    ReopenClosed,
     /// Finder/file-drop input waits for the active editor's modal, without blocking its
     /// confirmed save/export requests behind the deferred open.
     OpenExternal(PathBuf),
@@ -137,6 +139,7 @@ pub struct WeaveApp {
     fonts: crate::font_set::FontSet,
     tab_scroll: f32,
     tab_search: Option<tab_search::Search>,
+    closed_tabs: closed_tabs::ClosedTabs,
     reveal_tab: Option<TabId>,
     control_click: bool,
     #[cfg(target_os = "macos")]
@@ -243,6 +246,7 @@ impl WeaveApp {
             fonts,
             tab_scroll: 0.0,
             tab_search: None,
+            closed_tabs: Default::default(),
             reveal_tab: None,
             control_click: false,
             #[cfg(target_os = "macos")]
@@ -328,7 +332,11 @@ impl WeaveApp {
         }
     }
     fn apply_weave_style(&self, ctx: &egui::Context) {
-        crate::chrome::set_host_navigation_blocked(ctx, self.editor_blocks_host_navigation());
+        crate::chrome::set_host_navigation(
+            ctx,
+            self.editor_blocks_host_navigation(),
+            self.closed_tabs.available(),
+        );
         let style = crate::theme::style(ctx);
         if ctx.global_style().as_ref() != &style {
             ctx.set_global_style(style);
@@ -375,6 +383,7 @@ impl WeaveApp {
         Ok(())
     }
     fn remember(&mut self, path: PathBuf) {
+        self.closed_tabs.forget(&path);
         self.settings.recent.retain(|p| p != &path);
         self.settings.recent.insert(0, path);
         self.settings.recent.truncate(16);
@@ -667,7 +676,7 @@ impl WeaveApp {
             let Some(action) = self.actions.pop_front() else {
                 break;
             };
-            if matches!(action, Action::OpenExternal(_))
+            if matches!(action, Action::OpenExternal(_) | Action::ReopenClosed)
                 && (self.blocking_dialog_open() || self.editor_blocks_host_navigation())
             {
                 deferred_opens.push_back(action);
@@ -703,21 +712,8 @@ impl WeaveApp {
                     );
                     Ok(())
                 }
-                Action::Open(path) | Action::OpenExternal(path) => match self.host.open(&path) {
-                    Ok(id) => {
-                        self.reveal_tab = Some(id);
-                        if let Some(path) = self.host.path(id).map(Path::to_path_buf) {
-                            self.remember(path);
-                        }
-                        self.panes.present(Some(id));
-                        Ok(())
-                    }
-                    Err(error) => Err(format!(
-                        "{} “{}”\n{error}",
-                        tr("无法打开文件"),
-                        path.display()
-                    )),
-                },
+                Action::Open(path) | Action::OpenExternal(path) => self.open_path(&path).map(drop),
+                Action::ReopenClosed => self.reopen_closed_tab(),
                 Action::Activate(id) => {
                     self.host.workspace.activate(id);
                     self.reveal_tab = Some(id);
@@ -926,8 +922,10 @@ impl WeaveApp {
         if plan.index >= plan.ids.len() {
             if let Some(plan) = self.close_plan.take() {
                 for id in &plan.ids {
-                    self.host.close(*id, true);
-                    self.panes.forget(*id);
+                    if !self.close_approved_tab(*id, plan.quit) {
+                        self.collapse_panes_after_close();
+                        return;
+                    }
                 }
                 self.collapse_panes_after_close();
                 if plan.quit {
@@ -1052,6 +1050,7 @@ impl WeaveApp {
                     self.actions.push_back(Action::Open(path))
                 }
                 HostRequest::Open { path: None } => self.actions.push_back(Action::OpenDialog),
+                HostRequest::ReopenClosed => self.actions.push_back(Action::ReopenClosed),
                 HostRequest::Save { path, save_as } => {
                     if let Some(tab) = current {
                         self.actions.push_back(match path {
@@ -3942,6 +3941,7 @@ mod tests {
             fonts: crate::font_set::FontSet::new(egui::FontDefinitions::default()),
             tab_scroll: 0.0,
             tab_search: None,
+            closed_tabs: Default::default(),
             reveal_tab: None,
             control_click: false,
             #[cfg(target_os = "macos")]

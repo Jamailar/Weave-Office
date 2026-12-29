@@ -50,7 +50,14 @@ impl WeaveApp {
                         strip.min + egui::vec2(index as f32 * STEP, 0.0),
                         egui::vec2(WIDTH, 28.0),
                     );
-                    tab_button(ui, rect, tab, workspace, &mut self.actions);
+                    tab_button(
+                        ui,
+                        rect,
+                        tab,
+                        workspace,
+                        self.closed_tabs.available(),
+                        &mut self.actions,
+                    );
                 }
             });
         self.tab_scroll = area.state.clamped_offset().x;
@@ -62,6 +69,7 @@ fn tab_button(
     rect: egui::Rect,
     tab: &Tab,
     workspace: &Workspace,
+    can_reopen: bool,
     actions: &mut VecDeque<Action>,
 ) {
     let (id, kind, title, dirty) = (tab.id, tab.kind, tab.title.as_str(), tab.is_dirty());
@@ -166,6 +174,14 @@ fn tab_button(
             actions.push_back(Action::Close(ids, false));
             ui.close();
         }
+        if ui
+            .add_enabled(can_reopen, egui::Button::new(tr("重新打开关闭的标签")))
+            .clicked()
+        {
+            actions.push_back(Action::ReopenClosed);
+            ui.close();
+        }
+        ui.separator();
         if ui.button(tr("在右侧打开")).clicked() {
             actions.push_back(Action::Split(
                 crate::panes::SplitAxis::LeftRight,

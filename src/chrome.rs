@@ -7,11 +7,23 @@ use serde_json::Value;
 
 pub type Command = (String, Value);
 
+#[derive(Clone, Copy, Default)]
+struct Navigation {
+    blocked: bool,
+    can_reopen: bool,
+}
+
 /// The host refreshes this before painting the active editor's header prefix. The editor's
 /// modal keeps running; these controls must not start a competing document operation.
-pub(crate) fn set_host_navigation_blocked(ctx: &egui::Context, blocked: bool) {
+pub(crate) fn set_host_navigation(ctx: &egui::Context, blocked: bool, can_reopen: bool) {
     ctx.data_mut(|data| {
-        data.insert_temp(egui::Id::unique("weave-host-navigation-blocked"), blocked)
+        data.insert_temp(
+            egui::Id::unique("weave-host-navigation"),
+            Navigation {
+                blocked,
+                can_reopen,
+            },
+        )
     });
 }
 
@@ -31,10 +43,11 @@ fn draw_toolbar(
     can_undo: bool,
     can_redo: bool,
 ) -> Vec<Command> {
-    let navigation_enabled = !ui.ctx().data(|data| {
-        data.get_temp::<bool>(egui::Id::unique("weave-host-navigation-blocked"))
-            .unwrap_or(false)
+    let navigation = ui.ctx().data(|data| {
+        data.get_temp::<Navigation>(egui::Id::unique("weave-host-navigation"))
+            .unwrap_or_default()
     });
+    let navigation_enabled = !navigation.blocked;
     ui.visuals_mut().button_frame = false;
     let mut commands = Vec::new();
     let mac = ui.ctx().os().is_mac();
@@ -46,6 +59,13 @@ fn draw_toolbar(
         };
         item(ui, "新建", key("⌘N", "Ctrl+N"), "file.new", true);
         item(ui, "打开", key("⌘O", "Ctrl+O"), "file.open", true);
+        item(
+            ui,
+            "重新打开关闭的标签",
+            key("⇧⌘R", "Ctrl+Shift+R"),
+            "file.reopen_closed",
+            navigation.can_reopen,
+        );
         ui.separator();
         item(ui, "保存", key("⌘S", "Ctrl+S"), "file.save", has_document);
         item(
@@ -128,6 +148,7 @@ fn menu_item(
     let icon = match command {
         "file.new" => Icon::New,
         "file.open" => Icon::OpenFolder,
+        "file.reopen_closed" => Icon::Recent,
         "file.save" => Icon::Save,
         "file.save_as" => Icon::SaveAs,
         "file.exportPdf" => Icon::ExportPdf,
@@ -139,7 +160,7 @@ fn menu_item(
     let clicked = ui
         .add_enabled_ui(enabled, |ui| {
             let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(220.0, 28.0), egui::Sense::click());
+                ui.allocate_exact_size(egui::vec2(248.0, 28.0), egui::Sense::click());
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
             });
