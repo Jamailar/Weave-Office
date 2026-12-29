@@ -230,17 +230,56 @@ impl Cache {
     }
 }
 
-/// Install the editor's bold and monospace families once: bold from the interface's
-/// semibold faces, monospace with the interface's Chinese faces behind it.
+/// An embedder may supply only egui's built-in faces. In that case the
+/// fallback families already use exactly these chains. Registering duplicate
+/// names would clear the atlas and invalidate every cached paragraph.
+fn needs_families(definitions: &egui::FontDefinitions) -> bool {
+    let families = &definitions.families;
+    if families.contains_key(&FontFamily::Name(BOLD_FAMILY.into()))
+        && families.contains_key(&FontFamily::Name(MONO_FAMILY.into()))
+    {
+        return false;
+    }
+    if [
+        "weave-ui-semibold",
+        "weave-ui-cjk-medium",
+        "weave-ui-cjk",
+        "weave-ui-cjk-fallback",
+    ]
+    .iter()
+    .any(|name| definitions.font_data.contains_key(*name))
+    {
+        return true;
+    }
+    let Some(proportional) = families.get(&FontFamily::Proportional) else {
+        return false;
+    };
+    families
+        .get(&FontFamily::Monospace)
+        .is_none_or(|mono| proportional.iter().any(|name| !mono.contains(name)))
+}
+
+/// Provide missing editor faces in an existing egui context.
 pub fn ensure_fonts(ctx: &egui::Context) {
     if ctx.cumulative_pass_nr() == 0 {
         return;
     }
-    let bold = FontFamily::Name(BOLD_FAMILY.into());
-    if ctx.fonts(|f| f.definitions().families.contains_key(&bold)) {
-        return;
+    let next = ctx.fonts(|fonts| {
+        let definitions = fonts.definitions();
+        needs_families(definitions).then(|| definitions.clone())
+    });
+    if let Some(mut definitions) = next
+        && prepare_fonts(&mut definitions)
+    {
+        ctx.set_fonts(definitions);
     }
-    let mut definitions = ctx.fonts(|f| f.definitions().clone());
+}
+
+/// Call after registering the host's interface faces and before installing
+/// the first atlas. Markdown, code and HTML can then use their final fonts
+/// from the first frame, including Chinese fallbacks.
+pub fn prepare_fonts(definitions: &mut egui::FontDefinitions) -> bool {
+    let bold = FontFamily::Name(BOLD_FAMILY.into());
     let proportional = definitions
         .families
         .get(&FontFamily::Proportional)
@@ -278,13 +317,13 @@ pub fn ensure_fonts(ctx: &egui::Context) {
         &proportional,
     );
     if bold_chain.is_empty() || mono_chain.is_empty() {
-        return;
+        return false;
     }
     definitions.families.insert(bold, bold_chain);
     definitions
         .families
         .insert(FontFamily::Name(MONO_FAMILY.into()), mono_chain);
-    ctx.set_fonts(definitions);
+    true
 }
 
 fn families(ctx: &egui::Context) -> (FontFamily, FontFamily) {
@@ -2447,6 +2486,52 @@ mod tests {
         app.replace_current();
         assert_eq!(app.text(), "猫 and 猫");
         assert_eq!(app.find.current, None);
+    }
+
+    #[test]
+    fn initial_text_fonts_keep_the_first_layout_for_builtin_and_host_faces() {
+        for host in [false, true] {
+            let mut definitions = egui::FontDefinitions::default();
+            if host {
+                let face = definitions.font_data.values().next().unwrap().clone();
+                for name in [
+                    "weave-ui-semibold",
+                    "weave-ui-cjk-medium",
+                    "weave-ui-cjk",
+                    "weave-ui-cjk-fallback",
+                ] {
+                    definitions.font_data.insert(name.to_owned(), face.clone());
+                }
+                assert!(needs_families(&definitions));
+                assert!(prepare_fonts(&mut definitions));
+                let bold = &definitions.families[&FontFamily::Name(BOLD_FAMILY.into())];
+                assert_eq!(&bold[..2], ["weave-ui-semibold", "weave-ui-cjk-medium"]);
+                let mono = &definitions.families[&FontFamily::Name(MONO_FAMILY.into())];
+                assert!(mono.starts_with(&definitions.families[&FontFamily::Monospace]));
+                assert!(mono.iter().any(|face| face == "weave-ui-cjk-fallback"));
+                let original = definitions.clone();
+                assert!(prepare_fonts(&mut definitions));
+                assert_eq!(definitions, original);
+            }
+            assert!(!needs_families(&definitions));
+            let ctx = egui::Context::default();
+            ctx.set_fonts(definitions);
+            let mut app = TextApp::from_bytes(
+                Kind::Markdown,
+                "tasks.md",
+                "- [ ] **任务** and `x`\n".repeat(100).as_bytes(),
+            )
+            .unwrap();
+            let draw = |app: &mut TextApp| {
+                frame(app, &ctx, 940., vec![]).drop_without_applying_deltas();
+                Arc::clone(&app.cache.layout.as_ref().unwrap().galley)
+            };
+            let first = draw(&mut app);
+            for _ in 0..3 {
+                let next = draw(&mut app);
+                assert!(Arc::ptr_eq(&first, &next), "host={host}");
+            }
+        }
     }
 
     #[test]

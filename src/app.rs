@@ -228,6 +228,9 @@ impl WeaveApp {
         if let Some(font) = &ui_font {
             font.apply(&mut shell_fonts);
         }
+        // Include Markdown, code and HTML font chains before any document
+        // gets laid out. Adding them later would force an atlas rebuild.
+        weave_text_editor::prepare_fonts(&mut shell_fonts);
         let fonts = crate::font_set::FontSet::new(shell_fonts.clone());
         cc.egui_ctx.set_fonts(shell_fonts);
         Self {
