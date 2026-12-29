@@ -30,6 +30,7 @@ pub(crate) struct DiskCheck {
     generation: Arc<()>,
     path: PathBuf,
     previous: Option<FileStamp>,
+    unavailable: Option<DiskChange>,
 }
 
 pub(crate) struct DiskUpdate {
@@ -44,6 +45,12 @@ impl Document {
             generation: self.observation.generation.clone(),
             path: self.disk.as_ref()?.path().to_owned(),
             previous: self.observation.stamp.clone(),
+            unavailable: self
+                .observation
+                .change
+                .as_ref()
+                .filter(|c| matches!(c, DiskChange::Missing | DiskChange::Redirected))
+                .cloned(),
         })
     }
 
@@ -84,13 +91,20 @@ impl Document {
 }
 
 impl DiskCheck {
+    pub(crate) fn watches(&self, doc: &Document) -> bool {
+        Arc::ptr_eq(&self.generation, &doc.observation.generation)
+    }
+
     /// Run only on a worker. A read error (including a transient sharing
     /// violation or a file changing mid-read) leaves the old state intact.
-    pub(crate) fn read(self) -> io::Result<Option<DiskUpdate>> {
+    pub(crate) fn read(&self) -> io::Result<Option<DiskUpdate>> {
         let path = &self.path;
         let update = |stamp, current| {
+            if self.unavailable.as_ref() == Some(&current) {
+                return None;
+            }
             Some(DiskUpdate {
-                generation: self.generation,
+                generation: self.generation.clone(),
                 stamp,
                 current,
             })

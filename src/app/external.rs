@@ -64,7 +64,11 @@ impl WeaveApp {
             && !self.allow_exit;
         if !enabled || !ui.input(|i| i.focused) {
             self.external.monitor.pause();
-        } else if !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+        } else if ui.input(|i| i.pointer.any_released()) {
+            // Pick up any result that arrived during the drag, even if
+            // the editor otherwise has no reason to paint another frame.
+            ui.ctx().request_repaint();
+        } else if !ui.input(|i| i.pointer.any_down()) {
             // Never replace a button under a drag or between press and release.
             self.external.monitor.poll(ui.ctx(), &mut self.host);
         }

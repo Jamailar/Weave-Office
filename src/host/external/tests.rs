@@ -110,12 +110,30 @@ fn disappearance_then_restoration_never_opens_or_writes_to_a_substitute() {
     fs::rename(&path, &moved).unwrap();
     let review = check(&mut h, id).unwrap();
     assert_eq!(review.change, DiskChange::Missing);
+    assert!(
+        h.active()
+            .unwrap()
+            .disk_check()
+            .unwrap()
+            .read()
+            .unwrap()
+            .is_none()
+    );
     assert!(!h.can_reload(id));
     assert!(h.reload(&egui::Context::default(), &review).is_err());
     h.active_mut().unwrap().dismiss_change();
     assert!(check(&mut h, id).is_none());
     fs::create_dir(&path).unwrap();
     assert_eq!(check(&mut h, id).unwrap().change, DiskChange::Redirected);
+    assert!(
+        h.active()
+            .unwrap()
+            .disk_check()
+            .unwrap()
+            .read()
+            .unwrap()
+            .is_none()
+    );
     fs::remove_dir(&path).unwrap();
     #[cfg(unix)]
     {
