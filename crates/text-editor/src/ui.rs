@@ -851,6 +851,43 @@ fn current_heading(app: &TextApp) -> u8 {
     }
 }
 
+/// Both text widgets see the same frame's events. When the document takes
+/// focus again, do not replay the input already handled by the search bar.
+/// Keep any typing that followed the key that closed the bar.
+fn finish_find(app: &mut TextApp, ui: &Ui) {
+    use egui::Event;
+    app.find.open = false;
+    app.focus_text = true;
+    if ui.memory(|m| m.has_focus(app.text_id())) {
+        return;
+    }
+    ui.input_mut(|input| {
+        let mut in_bar = true;
+        input.events.retain(|event| {
+            if !in_bar {
+                return true;
+            }
+            match event {
+                Event::Key {
+                    key: Key::Enter | Key::Escape,
+                    pressed: true,
+                    ..
+                } => {
+                    in_bar = false;
+                    false
+                }
+                Event::Text(_)
+                | Event::Paste(_)
+                | Event::Copy
+                | Event::Cut
+                | Event::Ime(_)
+                | Event::Key { pressed: true, .. } => false,
+                _ => true,
+            }
+        });
+    });
+}
+
 fn find_bar(app: &mut TextApp, ui: &mut Ui) {
     let close_label = tr(app, "关闭");
     let focus = std::mem::take(&mut app.find.focus);
@@ -858,10 +895,15 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
     if let Some(mut line) = app.find.goto.take() {
         ui.horizontal(|ui| {
             ui.label(tr(app, "行号:"));
-            let response = ui.add(egui::TextEdit::singleline(&mut line).desired_width(80.0));
+            let id = app.id.with("go-to-position");
             if focus {
-                response.request_focus();
+                ui.memory_mut(|m| m.request_focus(id));
             }
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut line)
+                    .id(id)
+                    .desired_width(80.0),
+            );
             let go = (response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
                 || ui.button(tr(app, "跳转")).clicked();
             let count = app.lines().len();
@@ -878,8 +920,7 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
             }
         });
         if close {
-            app.find.open = false;
-            app.focus_text = true;
+            finish_find(app, ui);
         }
         return;
     }
@@ -975,10 +1016,9 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
         });
     }
     if close {
-        app.find.open = false;
+        finish_find(app, ui);
         app.find.matches.clear();
         app.find.searched = None;
-        app.focus_text = true;
     }
 }
 
@@ -2070,6 +2110,55 @@ mod tests {
         assert_eq!(percent_decode("%E4%B8%AD"), "中");
         assert_eq!(percent_decode("bad%zz"), "bad%zz");
         assert_eq!(slug("Hello World"), "hello-world");
+    }
+
+    #[test]
+    fn confirming_a_line_jump_never_edits_the_document() {
+        let source = "第一行\n第二行\n第三行\n";
+        for kind in [Kind::Markdown, Kind::PlainText] {
+            for together in [false, true] {
+                let mut app = TextApp::from_bytes(kind, "lines.txt", source.as_bytes()).unwrap();
+                let ctx = egui::Context::default();
+                let render = |app: &mut TextApp, events| {
+                    frame(app, &ctx, 900.0, events).drop_without_applying_deltas();
+                };
+                render(&mut app, vec![]);
+                render(&mut app, vec![shortcut(Key::L, Modifiers::COMMAND)]);
+                let mut events = vec![egui::Event::Paste("2".into())];
+                if !together {
+                    render(&mut app, std::mem::take(&mut events));
+                }
+                events.push(shortcut(Key::Enter, Modifiers::NONE));
+                render(&mut app, events);
+                assert!(!app.find.open);
+                assert_eq!(app.text(), source);
+                let at = "第一行\n".len();
+                assert_eq!(app.selection().range(), at..at);
+                assert!(!app.dirty());
+                assert_eq!(app.undo_redo_available(), (false, false));
+            }
+        }
+    }
+
+    #[test]
+    fn text_typed_after_enter_belongs_to_the_document() {
+        let mut app = TextApp::from_bytes(Kind::PlainText, "a.txt", b"one\ntwo").unwrap();
+        let ctx = egui::Context::default();
+        for events in [
+            vec![],
+            vec![shortcut(Key::L, Modifiers::COMMAND)],
+            vec![
+                egui::Event::Text("2".into()),
+                shortcut(Key::Enter, Modifiers::NONE),
+                egui::Event::Text("new ".into()),
+            ],
+        ] {
+            frame(&mut app, &ctx, 900.0, events).drop_without_applying_deltas();
+        }
+        assert_eq!(app.text(), "one\nnew two");
+        assert!(app.undo(false));
+        assert_eq!(app.text(), "one\ntwo");
+        assert!(!app.dirty());
     }
 
     #[test]
