@@ -102,7 +102,13 @@ All four run in a single process and share one host:
 ### Code and plain-text editor
 
 - **Syntax highlighting:** Rust, JavaScript, TypeScript, Python, Go, C/C++, C#, Java, Kotlin, Swift, PHP, Ruby, Lua, Shell, PowerShell, SQL, Dockerfile, Makefile, JSON, YAML, TOML, INI, HTML, CSS and more.
-- **Editing tools:** line numbers, find and replace, search in folder, go to line, line commands (move, duplicate, delete, join), sort, de-duplicate, change case, trim trailing whitespace, convert indentation, and **JSON formatting**.
+- **Find and replace** with Ctrl+F and Ctrl+H (⌘F and ⌥⌘F on macOS). F3 and Shift+F3 step through all matches, including those past the first 100,000. Reopening Find selects the previous query.
+- **Replace within a selection** by selecting text before opening Replace, then checking **Selection only**. The editor shades the search area and keeps it in sync as replacements change its size. Undo restores the original text and search area.
+- **Jump to a line or column** with Ctrl+L (⌘L on macOS). Enter `42` for line 42 or `42:8` for its eighth character. These shortcuts also work in Markdown.
+- **Large text files** keep the current line in view when resizing changes word wrapping. If you scroll away from the caret, the editor follows the top visible row instead.
+- **Copy long Markdown selections** in Live mode. For selections spanning more than 128 lines without a table, the editor keeps the middle formatted. Copy still includes all the original markup.
+- **Search the current folder** with Ctrl+Shift+F (⇧⌘F on macOS). Match case or whole words, then click a line to select its first match. Refresh the list after adding files on disk. A search includes unsaved edits in the current file and reads other files from disk.
+- Show line numbers, move, duplicate, delete, join or sort lines, remove duplicates, change case, trim trailing whitespace, convert indentation, and **format JSON**.
 - **Text encoding and line endings** stay intact on save, including detected GBK, UTF-16 and byte order marks. Inserting, deleting or pasting multiple lines preserves the LF, CRLF or CR endings of unaffected lines. Undo restores a deleted line’s original ending even after a save. To convert all line endings, choose a style in the status bar and save. Files with an unknown extension but text content open as plain text.
 - **Encoding checks before saving** catch a leading character that would disappear as a byte order mark, or text that the editor would misread after a change in a legacy encoding. Your edits stay open. Choose **UTF-8 BOM** in the status bar to keep the text readable on reopen.
 
