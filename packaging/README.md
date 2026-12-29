@@ -72,6 +72,31 @@ target and uploads the eight packages and `SHA256SUMS.txt`. It cannot replace ex
 or publish a release. Review the checksums, signing status and platform limitations before
 publishing the draft.
 
+## Verify release packages
+
+Put `SHA256SUMS.txt` and at least one package from the same release in a folder.
+Run the [offline verifier](../scripts/verify-packages.py) with Python 3.11 or newer.
+It checks the full list of eight filenames and hashes each downloaded package.
+Add `--all` if you downloaded all eight. The checksum list must come from a trusted
+source. Matching checksums do not establish a publisher's identity.
+
+```sh
+python3 scripts/verify-packages.py 0.1.7 /path/to/downloads
+```
+
+Maintainers can also verify a draft against a saved GitHub Releases REST API
+response. Use the release's numeric ID and the exact commit from the completed
+build. This checks the draft status, notes, target, uploaded filenames and all
+nine GitHub SHA-256 digests, including the manifest itself.
+
+```sh
+gh api "repos/cfy114514/Weave-Office/releases/$RELEASE_ID" > /tmp/weave-release.json
+python3 scripts/verify-packages.py 0.1.7 /path/to/downloads \
+    --metadata /tmp/weave-release.json --draft --commit "$BUILD_SHA"
+```
+
+Run `python3 scripts/test_verify_packages.py` for the offline regression tests.
+
 ## Local Linux packages
 
 On an x86-64 or ARM64 Linux machine with Python 3.11 or newer and the pinned Rust toolchain,
