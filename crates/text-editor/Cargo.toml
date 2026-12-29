@@ -11,6 +11,7 @@ path = "src/lib.rs"
 egui = { version = "0.37", default-features = false }
 weave-ribbon = { path = "../ribbon" }
 serde_json = "1"
+memchr = "2"
 weave-text-format = { path = "../text-format" }
 tempfile = "3"
 unicode-bidi = { version = "0.3", default-features = false, features = ["hardcoded-data", "std"] }

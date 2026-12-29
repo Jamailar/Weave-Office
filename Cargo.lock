@@ -8136,6 +8136,7 @@ dependencies = [
  "chrono",
  "egui",
  "encoding_rs",
+ "memchr",
  "serde_json",
  "tempfile",
  "unicode-bidi",

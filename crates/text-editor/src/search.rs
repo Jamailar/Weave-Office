@@ -1,10 +1,11 @@
 //! Literal search shared by Find, Replace All and the folder sidebar.
 //! Matches are non-overlapping byte ranges in the *original* UTF-8 text.
 
+use memchr::memchr2_iter;
 use std::collections::VecDeque;
 use std::ops::Range;
 
-/// The match list kept for navigation is bounded. Replace All streams past it.
+/// Preserve the public `edit::find_all` limit for callers requesting a vector.
 pub(crate) const MATCH_LIMIT: usize = 100_000;
 
 pub(crate) struct Matcher<'a> {
@@ -20,6 +21,9 @@ pub(crate) struct Matcher<'a> {
 
 impl<'a> Matcher<'a> {
     pub(crate) fn new(query: &'a str, match_case: bool, whole_word: bool) -> Self {
+        // A query such as "项目" or "2026" cannot gain a match by lowercasing.
+        // Check this shortcut against every Unicode scalar in the tests below.
+        let match_case = match_case || query.chars().all(caseless);
         let needle: Vec<_> = if match_case && !whole_word {
             Vec::new() // str::match_indices handles exact literal matches.
         } else if match_case {
@@ -69,10 +73,78 @@ impl<'a> Matcher<'a> {
             }
             return;
         }
+        // Short needles with an ASCII initial can skip whole blocks of unrelated
+        // text. Stop retrying if the query is long or its initial is too common.
+        let mut resume = 0;
+        if !self.match_case
+            && self.query.len() <= 32
+            && let Some(&initial) = self.query.as_bytes().first()
+            && initial.is_ascii()
+            // These two initials can also originate in K and İ respectively.
+            && match initial.to_ascii_lowercase() {
+                b'k' => !text.contains('K'),
+                b'i' => !text.contains('İ'),
+                _ => true,
+            }
+        {
+            let mut next = 0;
+            for (checked, at) in memchr2_iter(
+                initial.to_ascii_lowercase(),
+                initial.to_ascii_uppercase(),
+                text.as_bytes(),
+            )
+            .enumerate()
+            {
+                if at < next {
+                    continue;
+                }
+                // Stop filtering if the initial is too frequent. The current
+                // candidate is a character boundary after the last emitted hit.
+                if checked >= 16 && at / 6 < checked {
+                    resume = at;
+                    break;
+                }
+                let bytes = &text.as_bytes()[at..];
+                let end = if bytes
+                    .get(..self.query.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(self.query.as_bytes()))
+                {
+                    at + self.query.len()
+                } else if !bytes[..bytes.len().min(self.query.len())].is_ascii()
+                    || !self.query.is_ascii()
+                {
+                    let Some(len) = lowercase_prefix(&text[at..], &self.needle) else {
+                        continue;
+                    };
+                    at + len
+                } else {
+                    continue;
+                };
+                if accept(&(at..end)) {
+                    if !emit(at..end) {
+                        return;
+                    }
+                    next = end;
+                }
+            }
+            if resume == 0 {
+                return;
+            }
+        }
         let mut matched = 0;
-        if text.is_ascii() {
+        if text[resume..].is_ascii() {
+            if !self.match_case
+                && !self.whole_word
+                && (5..=4096).contains(&n)
+                && self.query.is_ascii()
+                && text.len() - resume >= 1024
+            {
+                folded_ascii(text, resume, self.query, emit);
+                return;
+            }
             // On ASCII input character and byte positions agree.
-            for (i, byte) in text.bytes().enumerate() {
+            for (i, byte) in text[resume..].bytes().enumerate() {
+                let i = i + resume;
                 let ch = if self.match_case {
                     byte
                 } else {
@@ -116,7 +188,8 @@ impl<'a> Matcher<'a> {
             }
             true
         };
-        for (at, original) in text.char_indices() {
+        for (at, original) in text[resume..].char_indices() {
+            let at = at + resume;
             let end = at + original.len_utf8();
             if self.match_case || original.is_ascii() {
                 let ch = if self.match_case {
@@ -141,6 +214,59 @@ impl<'a> Matcher<'a> {
     }
 }
 
+/// Search a bounded lowercase copy when a common prefix defeats the filter.
+/// Adjacent blocks overlap by one less than the query length. If a hit crosses
+/// the boundary, start after that hit to keep the results non-overlapping.
+fn folded_ascii(
+    text: &str,
+    mut start: usize,
+    query: &str,
+    mut emit: impl FnMut(Range<usize>) -> bool,
+) {
+    const BLOCK: usize = 32 * 1024;
+    let pattern = query.to_ascii_lowercase();
+    let finder = memchr::memmem::Finder::new(&pattern);
+    let width = BLOCK + pattern.len() - 1;
+    let mut window = Vec::with_capacity(width.min(text.len() - start));
+    while start < text.len() {
+        window.clear();
+        window.extend_from_slice(&text.as_bytes()[start..text.len().min(start + width)]);
+        window.make_ascii_lowercase();
+        let mut next = start + BLOCK;
+        for offset in finder.find_iter(&window) {
+            let at = start + offset;
+            let end = at + pattern.len();
+            if !emit(at..end) {
+                return;
+            }
+            next = next.max(end);
+        }
+        start = next;
+    }
+}
+
+fn caseless(c: char) -> bool {
+    c.to_lowercase().eq([c]) && c.to_uppercase().eq([c])
+}
+
+/// Verify a candidate whose spelling may change length on lowercasing.
+/// Finishing halfway through a lowercase expansion is not a match.
+fn lowercase_prefix(text: &str, mut needle: &[char]) -> Option<usize> {
+    for (at, c) in text.char_indices() {
+        for lower in c.to_lowercase() {
+            let (&expected, rest) = needle.split_first()?;
+            if lower != expected {
+                return None;
+            }
+            needle = rest;
+        }
+        if needle.is_empty() {
+            return Some(at + c.len_utf8());
+        }
+    }
+    None
+}
+
 fn advance(needle: &[char], prefix: &[usize], mut matched: usize, ch: char) -> usize {
     while matched != 0 && needle[matched] != ch {
         matched = prefix[matched - 1];
@@ -158,6 +284,109 @@ fn word_boundaries(text: &str, range: &Range<usize>) -> bool {
 mod tests {
     use super::*;
     use crate::edit::find_all;
+
+    #[test]
+    fn unicode_lowercase_respects_fast_path_assumptions() {
+        for c in (0..=char::MAX as u32).filter_map(char::from_u32) {
+            let first = c.to_lowercase().next().unwrap();
+            if first != c {
+                assert!(!caseless(first), "{c:?} lowers to {first:?}");
+            }
+            if !c.is_ascii() && first.is_ascii() {
+                assert!(
+                    matches!((c, first), ('İ', 'i') | ('K', 'k')),
+                    "{c:?} lowers to {first:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn folded_windows_preserve_crossing_matches_and_early_exit() {
+        for size in [5, 9, 32, 33, 65, 257, 4096, 4097] {
+            let query = format!("{}B", "A".repeat(size - 1));
+            for gap in [0, 1, 17, size / 2, size - 1] {
+                let text = format!(
+                    "{}b{}b{}b{}b",
+                    "a".repeat(32768 + gap),
+                    "A".repeat(size - 1),
+                    "A".repeat(65536 + gap),
+                    "a".repeat(size),
+                );
+                let expected: Vec<_> = text
+                    .to_ascii_uppercase()
+                    .match_indices(&query)
+                    .map(|(at, _)| at..at + size)
+                    .collect();
+                let mut matcher = Matcher::new(&query, false, false);
+                assert_eq!(matcher.first(&text), expected.first().cloned());
+                assert_eq!(find_all(&text, &query, false, false), expected);
+            }
+            let text = "a".repeat(100_077);
+            let query = "A".repeat(size);
+            let hits = find_all(&text, &query, false, false);
+            assert_eq!(hits.len(), text.len() / size);
+            assert!(
+                hits.iter()
+                    .enumerate()
+                    .all(|(i, r)| *r == (i * size..(i + 1) * size))
+            );
+        }
+    }
+
+    #[test]
+    fn switching_from_candidates_to_kmp_keeps_offsets_and_boundaries() {
+        let text = format!("a aa x{}a aa a İ Aa", "a".repeat(100));
+        for query in ["a", "Aa", "A a", "a i\u{307}"] {
+            for whole in [false, true] {
+                let mut filter = Matcher::new(query, false, whole);
+                let mut expected = Vec::new();
+                let lower: String = text.chars().flat_map(char::to_lowercase).collect();
+                let mut from = 0;
+                for (i, _) in lower.char_indices() {
+                    if i < from || !lower[i..].starts_with(&query.to_lowercase()) {
+                        continue;
+                    }
+                    let end = i + query.len();
+                    if !whole || word_boundaries(&lower, &(i..end)) {
+                        from = end;
+                        let original =
+                            |at: usize| at - usize::from(lower[..at].contains('\u{307}'));
+                        expected.push(original(i)..original(end));
+                    }
+                }
+                let mut found = Vec::new();
+                filter.visit(&text, |r| {
+                    found.push(r);
+                    true
+                });
+                assert_eq!(found, expected, "{query:?} / whole {whole}");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_search_accepts_mixed_case_across_byte_length_changes() {
+        for (text, query, expected) in [
+            (
+                "Straße straße STRAẞE",
+                "sTraße",
+                vec!["Straße", "straße", "STRAẞE"],
+            ),
+            ("AaKaK", "ak", vec!["aK", "aK"]),
+            ("aKaK", "aK", vec!["aK", "aK"]),
+            ("xİxixI", "xi", vec!["xi", "xI"]),
+            ("xİxi\u{307}xI", "xİ", vec!["xİ", "xi\u{307}"]),
+            ("xİxi\u{307}xI", "xi\u{307}", vec!["xİ", "xi\u{307}"]),
+            ("中文程序中文", "中文", vec!["中文", "中文"]),
+        ] {
+            let ranges = find_all(text, query, false, false);
+            assert_eq!(
+                ranges.into_iter().map(|r| &text[r]).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn lowered_matches_must_start_and_end_on_original_character_boundaries() {
