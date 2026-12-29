@@ -1,6 +1,7 @@
 //! Capture a read-only PDF snapshot on the owning thread. Search on a
 //! worker or in the CLI with a single renderer and one page of text at a time.
 use super::{Hit, Scanner};
+use crate::error::CliError;
 use pdfcraft_render::{DestView, PageRenderer, PageText, RenderConfig, RenderRequest, RequestKind};
 use std::{
     ops::{ControlFlow, Range},
@@ -76,34 +77,113 @@ impl PdfText {
         })
     }
 
-    pub fn scan(&self, scanner: &mut Scanner<'_>) -> Result<ControlFlow<()>, String> {
+    fn renderer(&self) -> PageRenderer {
         let config = RenderConfig {
             password: self.password.clone(),
             ..Default::default()
         };
-        let mut renderer = PageRenderer::new(self.bytes.clone(), config);
+        PageRenderer::new(self.bytes.clone(), config)
+    }
+
+    fn extract(renderer: &mut PageRenderer, page: usize) -> Result<Arc<PageText>, String> {
+        let result = renderer.render(RenderRequest {
+            page,
+            kind: RequestKind::Text,
+            tile: None,
+            scale: 1.0,
+            tag: 0,
+            preview: false,
+        });
+        if let Some(e) = result.error {
+            return Err(format!("page {}: {e}", page + 1));
+        }
+        Ok(result.text.unwrap_or_default())
+    }
+
+    /// Keep at most one page of glyphs per renderer, regardless of the number
+    /// of pages in the PDF. Only one string per worker waits in a queue. Reading
+    /// the channels in turn preserves page and error order. Dropping the readers
+    /// on any failure also releases writers blocked on a full channel.
+    pub(crate) fn for_each_page(
+        &self,
+        consume: impl FnMut(usize, &str) -> Result<(), CliError>,
+    ) -> Result<(), CliError> {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8);
+        self.extract_ordered(workers, consume)
+    }
+
+    fn extract_ordered(
+        &self,
+        workers: usize,
+        mut consume: impl FnMut(usize, &str) -> Result<(), CliError>,
+    ) -> Result<(), CliError> {
+        use std::{sync::mpsc, thread};
+        let failed = |e| CliError::new("engine", e);
+        if self.pages < 8 || workers == 1 {
+            let mut renderer = self.renderer();
+            for page in 0..self.pages {
+                let text = Self::extract(&mut renderer, page)
+                    .map_err(failed)?
+                    .plain_text();
+                consume(page, &text)?;
+            }
+            return Ok(());
+        }
+        thread::scope(|scope| {
+            let mut readers = Vec::with_capacity(workers);
+            for first in 0..workers {
+                let (tx, rx) = mpsc::sync_channel(1);
+                readers.push(rx);
+                thread::Builder::new().spawn_scoped(scope, move || {
+                    let mut renderer = self.renderer();
+                    for page in (first..self.pages).step_by(workers) {
+                        let result =
+                            Self::extract(&mut renderer, page).map(|text| text.plain_text());
+                        let stop = result.is_err();
+                        if tx.send(result).is_err() || stop {
+                            return;
+                        }
+                    }
+                })?;
+            }
+            for page in 0..self.pages {
+                let result = readers[page % workers].recv().map_err(|_| {
+                    CliError::new(
+                        "engine",
+                        format!("page {} extraction interrupted", page + 1),
+                    )
+                })?;
+                consume(page, &result.map_err(failed)?)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Preserve the separator between pages, including empty pages.
+    pub(crate) fn write_text(&self, writer: &mut impl std::io::Write) -> Result<(), CliError> {
+        self.for_each_page(|page, text| {
+            if page != 0 {
+                writer.write_all(b"\n\x0c\n")?;
+            }
+            writer.write_all(text.trim_end().as_bytes())?;
+            Ok(())
+        })
+    }
+
+    pub fn scan(&self, scanner: &mut Scanner<'_>) -> Result<ControlFlow<()>, String> {
+        let mut renderer = self.renderer();
         for page in 0..self.pages {
             if (scanner.cancel)() {
                 return Ok(ControlFlow::Break(()));
             }
-            let result = renderer.render(RenderRequest {
-                page,
-                kind: RequestKind::Text,
-                tile: None,
-                scale: 1.0,
-                tag: 0,
-                preview: false,
-            });
-            if let Some(e) = result.error {
-                return Err(format!("page {}: {e}", page + 1));
-            }
-            if let Some(text) = result.text {
-                let first = scanner.matches.len();
-                let flow = scanner.page(page, &text.plain_text());
-                self.attach(&text, &mut scanner.matches[first..]);
-                if flow.is_break() {
-                    return Ok(flow);
-                }
+            let text = Self::extract(&mut renderer, page)?;
+            let first = scanner.matches.len();
+            let flow = scanner.page(page, &text.plain_text());
+            self.attach(&text, &mut scanner.matches[first..]);
+            if flow.is_break() {
+                return Ok(flow);
             }
         }
         Ok(ControlFlow::Continue(()))
@@ -151,6 +231,41 @@ impl PdfText {
 mod tests {
     use super::*;
     use pdfcraft_render::TextGlyph;
+
+    #[test]
+    fn a_failed_consumer_stops_serial_and_parallel_extraction_on_the_same_page() {
+        use crate::{Doc, Kind, edit};
+        let mut doc = Doc::blank(Kind::Pdf, None).unwrap();
+        for _ in 0..23 {
+            edit::add(
+                &mut doc,
+                "/",
+                "page",
+                &edit::Position::Before("/page[1]".into()),
+                &serde_json::Map::new(),
+            )
+            .unwrap();
+        }
+        let source = doc.pdf_text().unwrap();
+        for workers in [1, 2, 3, 8] {
+            let mut seen = Vec::new();
+            let failure = source
+                .extract_ordered(workers, |index, text| {
+                    assert!(text.is_empty());
+                    seen.push(index);
+                    if index == 4 {
+                        return Err(CliError::new("io", "destination full"));
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(failure.code, "io");
+            assert_eq!(seen, [0, 1, 2, 3, 4]);
+        }
+        let mut bytes = Vec::new();
+        source.write_text(&mut bytes).unwrap();
+        assert_eq!(bytes, b"\n\x0c\n".repeat(23));
+    }
 
     #[test]
     fn maps_utf8_ranges_to_glyphs_with_newlines_inferred_gaps_and_ligatures() {

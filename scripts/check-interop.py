@@ -344,7 +344,41 @@ class Documents(unittest.TestCase):
                 else:
                     self.assertEqual(reply["code"], "permission_denied")
                     self.assertNotIn("RZ-0815", json.dumps(reply))
+                for mode in ("text", "outline"):
+                    page = self.cli("view", path, mode, "--password", "reader", success=allow)
+                    self.assertEqual("RZ-0815" in json.dumps(page), allow)
+                output = self.folder / f"提取-{allow}.txt"
+                reply = self.cli("export", path, output, "--password", "reader", success=allow)
+                self.assertEqual(output.exists(), allow)
+                if allow:
+                    self.assertIn(b"RZ-0815", output.read_bytes())
+                else:
+                    self.assertNotIn("RZ-0815", json.dumps(reply))
                 self.assertEqual(path.read_bytes(), before)
+
+    def test_pdf_text_keeps_blank_pages_and_original_order(self):
+        path = self.folder / "批次明细.pdf"
+        doc = canvas.Canvas(str(path), pagesize=(612, 792))
+        pages = []
+        for i in range(1, 52):
+            blank = i in (1, 10, 11, 51)
+            message = "" if blank else f"Invoice {i:04d} / ZX-{i * 37}"
+            if not blank:
+                doc.drawString(45, 640, message)
+            pages.append(message)
+            doc.showPage()
+        doc.save()
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        expected = "\n\f\n".join(pages)
+        self.assertEqual(self.cli("view", path, "text"), expected)
+        self.assertEqual(
+            self.cli("view", path, "outline"),
+            [f'/page[{i}] 612x792pt "{line}"' for i, line in enumerate(pages, 1)],
+        )
+        dest = self.folder / "批次明细.txt"
+        self.cli("export", path, dest)
+        self.assertEqual(dest.read_bytes(), expected.encode())
+        self.assertEqual(before, (path.read_bytes(), path.stat().st_mtime_ns))
 
     def test_pdf_single_page_rotation(self):
         path = self.folder / "多页 合同.pdf"

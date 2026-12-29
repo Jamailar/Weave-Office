@@ -68,7 +68,9 @@ impl ShapeField {
             return None;
         }
         if let Some((row, col)) = self.cell {
-            let ShapeKind::Table(t) = &item.kind else { return None };
+            let ShapeKind::Table(t) = &item.kind else {
+                return None;
+            };
             Some(t.rows.get(row)?.cells.get(col)?.text.text())
         } else {
             Some(item.text.as_ref()?.text())
@@ -267,10 +269,21 @@ impl<'a> Scanner<'a> {
         ControlFlow::Continue(())
     }
 
-    fn shape(&mut self, item: &Shape, slide: usize, shape: usize, path: &mut Vec<usize>) -> ControlFlow<()> {
+    fn shape(
+        &mut self,
+        item: &Shape,
+        slide: usize,
+        shape: usize,
+        path: &mut Vec<usize>,
+    ) -> ControlFlow<()> {
         let field = |cell| Location::Shape {
-            slide, shape,
-            field: ShapeField { id: item.id, children: path.clone(), cell }
+            slide,
+            shape,
+            field: ShapeField {
+                id: item.id,
+                children: path.clone(),
+                cell,
+            },
         };
         if let Some(text) = &item.text {
             self.field(&text.text(), || field(None))?;

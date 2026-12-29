@@ -192,6 +192,7 @@ weave-office set 明细.tsv '/sheet[1]/B2' 'text=已发货' --out 更新.tsv
 - 电子表格支持保存为 XLSX。另存到其他目录时，会按最终文件所在的目录调整指向其他工作簿的相对链接。XLS 和 ODS 只支持导入，编辑后可加 `--out 新表.xlsx`。
 - 演示文稿可保存为 PPTX。PPT、PPTM 和 ODP 只支持导入。导出单页图片可用 `weave-office export 演示.pptx 第2页.png --page 2`，也支持 JPEG。暂不支持导出 SVG。
 - PDF 编辑后可用 `--out 副本.pdf` 保存。转成其他格式请用 `export`，支持 PNG、TXT、DOCX、PPTX、RTF、HTML 和 Markdown。导出 PNG 时可用 `--page` 指定页码，从 1 开始。
+- 用 `weave-office export 合同.pdf 合同.txt` 提取允许复制的文本层。按原顺序写入各页，页间插入换行、换页符和换行（`\n\f\n`），保留空白页的位置。多页提取时只保留少量页面的字形，导出失败时不会把部分结果发布为目标文件。`view 合同.pdf text` 也按这一顺序返回全文。
 
 ## 实现
 

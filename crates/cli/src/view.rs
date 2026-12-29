@@ -142,25 +142,16 @@ pub(crate) fn numbered(
 // ------------------------------------------------------------------ PDF
 
 pub(crate) fn page_count(doc: &Doc) -> Result<usize, CliError> {
-    if let Doc::Pdf { automation, id } = doc
-        && let Some(d) = automation.session().docs().iter().find(|d| d.id.0 == *id)
-    {
-        return Ok(d.info.pages.len());
-    }
-    Err(CliError::new("engine", "no PDF document"))
+    Ok(doc.pdf_document()?.info.pages.len())
 }
 
 fn pdf_get(doc: &mut Doc, path: &str, steps: &[Step]) -> Result<Value, CliError> {
     let n = numbered(path, steps, "page", page_count(doc)?)?;
-    let Doc::Pdf { automation, id } = doc else {
-        return Err(CliError::new("engine", "no PDF document"));
-    };
-    let p = automation
-        .session()
-        .docs()
-        .iter()
-        .find(|d| d.id.0 == *id)
-        .and_then(|d| d.info.pages.get(n - 1))
+    let p = doc
+        .pdf_document()?
+        .info
+        .pages
+        .get(n - 1)
         .ok_or_else(|| CliError::new("engine", "no PDF page"))?;
     let mut page = json!({"page":n, "label":p.label, "width":p.width, "height":p.height,
                           "rotation":p.rotation, "path":format!("/page[{n}]")});
@@ -307,31 +298,16 @@ pub fn outline(doc: &mut Doc) -> Result<Vec<String>, CliError> {
             }
         }
         Kind::Pdf => {
-            let tree = doc.inspect()?;
-            let texts = doc.execute("text_extract", json!({}))?;
-            let texts = texts["pages"].as_array().map_or(&[][..], Vec::as_slice);
-            for (i, p) in tree
-                .get("pages")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .enumerate()
-            {
-                let (w, h) = (
-                    p.get("width").and_then(Value::as_f64).unwrap_or(0.0),
-                    p.get("height").and_then(Value::as_f64).unwrap_or(0.0),
-                );
-                let first = texts
-                    .get(i)
-                    .and_then(|t| t.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+            let pages = &doc.pdf_document()?.info.pages;
+            doc.pdf_text()?.for_each_page(|i, text| {
+                let (w, h) = (pages[i].width, pages[i].height);
                 lines.push(format!(
                     "/page[{}] {w:.0}x{h:.0}pt \"{}\"",
                     i + 1,
-                    clip(first, 60)
+                    clip(text, 60)
                 ));
-            }
+                Ok(())
+            })?;
         }
     }
     Ok(lines)

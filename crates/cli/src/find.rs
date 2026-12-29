@@ -138,16 +138,7 @@ fn source(
 }
 
 fn pdf(scanner: &mut Scanner<'_>, doc: &Doc) -> Result<ControlFlow<()>, CliError> {
-    let Doc::Pdf { automation, id } = doc else {
-        return Err(CliError::new("engine", "no PDF document"));
-    };
-    let file = automation
-        .session()
-        .docs()
-        .iter()
-        .find(|d| d.id.0 == *id)
-        .ok_or_else(|| CliError::new("engine", "no PDF document"))?;
-    PdfText::new(file)
+    PdfText::new(doc.pdf_document()?)
         .map_err(|e| CliError::new("permission_denied", e))?
         .scan(scanner)
         .map_err(|e| CliError::new("engine", e))
@@ -185,7 +176,10 @@ fn address(location: &Location) -> (String, std::borrow::Cow<'static, str>) {
             slide,
             shape,
             field,
-        } => (format!("/slide[{}]/shape[{}]", slide + 1, shape + 1), field.to_string().into()),
+        } => (
+            format!("/slide[{}]/shape[{}]", slide + 1, shape + 1),
+            field.to_string().into(),
+        ),
         Location::Notes { slide } => (format!("/slide[{}]", slide + 1), "notes".into()),
         Location::Page { page } => (format!("/page[{}]", page + 1), "text".into()),
     }

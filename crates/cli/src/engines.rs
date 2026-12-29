@@ -536,13 +536,11 @@ impl Doc {
                     std::fs::write(path, png)?;
                     Ok(json!({"path": text, "page": page.unwrap_or(1)}))
                 } else if matches!(ext.as_str(), "txt" | "text") {
-                    let v = pdf_value(
-                        automation
-                            .call("text_extract", &json!({"doc": *id}))
-                            .map_err(pdf_error)?,
-                    );
-                    let body = pdf_text(&v);
-                    std::fs::write(path, body)?;
+                    use std::io::{BufWriter, Write};
+                    let source = self.pdf_text()?;
+                    let mut file = BufWriter::new(std::fs::File::create(path)?);
+                    source.write_text(&mut file)?;
+                    file.flush()?;
                     Ok(json!({"path": text}))
                 } else if ext != "pdf" {
                     let v = automation
@@ -559,19 +557,29 @@ impl Doc {
         }
     }
 
+    pub(crate) fn pdf_document(&self) -> Result<&pdfcraft_engine::Document, CliError> {
+        if let Doc::Pdf { automation, id } = self
+            && let Some(file) = automation.session().docs().iter().find(|d| d.id.0 == *id)
+        {
+            return Ok(file);
+        }
+        Err(engine("no PDF document"))
+    }
+
+    pub(crate) fn pdf_text(&self) -> Result<crate::content::PdfText, CliError> {
+        crate::content::PdfText::new(self.pdf_document()?).map_err(engine)
+    }
+
     /// The document's text: paragraphs (documents), tab-separated cells (spreadsheets), slide
     /// text (presentations) or page text (PDF).
     pub fn text(&mut self) -> Result<String, CliError> {
         match self {
             Doc::Word(s) => Ok(word_text(s)?.replace("\r\n", "\n")),
             Doc::Sheet(_) | Doc::Slides(_) => crate::view::text(self),
-            Doc::Pdf { automation, id } => {
-                let v = pdf_value(
-                    automation
-                        .call("text_extract", &json!({"doc": *id}))
-                        .map_err(pdf_error)?,
-                );
-                Ok(pdf_text(&v))
+            Doc::Pdf { .. } => {
+                let mut out = Vec::new();
+                self.pdf_text()?.write_text(&mut out)?;
+                String::from_utf8(out).map_err(engine)
             }
         }
     }
@@ -870,27 +878,6 @@ fn pdf_value(content: Vec<pdfcraft_automation::Content>) -> Value {
     } else {
         Value::Array(parts)
     }
-}
-
-/// The text of a `text_extract` reply.
-fn pdf_text(v: &Value) -> String {
-    if let Some(pages) = v.get("pages").and_then(Value::as_array) {
-        return pages
-            .iter()
-            .map(|p| {
-                p.get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .trim_end()
-                    .to_string()
-            })
-            .collect::<Vec<_>>()
-            .join("\n\u{c}\n");
-    }
-    v.get("text")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
 }
 
 #[cfg(test)]
