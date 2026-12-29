@@ -1,6 +1,7 @@
 mod close;
 mod closed_tabs;
 mod compare;
+mod pdf_files;
 mod preferences;
 mod recent;
 mod restore;
@@ -152,6 +153,7 @@ pub struct WeaveApp {
     tab_view_width: f32,
     tab_search: Option<tab_search::Search>,
     closed_tabs: closed_tabs::ClosedTabs,
+    pdf_image_notices: std::collections::HashSet<TabId>,
     reveal_tab: Option<TabId>,
     control_click: bool,
     #[cfg(target_os = "macos")]
@@ -264,6 +266,7 @@ impl WeaveApp {
             tab_view_width: 0.0,
             tab_search: None,
             closed_tabs: Default::default(),
+            pdf_image_notices: Default::default(),
             reveal_tab: None,
             control_click: false,
             #[cfg(target_os = "macos")]
@@ -602,12 +605,7 @@ impl WeaveApp {
                 .get(&tab)
                 .ok_or_else(|| "文件已关闭，选择结果未应用".to_string())
                 .and_then(|document| document.file_services.complete(request, paths)),
-            FilePurpose::Pdf { tab, request } => {
-                match self.host.documents.get_mut(&tab).map(|doc| &mut doc.editor) {
-                    Some(crate::editor::Editor::Pdf(app)) => app.hosted_file_result(request, paths),
-                    _ => Err("文件已关闭，选择结果未应用".into()),
-                }
-            }
+            FilePurpose::Pdf { tab, request } => self.complete_pdf_file(tab, request, paths),
             FilePurpose::Open => {
                 if let Some(paths) = paths {
                     self.actions.extend(paths.into_iter().map(Action::Open));
@@ -1864,6 +1862,7 @@ impl eframe::App for WeaveApp {
         #[cfg(not(target_os = "macos"))]
         let _ = (frame, bar);
         self.show_recovery_warning(ui);
+        self.show_pdf_image_notice(ui);
         let blocked = self.host_dialog_open();
         self.remember_dialog_focus(&ctx);
         let mut row_commands = Vec::new();
@@ -3730,6 +3729,7 @@ mod tests {
             tab_view_width: 0.0,
             tab_search: None,
             closed_tabs: Default::default(),
+            pdf_image_notices: Default::default(),
             reveal_tab: None,
             control_click: false,
             #[cfg(target_os = "macos")]

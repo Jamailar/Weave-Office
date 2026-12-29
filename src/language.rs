@@ -117,6 +117,10 @@ pub fn tr(text: &str) -> &str {
             "Plain text cannot be saved directly as an Office document or PDF. Use .txt or another text extension."
         }
         "请使用 .{ext} 格式保存" => "Save in .{ext} format",
+        "知道了" => "Dismiss",
+        "原图仍可能从 PDF 中提取。请勿用替换图片隐藏敏感信息。" => {
+            "The original image may still be extractable. Do not rely on replacement for redaction."
+        }
         "保存目标必须是普通文件" => "Choose a regular file as the destination",
         "替换已有文件？" => "Replace existing file?",
         "目标文件已变化，请重新核对" => {

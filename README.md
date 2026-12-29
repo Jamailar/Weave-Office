@@ -74,7 +74,7 @@ The **＋** button on the tab bar opens the New panel, grouped into Office docum
 - **Documents:** paragraph and character formatting, styles, tables, images, headers and footers, page breaks; WMF/EMF pictures; PDF export and printing.
 - **Spreadsheets:** multiple sheets, formulas, number formats, borders and merged cells; mixed Latin and CJK text aligned on a shared baseline; PDF export (with embedded CJK fonts) and CSV.
 - **Presentations:** slides, shapes, text boxes, images and layouts; slideshow and export.
-- **PDF:** a real editor, not just a viewer. Edit existing text and images, add text and images, annotate (notes, text boxes, markup, shapes and replies), fill in text, and insert, delete, reorder, rotate, crop, extract and split pages. See [PDF capabilities](docs/pdf-capabilities.md) (Chinese).
+- **PDF** supports editing existing text and images, adding text and images, annotations (notes, text boxes, markup, shapes and replies), text entry, and inserting, deleting, reordering, rotating, cropping, extracting and splitting pages. **The original image may still be recoverable after replacement.** Avoid using image replacement to conceal sensitive information. See [PDF capabilities](docs/pdf-capabilities.md) (Chinese).
 
 All four run in a single process and share one host:
 

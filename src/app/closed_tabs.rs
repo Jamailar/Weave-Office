@@ -50,6 +50,7 @@ impl WeaveApp {
             CloseResult::Missing => {}
         }
         self.panes.forget(id);
+        self.pdf_image_notices.remove(&id);
         true
     }
 
