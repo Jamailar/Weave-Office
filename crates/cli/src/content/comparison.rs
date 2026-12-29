@@ -2,6 +2,10 @@
 //! Keep only changed fields once both input models have been traversed.
 use super::{Blocks, Hit, Location, PdfAnchor, PdfText, Presentation, Visit, Workbook, preview};
 use crate::error::CliError;
+use crate::{
+    engines::{Doc, Kind},
+    view,
+};
 use std::{collections::HashMap, ops::ControlFlow};
 use weave_text_format::diff::{MAX_BYTES, MAX_LINES};
 
@@ -108,6 +112,27 @@ fn stopped(cancel: &dyn Fn() -> bool) -> CliError {
 }
 
 impl Fields {
+    /// Extract the same fields from a headless file as from an editor
+    /// snapshot. A PDF must pass the copy-permission check on both paths.
+    pub fn from_document(
+        doc: &Doc,
+        formulas: bool,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Self, CliError> {
+        let pdf;
+        let model = match doc.kind() {
+            Kind::Word => Model::Word(view::word::blocks(doc)?),
+            Kind::Sheet => Model::Sheet(view::sheet::workbook(doc)?),
+            Kind::Slides => Model::Slides(view::slides::deck(doc)?),
+            Kind::Pdf => {
+                pdf = PdfText::new(doc.pdf_document()?)
+                    .map_err(|e| CliError::new("permission_denied", e))?;
+                Model::Pdf(&pdf)
+            }
+        };
+        Self::read(model, formulas, cancel)
+    }
+
     pub fn read(
         model: Model<'_>,
         formulas: bool,

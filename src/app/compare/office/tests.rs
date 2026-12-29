@@ -156,7 +156,7 @@ fn cancelling_a_comparison_prevents_a_late_reply_from_changing_the_view() {
     };
     let sides = [side(a), side(b)];
     let ctx = egui::Context::default();
-    let old = Worker::start(&ctx, &host, &sides, false).unwrap();
+    let old = Worker::start(&ctx, &host, Sources::Tabs(&sides), false).unwrap();
     let cancelled = old.cancel.clone();
     drop(old);
     assert!(cancelled.load(Ordering::Relaxed));
@@ -165,7 +165,7 @@ fn cancelling_a_comparison_prevents_a_late_reply_from_changing_the_view() {
     view.formulas = true;
     let start = std::time::Instant::now();
     loop {
-        view.tick(&ctx, &host, &sides);
+        view.tick(&ctx, &host, Sources::Tabs(&sides));
         if let State::Ready(result) = &view.state {
             assert!(result.rows.is_empty());
             break;
@@ -174,4 +174,45 @@ fn cancelling_a_comparison_prevents_a_late_reply_from_changing_the_view() {
         assert!(start.elapsed().as_secs() < 5);
         std::thread::yield_now();
     }
+}
+
+#[test]
+fn only_the_reviewed_disk_copy_can_supply_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("比较.xlsx");
+    let mut host = Host::default();
+    let id = workbook(&mut host, &[("B2", "4"), ("C3", "=1+2")]);
+    host.save_as(id, &path).unwrap();
+    let version = DiskVersion::read(&path).unwrap();
+    let before = disk_fields(&version, false, &|| false).unwrap();
+    let editor = &mut host.documents.get_mut(&id).unwrap().editor;
+    editor
+        .command("cell.set", json!({"cell":"B2","input":"5"}))
+        .unwrap();
+    host.save_as(id, &path).unwrap();
+    assert!(matches!(
+        disk_fields(&version, false, &|| false),
+        Err(CHANGED)
+    ));
+    let current = DiskVersion::read(&path).unwrap();
+    assert!(disk_fields(&current, true, &|| true).is_err());
+    let after = disk_fields(&current, false, &|| false).unwrap();
+    let changes = before.compare(after, 100).changes;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].location().address().0, "/sheet[1]/B2");
+    assert_eq!(changes[0].after.as_ref().unwrap().text, "5");
+    let redirected = SaveConflict {
+        tab: id,
+        path: path.with_file_name("another.xlsx"),
+        change: DiskChange::Modified(current),
+    };
+    assert!(matches!(
+        Worker::start(
+            &egui::Context::default(),
+            &host,
+            Sources::Disk(&redirected),
+            false
+        ),
+        Err(CHANGED)
+    ));
 }

@@ -1,10 +1,7 @@
 //! Read-only source-line or document-field comparisons. A matching field
 //! report makes no claim about formatting, layout, images or file bytes.
-use super::{CliError, Kind, Opts, Reply, find, open, view};
-use crate::content::{
-    PdfText,
-    comparison::{Fields, Model},
-};
+use super::{CliError, Kind, Opts, Reply, find, open};
+use crate::content::comparison::Fields;
 use serde_json::{Value, json};
 use std::{fmt::Write, path::Path};
 use weave_text_format::diff::{MAX_BYTES, compare, lines};
@@ -155,19 +152,7 @@ fn sources(o: &Opts, before: &Path, after: &Path, limit: usize) -> Result<Value,
 }
 
 fn collect(o: &Opts, at: usize) -> Result<Fields, CliError> {
-    let doc = open(o, at)?;
-    let pdf;
-    let model = match doc.kind() {
-        Kind::Word => Model::Word(view::word::blocks(&doc)?),
-        Kind::Sheet => Model::Sheet(view::sheet::workbook(&doc)?),
-        Kind::Slides => Model::Slides(view::slides::deck(&doc)?),
-        Kind::Pdf => {
-            pdf = PdfText::new(doc.pdf_document()?)
-                .map_err(|e| CliError::new("permission_denied", e))?;
-            Model::Pdf(&pdf)
-        }
-    };
-    Fields::read(model, o.formulas, &|| false)
+    Fields::from_document(&open(o, at)?, o.formulas, &|| false)
 }
 
 fn operation(missing_left: bool, missing_right: bool) -> &'static str {

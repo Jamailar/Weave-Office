@@ -12,6 +12,7 @@ use weave_cli::content::{
     Hit,
     comparison::{Change, Field, Fields, Model},
 };
+use weave_workspace::{DiskVersion, FileStamp};
 
 mod table;
 #[cfg(test)]
@@ -19,6 +20,33 @@ mod tests;
 
 const FAILED: &str = "无法完整读取两份文档。请检查文件和复制权限。";
 const LARGE: &str = "每份文档最多对比 4 MiB 文字和 10 万个字段。";
+
+/// A read-only disk column has no live editor to reveal. In a save
+/// conflict neither column can navigate away from the pending question.
+#[derive(Clone, Copy)]
+pub(super) enum Sources<'a> {
+    Tabs(&'a [Side; 2]),
+    Disk(&'a SaveConflict),
+}
+
+struct Column<'a> {
+    label: &'a str,
+    path: &'a str,
+    target: Option<TabId>,
+}
+
+enum Other {
+    Tab(Snapshot),
+    Disk(DiskVersion),
+}
+
+impl From<[Snapshot; 2]> for Pair {
+    fn from([left, right]: [Snapshot; 2]) -> Self {
+        Self(left, Other::Tab(right))
+    }
+}
+
+struct Pair(Snapshot, Other);
 
 pub(super) struct Viewer {
     kind: DocumentKind,
@@ -147,13 +175,45 @@ fn collect(
         .map_err(|e| if e.code == "too_large" { LARGE } else { FAILED })
 }
 
+// Some engines load a document by path. Validate the entire read and
+// decoding interval before exposing any text from the second file.
+fn disk_fields(
+    expected: &DiskVersion,
+    formulas: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Fields, &'static str> {
+    let path = expected.path();
+    let verify = || {
+        if cancelled() || !path.canonicalize().is_ok_and(|p| p == path) {
+            return Err(CHANGED);
+        }
+        let stamp = FileStamp::read(path).map_err(|_| CHANGED)?;
+        if !DiskVersion::read(path).is_ok_and(|v| &v == expected) {
+            return Err(CHANGED);
+        }
+        Ok(stamp)
+    };
+    let before = verify()?;
+    let doc = weave_cli::engines::Doc::open(path, None).map_err(|_| FAILED)?;
+    let data = Fields::from_document(&doc, formulas, cancelled)
+        .map_err(|e| if e.code == "too_large" { LARGE } else { FAILED })?;
+    if verify()? != before {
+        return Err(CHANGED);
+    }
+    Ok(data)
+}
+
 fn compare_models(
-    [a, b]: [Snapshot; 2],
+    inputs: impl Into<Pair>,
     formulas: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Results, &'static str> {
+    let Pair(a, b) = inputs.into();
     let a = collect(a, formulas, cancelled)?;
-    let b = collect(b, formulas, cancelled)?;
+    let b = match b {
+        Other::Tab(b) => collect(b, formulas, cancelled)?,
+        Other::Disk(version) => disk_fields(&version, formulas, cancelled)?,
+    };
     let rows = a.compare(b, usize::MAX).changes;
     let mut counts = [rows.len(), 0, 0, 0];
     let mut cache = HashMap::new();
@@ -184,16 +244,29 @@ impl Worker {
     fn start(
         ctx: &egui::Context,
         host: &Host,
-        sides: &[Side; 2],
+        sources: Sources<'_>,
         formulas: bool,
     ) -> Result<Self, &'static str> {
-        let read = |n: usize| {
+        let read = |id| {
             host.documents
-                .get(&sides[n].id)
+                .get(&id)
                 .and_then(|d| Snapshot::read(&d.editor))
                 .ok_or(FAILED)
         };
-        let snapshots = [read(0)?, read(1)?];
+        let snapshots = match sources {
+            Sources::Tabs([a, b]) => Pair::from([read(a.id)?, read(b.id)?]),
+            Sources::Disk(conflict) => {
+                let DiskChange::Modified(version) = &conflict.change else {
+                    return Err(CHANGED);
+                };
+                if version.path() != conflict.path
+                    || host.path(conflict.tab) != Some(version.path())
+                {
+                    return Err(CHANGED);
+                }
+                Pair(read(conflict.tab)?, Other::Disk(version.clone()))
+            }
+        };
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -220,9 +293,9 @@ impl Viewer {
         }
     }
 
-    fn tick(&mut self, ctx: &egui::Context, host: &Host, sides: &[Side; 2]) {
+    fn tick(&mut self, ctx: &egui::Context, host: &Host, sources: Sources<'_>) {
         if matches!(self.state, State::Pending) {
-            self.state = match Worker::start(ctx, host, sides, self.formulas) {
+            self.state = match Worker::start(ctx, host, sources, self.formulas) {
                 Ok(worker) => State::Reading(worker),
                 Err(e) => State::Failed(e),
             };
@@ -253,11 +326,33 @@ impl Viewer {
         &mut self,
         ctx: &egui::Context,
         host: &Host,
-        sides: &[Side; 2],
+        sources: Sources<'_>,
     ) -> (bool, Option<(TabId, Hit)>) {
         let mut back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         let mut jump = None;
-        let id = egui::Id::unique("weave-compare-fields").with((sides[0].id, sides[1].id));
+        let key = egui::Id::unique("weave-compare-fields");
+        let path;
+        let (id, columns) = match sources {
+            Sources::Tabs(sides) => (
+                key.with((sides[0].id, sides[1].id)),
+                sides.each_ref().map(|s| Column {
+                    label: &s.label,
+                    path: &s.path,
+                    target: Some(s.id),
+                }),
+            ),
+            Sources::Disk(review) => {
+                path = tabs::display_path(&review.path);
+                (
+                    key.with(review.tab),
+                    ["编辑中的内容", "磁盘上的内容"].map(|s| Column {
+                        label: tr(s),
+                        path: &path,
+                        target: None,
+                    }),
+                )
+            }
+        };
         egui::Modal::new(id)
             .frame(dialog::frame(ctx))
             .show(ctx, |ui| {
@@ -276,11 +371,11 @@ impl Viewer {
                             }
                         });
                         dialog::body(ui, tr(self.scope()));
-                        self.tick(ctx, host, sides);
+                        self.tick(ctx, host, sources);
                         match &mut self.state {
                             State::Failed(message) => dialog::body(ui, tr(message)),
                             State::Ready(results) => {
-                                jump = results.table(ui, sides, self.formulas);
+                                jump = results.table(ui, &columns, self.formulas);
                             }
                             _ => {
                                 ui.horizontal(|ui| {

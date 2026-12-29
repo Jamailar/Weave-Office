@@ -268,6 +268,9 @@ pub fn tr(text: &str) -> &str {
         "与当前标签对比" => "Compare with Active Tab",
         "与另一标签对比" => "Compare with Other Tab",
         "对比文档内容" => "Compare Content",
+        "只读对比。未提交的输入不参与。↑ ↓ 选差异，按 Esc 返回。" => {
+            "Read-only. Pending input is excluded. ↑ ↓ to select a change, Esc to return."
+        }
         "仅对比公式" => "Formulas only",
         "位置" => "Location",
         "全部差异" => "All changes",

@@ -127,7 +127,7 @@ impl WeaveApp {
                 }
             },
             View::Fields(viewer) => {
-                let (close, hit) = viewer.show(ctx, &self.host, &view.sides);
+                let (close, hit) = viewer.show(ctx, &self.host, office::Sources::Tabs(&view.sides));
                 (
                     close,
                     hit.map(|(id, h)| (id, Action::RevealMatch(id, Box::new(h)))),

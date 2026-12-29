@@ -127,7 +127,7 @@ pub struct WeaveApp {
     close_plan: Option<ClosePlan>,
     close_prompt: Option<TabId>,
     save_conflict: Option<crate::host::SaveConflict>,
-    conflict_preview: Option<compare::Preview>,
+    conflict_preview: Option<compare::DiskPreview>,
     save_all: Option<save_all::Batch>,
     /// Automatic recovery, when this run keeps copies of unsaved documents.
     recovery: Option<crate::recovery::Recovery>,

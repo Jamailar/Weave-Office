@@ -23,7 +23,7 @@ impl Watch {
 }
 
 enum Review {
-    Compare(PathBuf, Box<compare::Preview>),
+    Compare(SaveConflict, Box<compare::DiskPreview>),
     Reload(SaveConflict),
 }
 
@@ -73,10 +73,12 @@ impl WeaveApp {
             .unwrap_or_default();
         let heading = format!("{message}  ·  {title}");
         let mut choice = None;
-        let can_compare = compare::Preview::supported(&self.host, &review);
+        let compare = compare::DiskPreview::label(&self.host, &review);
         let can_reload = self.host.can_reload(id);
         let mut controls = |ui: &mut egui::Ui| {
-            if can_compare && ui.button(tr("对比文本")).clicked() {
+            if let Some(label) = compare
+                && ui.button(tr(label)).clicked()
+            {
                 choice = Some(Choice::Compare);
             }
             if can_reload && ui.button(tr("重新加载…")).clicked() {
@@ -169,9 +171,9 @@ impl WeaveApp {
             return Ok(());
         }
         match choice {
-            Choice::Compare if compare::Preview::supported(&self.host, &review) => {
-                let view = compare::Preview::load(&self.host, &review);
-                self.external.dialog = Some(Review::Compare(review.path, Box::new(view)));
+            Choice::Compare if compare::DiskPreview::label(&self.host, &review).is_some() => {
+                let view = compare::DiskPreview::load(&self.host, &review);
+                self.external.dialog = Some(Review::Compare(review, Box::new(view)));
             }
             Choice::Reload if self.host.can_reload(id) => {
                 self.external.dialog = Some(Review::Reload(review));
@@ -199,7 +201,7 @@ impl WeaveApp {
             return false;
         }
         let close = match review {
-            Review::Compare(path, preview) => preview.show(ctx, path),
+            Review::Compare(review, preview) => preview.show(ctx, &self.host, review),
             Review::Reload(review) => match confirm_reload(ctx, &review.path) {
                 None => false,
                 Some(false) => true,

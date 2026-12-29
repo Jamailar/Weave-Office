@@ -24,7 +24,46 @@ const TOO_LARGE: &str = "仅预览不超过 4 MiB、10 万行的文本。请另�
 const CHANGED: &str = "磁盘版本已变化或无法读取。请重新检查文件。";
 const INVALID: &str = "无法读取文本，请另存副本后对比。";
 
-pub(super) struct Preview(Result<Comparison, &'static str>);
+struct Preview(Result<Comparison, &'static str>);
+
+/// The same read-only comparison is available from the external-edit notice
+/// and from a save prompt. Neither can resolve a pending save or move tabs.
+pub(super) struct DiskPreview(DiskView);
+
+enum DiskView {
+    Text(Box<Preview>),
+    Fields(office::Viewer),
+}
+
+impl DiskPreview {
+    pub(super) fn label(host: &Host, review: &SaveConflict) -> Option<&'static str> {
+        if !matches!(review.change, DiskChange::Modified(_)) {
+            return None;
+        }
+        host.documents.get(&review.tab)?;
+        Some(if Preview::supported(host, review) {
+            "对比文本"
+        } else {
+            "对比文档内容"
+        })
+    }
+
+    pub(super) fn load(host: &Host, review: &SaveConflict) -> Self {
+        if !Preview::supported(host, review)
+            && let Some(tab) = host.workspace.tab(review.tab)
+        {
+            return Self(DiskView::Fields(office::Viewer::new(tab.kind)));
+        }
+        Self(DiskView::Text(Box::new(Preview::load(host, review))))
+    }
+
+    pub(super) fn show(&mut self, ctx: &egui::Context, host: &Host, review: &SaveConflict) -> bool {
+        match &mut self.0 {
+            DiskView::Text(view) => view.show(ctx, &review.path),
+            DiskView::Fields(view) => view.show(ctx, host, office::Sources::Disk(review)).0,
+        }
+    }
+}
 
 enum Choice {
     Stay,

@@ -34,7 +34,7 @@ fn label(ui: &egui::Ui, rect: Rect, text: &str, size: f32, color: Color32) {
     paint(ui, rect, job);
 }
 
-fn header(ui: &mut egui::Ui, sides: &[Side; 2]) {
+fn header(ui: &mut egui::Ui, sides: &[Column<'_>; 2]) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
     let parts = columns(rect);
     ui.painter()
@@ -48,11 +48,10 @@ fn header(ui: &mut egui::Ui, sides: &[Side; 2]) {
     );
     for i in 0..2 {
         let cell = parts[i + 1];
-        label(ui, cell, &sides[i].label, 13.0, ui.visuals().text_color());
+        label(ui, cell, sides[i].label, 13.0, ui.visuals().text_color());
         let response = ui.interact(cell, response.id.with(i), Sense::hover());
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &sides[i].label));
-        response.on_hover_text(&sides[i].path);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, sides[i].label));
+        response.on_hover_text(sides[i].path);
     }
 }
 
@@ -72,7 +71,12 @@ impl Entry {
         describe_location(&cell.hit.location, cell.hit.line, cell.hit.column)
     }
 
-    fn row(&self, ui: &mut egui::Ui, sides: &[Side; 2], selected: Option<usize>) -> Option<usize> {
+    fn row(
+        &self,
+        ui: &mut egui::Ui,
+        sides: &[Column<'_>; 2],
+        selected: Option<usize>,
+    ) -> Option<usize> {
         let (rect, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
         let parts = columns(rect);
@@ -102,7 +106,12 @@ impl Entry {
                 label(ui, cell_rect, "—", 13.0, weak);
                 continue;
             };
-            let button = ui.interact(cell_rect, response.id.with(i), Sense::click());
+            let link = sides[i].target.is_some();
+            let button = ui.interact(
+                cell_rect,
+                response.id.with(i),
+                if link { Sense::click() } else { Sense::hover() },
+            );
             let active = selected == Some(i);
             let color = colors[i];
             let fill = if button.hovered() {
@@ -121,7 +130,11 @@ impl Entry {
             paint(ui, cell_rect, cell.sample.text(ui, color));
             button.widget_info(|| {
                 egui::WidgetInfo::selected(
-                    egui::Role::Button,
+                    if link {
+                        egui::Role::Button
+                    } else {
+                        egui::Role::Label
+                    },
                     true,
                     active,
                     format!(
@@ -130,14 +143,17 @@ impl Entry {
                     ),
                 )
             });
-            let response = button
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_ui(|ui| {
-                    ui.set_max_width(420.0);
-                    ui.label(RichText::new(&sides[i].label).strong());
-                    ui.label(&title);
-                    ui.add(egui::Label::new(cell.sample.text(ui, color)).wrap());
-                });
+            let button = if link {
+                button.on_hover_cursor(egui::CursorIcon::PointingHand)
+            } else {
+                button
+            };
+            let response = button.on_hover_ui(|ui| {
+                ui.set_max_width(420.0);
+                ui.label(RichText::new(sides[i].label).strong());
+                ui.label(&title);
+                ui.add(egui::Label::new(cell.sample.text(ui, color)).wrap());
+            });
             if response.clicked() {
                 clicked = Some(i);
             }
@@ -175,7 +191,7 @@ impl Results {
     pub(super) fn table(
         &mut self,
         ui: &mut egui::Ui,
-        sides: &[Side; 2],
+        sides: &[Column<'_>; 2],
         formulas: bool,
     ) -> Option<(TabId, Hit)> {
         if self.rows.is_empty() {
@@ -228,7 +244,7 @@ impl Results {
             if key(Key::ArrowRight) {
                 self.column = 1;
             }
-            jump = key(Key::Enter);
+            jump = sides[self.column].target.is_some() && key(Key::Enter);
         });
         self.snap_column();
         header(ui, sides);
@@ -262,14 +278,18 @@ impl Results {
             &format!(
                 "{} / {count}    {}",
                 self.current + 1,
-                tr("点击任一侧定位。↑ ↓ 选差异，← → 选文档，回车打开。")
+                if sides[0].target.is_some() {
+                    tr("点击任一侧定位。↑ ↓ 选差异，← → 选文档，回车打开。")
+                } else {
+                    tr("只读对比。未提交的输入不参与。↑ ↓ 选差异，按 Esc 返回。")
+                }
             ),
         );
         if jump {
             let index = *self.visible.get(self.current)?;
             let column = self.column;
             let cell = self.entry(index).cells[column].as_ref()?;
-            Some((sides[column].id, cell.hit.clone()))
+            Some((sides[column].target?, cell.hit.clone()))
         } else {
             None
         }

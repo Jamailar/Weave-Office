@@ -137,7 +137,7 @@ impl WeaveApp {
             return;
         };
         if let Some(preview) = &mut self.conflict_preview {
-            if preview.show(ctx, &conflict.path) {
+            if preview.show(ctx, &self.host, conflict) {
                 self.conflict_preview = None;
                 ctx.request_repaint();
             }
@@ -184,8 +184,8 @@ impl WeaveApp {
                         );
                     });
                 let mut viewing = false;
-                if compare::Preview::supported(&self.host, conflict) {
-                    let button = ui.button(tr("对比文本"));
+                if let Some(label) = compare::DiskPreview::label(&self.host, conflict) {
+                    let button = ui.button(tr(label));
                     viewing = button.has_focus();
                     compare = button.clicked();
                 }
@@ -216,7 +216,7 @@ impl WeaveApp {
                 };
             });
         if compare && decision.is_none() {
-            self.conflict_preview = Some(compare::Preview::load(&self.host, conflict));
+            self.conflict_preview = Some(compare::DiskPreview::load(&self.host, conflict));
             ctx.request_repaint();
         }
         if let Some(decision) = decision {

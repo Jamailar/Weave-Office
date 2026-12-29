@@ -207,7 +207,10 @@ fn escape_from_the_viewer_returns_to_the_question_even_when_closing() {
     app.advance_close(&ctx);
     assert_eq!(app.close_prompt, Some(id));
     assert!(!app.save(id, false).unwrap());
-    app.conflict_preview = Some(preview(&app));
+    app.conflict_preview = Some(DiskPreview::load(
+        &app.host,
+        app.save_conflict.as_ref().unwrap(),
+    ));
     let frame = |app: &mut WeaveApp, key: Option<Key>| {
         let raw = egui::RawInput {
             events: key
