@@ -25,7 +25,7 @@ impl ClosedTabs {
 impl WeaveApp {
     /// Called only after the entire close plan succeeded. A cancelled
     /// multi-tab close must not put any of the still-open files in history.
-    pub(super) fn close_approved_tab(&mut self, id: TabId, quit: bool) -> bool {
+    pub(super) fn close_approved_tab(&mut self, id: TabId, quit: bool, discard: bool) -> bool {
         let previous = if quit {
             None
         } else {
@@ -37,7 +37,7 @@ impl WeaveApp {
                 .find(|(_, tab)| tab.id == id)
                 .and_then(|(index, tab)| tab.path.clone().map(|path| (path, index)))
         };
-        match self.host.close(id, true) {
+        match self.host.close(id, discard) {
             CloseResult::Closed => {
                 if let Some((path, index)) = previous {
                     self.closed_tabs.record(path, index);
@@ -119,6 +119,7 @@ mod tests {
             ids: vec![first, second, fourth],
             index: 3,
             quit: false,
+            ..Default::default()
         });
         app.advance_close(&ctx);
         assert_eq!(app.host.workspace.active(), Some(third));
@@ -162,9 +163,9 @@ mod tests {
         app.reopen_closed_tab().unwrap();
         assert!(app.host.dirty(id));
         // After an explicit discard the next open reads the file again.
-        assert!(app.close_approved_tab(id, false));
+        assert!(app.close_approved_tab(id, false, true));
         let blank = app.host.new_document(DocumentKind::PlainText).unwrap();
-        assert!(app.close_approved_tab(blank, false));
+        assert!(app.close_approved_tab(blank, false, true));
         fs::write(temp.path().join("原稿.txt"), "current").unwrap();
         app.reopen_closed_tab().unwrap();
         assert_eq!(names(&app), ["原稿.txt"]);
@@ -183,7 +184,7 @@ mod tests {
         let b = open(&mut app, dir.path(), "b.txt");
         let c = open(&mut app, dir.path(), "c.txt");
         for id in [a, b, c] {
-            assert!(app.close_approved_tab(id, false));
+            assert!(app.close_approved_tab(id, false, true));
         }
         app.open_path(&dir.path().join("b.txt")).unwrap();
         fs::remove_file(dir.path().join("c.txt")).unwrap();
@@ -216,7 +217,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut app = test_app(Host::default());
         let id = open(&mut app, temp.path(), "closed.txt");
-        assert!(app.close_approved_tab(id, false));
+        assert!(app.close_approved_tab(id, false, true));
         let ctx = egui::Context::default();
         let shifted = |key| egui::Event::Key {
             key,
@@ -234,7 +235,7 @@ mod tests {
         app.process_actions(&ctx);
         assert_eq!(names(&app), ["closed.txt"]);
         ctx.end_pass().textures_delta.clear();
-        assert!(app.close_approved_tab(app.host.workspace.active().unwrap(), false));
+        assert!(app.close_approved_tab(app.host.workspace.active().unwrap(), false, true));
         app.dispatch_requests(
             &ctx,
             vec![("file.reopen_closed".into(), serde_json::Value::Null)],

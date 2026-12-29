@@ -1,3 +1,4 @@
+mod close;
 mod closed_tabs;
 mod restore;
 mod save;
@@ -15,6 +16,7 @@ use crate::{
     file_dialog::{FileDialog, FileDialogMode, FileDialogOptions, FileDialogResult},
     host::{Host, extension},
 };
+use close::{ClosePlan, WindowClose};
 use eframe::egui::{self, Color32, Key, RichText};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -46,15 +48,6 @@ enum Action {
     Split(crate::panes::SplitAxis, Option<TabId>, Option<u64>),
     ShowInPane(u64, TabId),
     ClosePane(u64),
-}
-struct ClosePlan {
-    ids: Vec<TabId>,
-    index: usize,
-    quit: bool,
-}
-enum WindowClose {
-    Tab(TabId),
-    Quit,
 }
 #[derive(Clone, Copy)]
 enum FilePurpose {
@@ -726,11 +719,7 @@ impl WeaveApp {
                 Action::Close(ids, quit) => {
                     self.host.prepare_close(&ids);
                     if !self.stop_close_for_background(&ids) {
-                        self.close_plan = Some(ClosePlan {
-                            ids,
-                            index: 0,
-                            quit,
-                        });
+                        self.close_plan = Some(ClosePlan::new(ids, quit));
                     }
                     Ok(())
                 }
@@ -772,209 +761,6 @@ impl WeaveApp {
         self.actions = deferred_opens;
         self.host.sync_dirty();
         if processed_action {
-            ctx.request_repaint();
-        }
-    }
-    fn begin_close(&mut self, id: Option<TabId>, quit: bool) {
-        if !self.receive_sheet_transfers() {
-            return;
-        }
-        if self
-            .print_dialog
-            .as_ref()
-            .is_some_and(|dialog| !dialog.can_close())
-        {
-            return;
-        }
-        self.print_dialog = None;
-        self.save_conflict = None;
-        self.cancel_file_dialogs();
-        self.receive_generated();
-        let ids: Vec<_> = id.map(|id| vec![id]).unwrap_or_else(|| {
-            self.host
-                .workspace
-                .tabs()
-                .iter()
-                .map(|tab| tab.id)
-                .collect()
-        });
-        self.host.prepare_close(&ids);
-        if self.stop_close_for_background(&ids) {
-            return;
-        }
-        if let Some(plan) = &mut self.close_plan {
-            if quit && !plan.quit {
-                plan.ids = self
-                    .host
-                    .workspace
-                    .tabs()
-                    .iter()
-                    .map(|tab| tab.id)
-                    .collect();
-                plan.index = 0;
-                plan.quit = true;
-                self.close_prompt = None;
-                self.close_focus = None;
-            }
-            return;
-        }
-        self.new_picker = false;
-        self.preferences = false;
-        self.about = false;
-        self.close_plan = Some(ClosePlan {
-            ids,
-            index: 0,
-            quit,
-        });
-    }
-    fn stop_close_for_background(&mut self, ids: &[TabId]) -> bool {
-        let Some(id) = self.host.pending_background(ids) else {
-            return false;
-        };
-        let title = self
-            .host
-            .workspace
-            .tab(id)
-            .map(|tab| tab.title.as_str())
-            .unwrap_or(tr("文档"));
-        self.error = Some(format!(
-            "“{title}”仍有后台任务或待处理的结果。请等待完成，或回到该标签完成处理后再关闭。"
-        ));
-        self.close_plan = None;
-        self.close_prompt = None;
-        self.close_focus = None;
-        true
-    }
-    /// A close plan freezes input and checks dirty flags before the editor runs.
-    /// Let edits delivered alongside the close request reach the document first.
-    fn window_close(&mut self, ctx: &egui::Context, request: WindowClose) {
-        if !self.host_dialog_open()
-            && self.live_editor()
-            && ctx.input(|input| {
-                input.events.iter().any(|event| {
-                    matches!(
-                        event,
-                        egui::Event::Text(_)
-                            | egui::Event::Paste(_)
-                            | egui::Event::Cut
-                            | egui::Event::Ime(_)
-                            | egui::Event::Key { pressed: true, .. }
-                    )
-                })
-            })
-        {
-            if !matches!(self.close_after_input, Some(WindowClose::Quit)) {
-                self.close_after_input = Some(request);
-            }
-            ctx.request_repaint();
-        } else {
-            self.start_window_close(request);
-        }
-    }
-    fn start_window_close(&mut self, request: WindowClose) {
-        match request {
-            WindowClose::Tab(id) => self.begin_close(Some(id), false),
-            WindowClose::Quit => self.begin_close(None, true),
-        }
-    }
-    fn request_quit(&mut self, ctx: &egui::Context) {
-        crate::native_file_panel::reveal_app();
-        self.window_close(ctx, WindowClose::Quit);
-        // Native menu and Dock quit also arrive while eframe suspends UI for hidden windows.
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        ctx.request_repaint();
-    }
-    fn receive_generated(&mut self) {
-        let before = self.host.workspace.tabs().len();
-        let errors = self.host.receive_generated_pdfs();
-        if self.host.workspace.tabs().len() != before || !errors.is_empty() {
-            // Previous save/discard choices covered an older set of files and source content.
-            // Keep the entire workspace when a derived document arrives during a close scan.
-            self.close_plan = None;
-            self.close_prompt = None;
-            self.close_focus = None;
-        }
-        if let Some(error) = errors.into_iter().next_back() {
-            self.error = Some(error);
-        }
-    }
-    fn advance_close(&mut self, ctx: &egui::Context) {
-        if !self.receive_sheet_transfers() {
-            return;
-        }
-        if !self.file_dialogs.is_empty() || self.save_conflict.is_some() {
-            return;
-        }
-        self.receive_generated();
-        if let Some(ids) = self.close_plan.as_ref().map(|plan| plan.ids.clone())
-            && self.stop_close_for_background(&ids)
-        {
-            return;
-        }
-        if self.close_prompt.is_some() {
-            return;
-        }
-        let Some(plan) = &self.close_plan else {
-            return;
-        };
-        if plan.index >= plan.ids.len() {
-            if let Some(plan) = self.close_plan.take() {
-                for id in &plan.ids {
-                    if !self.close_approved_tab(*id, plan.quit) {
-                        self.collapse_panes_after_close();
-                        return;
-                    }
-                }
-                self.collapse_panes_after_close();
-                if plan.quit {
-                    self.allow_exit = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
-            return;
-        }
-        let Some(id) = plan.ids.get(plan.index).copied() else {
-            return;
-        };
-        if !self.host.documents.contains_key(&id) {
-            if let Some(p) = self.close_plan.as_mut() {
-                p.index += 1;
-            }
-            ctx.request_repaint();
-            return;
-        }
-        if self.host.workspace.active() != Some(id) {
-            self.host.workspace.activate(id);
-            ctx.request_repaint();
-            return;
-        }
-        if self.mounted != Some(id) {
-            ctx.request_repaint();
-            return;
-        }
-        // Ask before committing drafts. Discard must remain available even when a draft
-        // cannot be saved until the editor's own Post/Cancel action has been chosen.
-        if self.host.dirty(id) {
-            self.close_prompt = Some(id);
-            return;
-        }
-        let result = self
-            .host
-            .documents
-            .get_mut(&id)
-            .map(|d| d.editor.flush())
-            .unwrap_or(Ok(()));
-        if let Err(error) = result {
-            self.error = Some(error);
-            self.close_plan = None;
-            return;
-        }
-        if self.host.dirty(id) {
-            self.close_prompt = Some(id);
-        } else if let Some(p) = self.close_plan.as_mut() {
-            p.index += 1;
             ctx.request_repaint();
         }
     }
@@ -2023,7 +1809,7 @@ impl WeaveApp {
                 Some(1) => {
                     self.close_prompt = None;
                     if let Some(p) = self.close_plan.as_mut() {
-                        p.index += 1;
+                        p.discard(id);
                     }
                 }
                 Some(2) => {
@@ -3982,6 +3768,7 @@ mod tests {
             ids: vec![source, target],
             index: 2,
             quit: true,
+            ..Default::default()
         });
         app.advance_close(&egui::Context::default());
         assert!(app.close_plan.is_none());
@@ -4007,6 +3794,7 @@ mod tests {
             ids: vec![source, target],
             index: 2,
             quit: true,
+            ..Default::default()
         });
         app.actions.push_back(Action::Command("edit.undo"));
         app.advance_close(&egui::Context::default());
@@ -4435,6 +4223,11 @@ mod tests {
         let mut host = Host::default();
         let grid = host.new_document(DocumentKind::Spreadsheet).unwrap();
         let word = host.new_document(DocumentKind::Text).unwrap();
+        host.active_mut()
+            .unwrap()
+            .editor
+            .command("text.insert", json!({"text":"Draft"}))
+            .unwrap();
         grid_stop_validation_draft(&mut host, grid);
         host.workspace.activate(grid);
         let mut app = test_app(host);
@@ -4448,7 +4241,7 @@ mod tests {
 
         // The shared prompt's Don't Save choice approves the draft without flushing it.
         app.close_prompt = None;
-        app.close_plan.as_mut().unwrap().index += 1;
+        app.close_plan.as_mut().unwrap().discard(grid);
         app.advance_close(&ctx);
         assert_eq!(app.host.workspace.active(), Some(word));
         assert_eq!(app.mounted, Some(grid));
@@ -4459,6 +4252,8 @@ mod tests {
         );
         assert_grid_stop_draft(&app.host, grid);
         app.advance_close(&ctx);
+        assert_eq!(app.close_prompt.take(), Some(word));
+        app.close_plan.as_mut().unwrap().discard(word);
         assert_eq!(app.close_plan.as_ref().unwrap().index, 2);
         app.advance_close(&ctx);
         assert!(app.allow_exit);
@@ -4480,10 +4275,9 @@ mod tests {
         mount_test_frame(&mut app, &ctx, false);
         app.begin_close(None, true);
         app.advance_close(&ctx);
-        assert_eq!(app.host.workspace.active(), Some(word));
+        // Checking the first, clean file must not unmount a rejected draft.
+        assert_eq!(app.host.workspace.active(), Some(grid));
         assert_eq!(app.mounted, Some(grid));
-        mount_test_frame(&mut app, &ctx, false);
-        app.advance_close(&ctx);
         assert_eq!(app.close_plan.as_ref().unwrap().index, 1);
         app.advance_close(&ctx);
         assert_eq!(app.host.workspace.active(), Some(grid));
@@ -5014,7 +4808,10 @@ mod tests {
         assert!(app.host.documents.contains_key(&id));
         // The user chooses Don't Save; no draft flush can prevent this explicit decision.
         app.close_prompt = None;
-        app.close_plan.as_mut().expect("close transaction").index += 1;
+        app.close_plan
+            .as_mut()
+            .expect("close transaction")
+            .discard(id);
         app.advance_close(&ctx);
         assert!(!app.host.documents.contains_key(&id));
         assert!(!app.allow_exit);
