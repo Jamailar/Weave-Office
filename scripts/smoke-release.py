@@ -16,6 +16,20 @@ import zipfile
 
 
 def check(binary, folder):
+    # Close the read end before launch so this also covers a one-line response.
+    if os.name == "posix":
+        for args, status in [(("--version",), 1), (("help", "agent"), 1),
+                             (("info", "--json"), 2)]:
+            read_end, write_end = os.pipe()
+            os.close(read_end)
+            with os.fdopen(write_end, "wb") as broken:
+                result = subprocess.run(
+                    [str(binary), *args], cwd=folder, stdout=broken,
+                    stderr=subprocess.PIPE, timeout=60,
+                )
+            if result.returncode != status or b"panicked" in result.stderr:
+                raise RuntimeError((args, result.returncode, result.stderr[:500]))
+
     def run(*args, steps=None, expect=0):
         command = ["--json", *args] if "--" in args else [*args, "--json"]
         result = subprocess.run(

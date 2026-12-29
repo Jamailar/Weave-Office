@@ -8,6 +8,46 @@ use super::*;
 mod delimited;
 mod word_tables;
 
+#[test]
+fn output_failures_preserve_the_original_error_status_without_panicking() {
+    struct Closed;
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    struct Buffered(Vec<u8>);
+    impl Write for Buffered {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.write(&data[..data.len().min(2)])
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("disk full"))
+        }
+    }
+    let reply = Outcome {
+        stdout: "中文\n".into(),
+        ..Default::default()
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    assert_eq!(reply.write_to(&mut stdout, &mut stderr), 0);
+    assert_eq!(stdout, reply.stdout.as_bytes());
+    assert_eq!(reply.write_to(&mut Closed, &mut stderr), 1);
+    assert!(stderr.is_empty());
+    let mut buffered = Buffered(Vec::new());
+    assert_eq!(reply.write_to(&mut buffered, &mut stderr), 1);
+    assert_eq!(buffered.0, stdout);
+    assert!(String::from_utf8(stderr).unwrap().contains("disk full"));
+    let usage = CliError::usage("missing file");
+    for json in [true, false] {
+        assert_eq!(failure(&usage, json).write_to(&mut Closed, &mut Closed), 2);
+    }
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn invalid_unicode_arguments_cannot_target_a_different_file() {

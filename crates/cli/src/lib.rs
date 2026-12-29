@@ -14,7 +14,7 @@ pub mod suggest;
 pub mod view;
 
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
@@ -115,13 +115,44 @@ pub struct Outcome {
     pub stderr: String,
 }
 
+impl Outcome {
+    /// Publishing output can fail independently of a completed edit. In
+    /// particular a pipe reader can quit after the first line of a report.
+    pub fn emit(&self) -> i32 {
+        self.write_to(&mut io::stdout().lock(), &mut io::stderr().lock())
+    }
+
+    fn write_to(&self, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+        let mut code = self.code;
+        if !self.stdout.is_empty()
+            && let Err(error) = stdout
+                .write_all(self.stdout.as_bytes())
+                .and_then(|()| stdout.flush())
+        {
+            code = code.max(1);
+            if error.kind() != io::ErrorKind::BrokenPipe {
+                let _ = writeln!(
+                    stderr,
+                    "Could not write command output ({error}). Check saved files before retrying."
+                );
+            }
+        }
+        if !self.stderr.is_empty()
+            && stderr
+                .write_all(self.stderr.as_bytes())
+                .and_then(|()| stderr.flush())
+                .is_err()
+        {
+            code = code.max(1);
+        }
+        code
+    }
+}
+
 /// Run the CLI on `args` (after the program name) and print what it says. Returns the exit
 /// status.
 pub fn main(args: &[OsString]) -> i32 {
-    let out = run_os(args, &mut std::io::stdin());
-    print!("{}", out.stdout);
-    eprint!("{}", out.stderr);
-    out.code
+    run_os(args, &mut std::io::stdin()).emit()
 }
 
 fn requests_json<T: AsRef<OsStr>>(args: &[T]) -> bool {

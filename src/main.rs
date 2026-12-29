@@ -56,24 +56,22 @@ fn main() -> eframe::Result {
     }
     let (files, startup_smoke) = match gui_launch(args) {
         Ok(Launch::Help) => {
-            attach_parent_console();
-            println!(
-                "Weave Office\nUsage: weave-office [--] [FILE...]\nOpen documents, spreadsheets, presentations and PDFs in one workspace.\nUse -- before a list of literal file names.\n\nCommand line (no window): weave-office help"
-            );
-            return Ok(());
+            report(weave_cli::Outcome {
+                stdout: "Weave Office\nUsage: weave-office [--] [FILE...]\nOpen documents, spreadsheets, presentations and PDFs in one workspace.\nUse -- before a list of literal file names.\n\nCommand line (no window): weave-office help\n".into(),
+                ..Default::default()
+            })
         }
-        Ok(Launch::Version) => {
-            attach_parent_console();
-            println!("Weave Office {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
-        }
+        Ok(Launch::Version) => report(weave_cli::Outcome {
+            stdout: format!("Weave Office {}\n", env!("CARGO_PKG_VERSION")),
+            ..Default::default()
+        }),
         Ok(Launch::Files(files)) => (files, false),
         Ok(Launch::Smoke) => (Vec::new(), true),
-        Err(error) => {
-            attach_parent_console();
-            eprintln!("{error}");
-            std::process::exit(2);
-        }
+        Err(error) => report(weave_cli::Outcome {
+            code: 2,
+            stderr: format!("{error}\n"),
+            ..Default::default()
+        }),
     };
     #[cfg(target_os = "macos")]
     let (_registration, inbox) = fmv_macos_events::Registration::install();
@@ -136,6 +134,11 @@ fn main() -> eframe::Result {
             Ok(Box::new(app))
         }),
     )
+}
+
+fn report(outcome: weave_cli::Outcome) -> ! {
+    attach_parent_console();
+    std::process::exit(outcome.emit());
 }
 
 /// A Windows GUI program starts without standard output. When it was started from a console with
