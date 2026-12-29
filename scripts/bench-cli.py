@@ -94,10 +94,19 @@ def summarize(name, timings, repeats):
     return result
 
 
-def verify(path, repeats, extended, save):
+EXPORT_CASES = (
+    ("csv_30000x26", "Z", 26, 30_000, "csv", b","),
+    ("csv_2400x16384", "XFD", 16_384, 2_400, "csv", b","),
+    ("tsv_1200x16384", "XFD", 16_384, 1_200, "tsv", b"\t"),
+)
+
+
+def verify(path, repeats, extended, save, export=False):
     expected = ["xlsx_12_updates", "docx_128_gets"]
     if save:
         expected = [f"save_text_{kib}_kib" for kib in (64, 1024, 8192)]
+    elif export:
+        expected = [case[0] for case in EXPORT_CASES]
     elif extended:
         expected += ["xlsx_780000_tsv", "docx_10000_gets"]
     results = [json.loads(row) for row in path.read_bytes().splitlines()]
@@ -146,11 +155,38 @@ def measure_save(binaries, root, repeats):
         compare(f"save_text_{kib}_kib", binaries, repeats, save)
 
 
-def measure(binaries, repeats, extended=False, save=False):
+def measure_export(binaries, root, repeats):
+    # Each trial creates a fresh output. This measures the export, sync and
+    # atomic publication, without mixing in a previous file's change check.
+    for name, column, width, rows, ext, delimiter in EXPORT_CASES:
+        book = root / f"{name}.xlsx"
+        output = root / f"result.{ext}"
+        run(binaries[0], root, "create", book.name)
+        for address, value in [("A1", 9), (f"{column}{rows}", 1234)]:
+            run(binaries[0], root, "set", book.name, f"/Sheet1/{address}", f"value={value}")
+        original = book.read_bytes()
+        blank = delimiter * (width - 1)
+        expected = b"9" + (blank + b"\r\n") * (rows - 1) + blank + b"1234\r\n"
+
+        def export(binary):
+            output.unlink(missing_ok=True)
+            elapsed, reply = run(binary, root, "export", book.name, output.name)
+            if (reply["result"]["bytes"] != len(expected)
+                    or output.read_bytes() != expected or book.read_bytes() != original):
+                raise RuntimeError(f"{name} verification failed with {binary}")
+            return elapsed
+
+        compare(name, binaries, repeats, export)
+
+
+def measure(binaries, repeats, extended=False, save=False, export=False):
     with tempfile.TemporaryDirectory(prefix="weave-bench-") as directory:
         root = Path(directory)
         if save:
             measure_save(binaries, root, repeats)
+            return
+        if export:
+            measure_export(binaries, root, repeats)
             return
         scenarios = workloads(binaries[0], root)
         if extended:
@@ -180,6 +216,7 @@ if __name__ == "__main__":
     workloads_group = parser.add_mutually_exclusive_group()
     workloads_group.add_argument("--extended", action="store_true", help="also check rectangular TSV and 10,000 paragraph lookups")
     workloads_group.add_argument("--save", action="store_true", help="measure real in-place text saves only")
+    workloads_group.add_argument("--export", action="store_true", help="measure sparse CSV and TSV exports with byte-for-byte verification")
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
@@ -187,10 +224,11 @@ if __name__ == "__main__":
         if args.binary or args.candidate:
             parser.error("--verify takes a report without executables")
         try:
-            verify(args.verify, args.repeats, args.extended, args.save)
+            verify(args.verify, args.repeats, args.extended, args.save, args.export)
         except (KeyError, OSError, TypeError, ValueError, OverflowError) as exc:
             parser.error(f"{args.verify}: {exc}")
     elif not args.binary:
         parser.error("supply an executable or use --verify")
     else:
-        measure([p.resolve(strict=True) for p in [args.binary, args.candidate] if p], args.repeats, args.extended, args.save)
+        measure([p.resolve(strict=True) for p in [args.binary, args.candidate] if p],
+                args.repeats, args.extended, args.save, args.export)

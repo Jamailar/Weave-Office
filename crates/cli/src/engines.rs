@@ -486,16 +486,10 @@ impl Doc {
                 )
                 .map_err(engine),
             Doc::Word(s) => s.run("file.save", &json!({"path": text})).map_err(engine),
-            Doc::Sheet(s) => {
-                let id = match ext.as_str() {
-                    "pdf" => "file.exportPdf",
-                    "csv" => "file.exportCsv",
-                    "html" | "htm" => "file.exportHtml",
-                    _ => "file.save",
-                };
-                s.execute_headless(id, json!({"path": text}))
-                    .map_err(engine)
-            }
+            // Spreadsheet encoders other than PDF use Target::publish_workbook.
+            Doc::Sheet(s) => s
+                .execute_headless("file.exportPdf", json!({"path": text}))
+                .map_err(engine),
             Doc::Slides(s) => {
                 let mut params = json!({"path": text});
                 let picture = matches!(ext.as_str(), "png" | "jpg" | "jpeg");

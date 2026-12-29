@@ -2,6 +2,101 @@ use super::*;
 use std::fs;
 
 #[test]
+fn sparse_exports_match_the_engine_for_display_formats_spills_and_quotes() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut doc = Doc::blank(Kind::Sheet, None).unwrap();
+    let compare = |doc: &mut Doc| {
+        for ext in ["csv", "CSV", "tsv", "TSV", "htm", "HTML"] {
+            let name = format!("report.{ext}");
+            let path = d.join(&name);
+            let wb = crate::view::sheet::workbook(doc).unwrap();
+            let expected = gridcraft_engine::io::save_bytes(wb, &name).unwrap();
+            let result = doc.export(&path, None).unwrap();
+            assert_eq!(result["path"], json!(path));
+            assert_eq!(result["bytes"], expected.len());
+            assert_eq!(fs::read(&path).unwrap(), expected, "{ext}");
+        }
+    };
+    compare(&mut doc);
+    for (cell, input) in [
+        ("B3", "42"),
+        ("C3", "a,b"),
+        ("D3", "quoted \"word\""),
+        ("E3", "line\nbreak"),
+        ("F3", "has\ttab"),
+        ("J10", "=SEQUENCE(4,3)"),
+        ("A16", "FALSE"),
+        ("R18", "=1/0"),
+        ("Q25", "23456789012345"),
+    ] {
+        doc.execute("cell.set", json!({"cell":cell, "input":input}))
+            .unwrap();
+    }
+    doc.execute("home.bold", json!({"range":"W30"})).unwrap();
+    compare(&mut doc);
+    assert!(
+        doc.dirty(),
+        "export must not clear unsaved workbook changes"
+    );
+    let bytes = fs::read_to_string(d.join("report.CSV")).unwrap();
+    assert!(bytes.starts_with(&format!("{}\r\n", ",".repeat(22))));
+    assert!(bytes.contains(",42,\"a,b\",\"quoted \"\"word\"\"\",\"line\nbreak\",has\ttab,"));
+    assert!(bytes.contains(",10,11,12,"));
+    assert!(bytes.contains("23456789012345"));
+    assert!(bytes.ends_with("\r\n"));
+}
+
+#[test]
+fn export_keeps_active_sheet_dialect_and_requested_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("original.csv"), "id;amount\n0007;4.00\n").unwrap();
+    ok(d, &["export", "original.csv", "explicit.CSV"]);
+    assert_eq!(
+        fs::read(d.join("explicit.CSV")).unwrap(),
+        b"id;amount\r\n7;4\r\n"
+    );
+    ok(
+        d,
+        &[
+            "set",
+            "original.csv",
+            "/sheet[1]/B2",
+            "format=0.00",
+            "--out",
+            "formatted.tsv",
+        ],
+    );
+    assert_eq!(
+        fs::read(d.join("formatted.tsv")).unwrap(),
+        b"id\tamount\r\n7\t4.00\r\n"
+    );
+    ok(d, &["create", "two.xlsx"]);
+    ok(d, &["set", "two.xlsx", "/sheet[1]/A1", "text=first"]);
+    ok(d, &["run", "two.xlsx", "home.insertSheet", "name=Second"]);
+    ok(d, &["set", "two.xlsx", "/Second/B2", "text=second"]);
+    ok(d, &["export", "two.xlsx", "active.csv"]);
+    assert_eq!(fs::read(d.join("active.csv")).unwrap(), b",\r\n,second\r\n");
+    assert_eq!(d.read_dir().unwrap().count(), 5);
+}
+
+#[test]
+fn oversize_sparse_export_fails_before_writing_or_replacing_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut doc = Doc::blank(Kind::Sheet, None).unwrap();
+    doc.execute("cell.set", json!({"cell":"XFD1048576", "input":"1"}))
+        .unwrap();
+    let file = d.join("old.CSV");
+    fs::write(&file, "original").unwrap();
+    assert_eq!(doc.export(&file, None).unwrap_err().code, "range_too_large");
+    assert_eq!(fs::read(&file).unwrap(), b"original");
+    assert!(doc.dirty());
+    assert_eq!(d.read_dir().unwrap().count(), 1);
+}
+
+#[test]
 fn edits_retain_original_fields_quotes_and_each_ending() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();

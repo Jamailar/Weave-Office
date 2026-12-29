@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::engines::Doc;
 use crate::error::CliError;
+use gridcraft_engine::io::FileKind;
 use serde_json::{Value, json};
 use weave_workspace::{DiskVersion, PublishError, StagedFile};
 
@@ -236,18 +237,18 @@ impl<'a> Target<'a> {
 
     pub(crate) fn save(self, doc: &mut Doc) -> Result<(), CliError> {
         if let Doc::Sheet(session) = doc
-            && self.is_workbook()
+            && let Some(kind) = self.sheet_format()
         {
-            return self.publish_workbook(session).map(drop);
+            return self.publish_workbook(session, kind, false).map(drop);
         }
         self.publish(|staged| doc.write(staged))
     }
 
     pub(crate) fn export(self, doc: &mut Doc, page: Option<u64>) -> Result<Value, CliError> {
         if let Doc::Sheet(session) = doc
-            && self.is_workbook()
+            && let Some(kind) = self.sheet_format()
         {
-            return self.publish_workbook(session);
+            return self.publish_workbook(session, kind, true);
         }
         let path = self.requested;
         self.publish(|staged| {
@@ -261,35 +262,49 @@ impl<'a> Target<'a> {
         })
     }
 
-    fn is_workbook(&self) -> bool {
-        use gridcraft_engine::io::FileKind;
-        matches!(
-            FileKind::from_path(&self.requested.to_string_lossy()),
-            Some(FileKind::Xlsx | FileKind::Json)
-        )
+    fn sheet_format(&self) -> Option<FileKind> {
+        FileKind::from_path(&self.requested.to_string_lossy()).filter(|kind| {
+            matches!(
+                kind,
+                FileKind::Xlsx | FileKind::Json | FileKind::Csv | FileKind::Tsv | FileKind::Html
+            )
+        })
     }
 
     // GridCraft rebases external links to the folder passed to its encoder. Give it
     // the actual destination and stage only the bytes, keeping the original name
     // for embedded workbook references and the Excel package type.
-    fn publish_workbook(self, session: &mut gridcraft_engine::Session) -> Result<Value, CliError> {
+    fn publish_workbook(
+        self,
+        session: &mut gridcraft_engine::Session,
+        kind: FileKind,
+        export: bool,
+    ) -> Result<Value, CliError> {
         use gridcraft_engine::io;
         let path = self.requested.to_string_lossy().into_owned();
         let doc = session
             .doc_mut()
             .map_err(|e| CliError::new("engine", e.to_string()))?;
-        let bytes = io::save_file_bytes(&doc.wb, &path)
-            .map_err(|e| CliError::new("engine", e.to_string()))?;
-        self.publish(|staged| Ok(std::fs::write(staged, &bytes)?))?;
+        let bytes = self.publish(|staged| {
+            if matches!(kind, FileKind::Csv | FileKind::Tsv) {
+                return delimited::write_export(staged, &doc.wb, kind == FileKind::Tsv);
+            }
+            let bytes = io::save_file_bytes(&doc.wb, &path)
+                .map_err(|e| CliError::new("engine", e.to_string()))?;
+            std::fs::write(staged, &bytes)?;
+            Ok(bytes.len())
+        })?;
 
         // Match file.save's clean snapshot and CELL("filename") only after publication.
-        let file = io::source_path(&path);
-        if doc.wb.source_path != file {
-            std::sync::Arc::make_mut(&mut doc.wb).source_path = file;
+        if !export || matches!(kind, FileKind::Xlsx | FileKind::Json) {
+            let file = io::source_path(&path);
+            if doc.wb.source_path != file {
+                std::sync::Arc::make_mut(&mut doc.wb).source_path = file;
+            }
+            doc.saved = doc.wb.clone();
+            doc.path = Some(path.clone());
         }
-        doc.saved = doc.wb.clone();
-        doc.path = Some(path.clone());
-        Ok(json!({"path": path, "bytes": bytes.len()}))
+        Ok(json!({"path": path, "bytes": bytes}))
     }
 }
 

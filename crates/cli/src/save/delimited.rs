@@ -14,6 +14,9 @@ use gridcraft_xlsx::{CsvOptions, MAX_CSV_BYTES};
 use std::sync::Arc;
 use weave_text_format::{Format, LineEnding, TextEncoding};
 
+mod export;
+pub(super) use export::write_export;
+
 pub(crate) fn is_delimited(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("tsv"))
@@ -150,12 +153,19 @@ fn append(out: &mut String, s: &str) -> Result<(), CliError> {
     Ok(())
 }
 
+enum Quoting {
+    /// Retain quotes and avoid changing the detected dialect on reopen.
+    Edit(bool),
+    /// Match explicit Save As exports, including minimal quoting.
+    Export(char),
+}
+
 fn write_value(
     out: &mut String,
     wb: &Workbook,
     sheet: &Sheet,
     c: CellRef,
-    quoted: bool,
+    quoting: Quoting,
 ) -> Result<(), CliError> {
     let format = wb.styles.get(sheet.style_id(c)).num_fmt.as_str();
     let value = match sheet.value_ref(c) {
@@ -164,12 +174,14 @@ fn write_value(
         }
         _ => display::value_text(wb, sheet, c),
     };
-    // Quote every possible separator. Otherwise the next open may choose
-    // a different delimiter, especially in a file with one column.
-    if !quoted
-        && !value.contains([',', ';', '\t', '\n', '\r', '"'])
-        && !value.starts_with('\u{feff}')
-    {
+    let quoted = match quoting {
+        Quoting::Edit(keep) => {
+            keep || value.contains([',', ';', '\t', '\n', '\r', '"'])
+                || value.starts_with('\u{feff}')
+        }
+        Quoting::Export(delimiter) => value.contains([delimiter, '\r', '\n', '"']),
+    };
+    if !quoted {
         return append(out, &value);
     }
     append(out, "\"")?;
@@ -233,7 +245,7 @@ fn render(bytes: &[u8], before: &Workbook, wb: &Workbook) -> Result<Vec<u8>, Cli
                 if unchanged(before, old, wb, sheet, c) {
                     append(&mut out, raw)?;
                 } else {
-                    write_value(&mut out, wb, sheet, c, raw.starts_with('"'))?;
+                    write_value(&mut out, wb, sheet, c, Quoting::Edit(raw.starts_with('"')))?;
                 }
                 if next.peek() == Some(&c) {
                     next.next();
@@ -257,7 +269,7 @@ fn render(bytes: &[u8], before: &Workbook, wb: &Workbook) -> Result<Vec<u8>, Cli
                 return Err(too_large());
             }
             out.extend(std::iter::repeat_n(delim as char, count as usize));
-            write_value(&mut out, wb, sheet, c, false)?;
+            write_value(&mut out, wb, sheet, c, Quoting::Edit(false))?;
             col = c.col + 1;
         }
         if ending.is_empty()

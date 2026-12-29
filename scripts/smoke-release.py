@@ -85,6 +85,10 @@ def check(binary, folder):
     run("export", orders.name, "orders.xlsx", "--csv-as-text")
     if run("get", "orders.xlsx", "/sheet[1]/A2:B2")["values"] != [["0007", "4.00"]]:
         raise ValueError("CSV text import converted the ID or amount")
+    run("export", "orders.xlsx", "normalized.CSV")
+    expected_csv = 'id,amount,note\r\n0007,4.00,"new;""item"""\r\n0009,2.10,"two\nlines"\r\n'
+    if (folder / "normalized.CSV").read_bytes() != expected_csv.encode():
+        raise ValueError("CSV export changed quoting, multiline fields or typed values")
 
     sparse = "Sparse.xlsx"
     run("create", sparse)
@@ -101,6 +105,9 @@ def check(binary, folder):
             != [("A1", 9), ("C1", 11), ("B3", True), ("XFD1048576", "最后")]
             or cells[1]["formula"] != "=A1+2" or cells[2]["value"] is not True):
         raise ValueError(f"Unexpected sparse sheet result: {data}")
+    refused = run("export", sparse, "too-wide.tsv", expect=1)
+    if refused["code"] != "range_too_large" or (folder / "too-wide.tsv").exists():
+        raise ValueError("Oversized TSV export created a file or reported the wrong error")
 
     note = folder / "用户笔记.txt"
     note.write_bytes("开头\r\n保留🐦\r\n".encode("utf-8"))
