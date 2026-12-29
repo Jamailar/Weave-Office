@@ -5,7 +5,7 @@
 //! applies the difference to the text as one edit, so undo, saving and the source view all
 //! keep working on the text. The edited tree is kept (not parsed again) so the selection's
 //! nodes stay valid; a change made elsewhere (undo, the source view) parses the text again
-//! and carries the selection over by path.
+//! and carries the selection over by text position or tree path.
 
 use crate::RichApp;
 use crate::dom::{Document, ROOT};
@@ -93,31 +93,70 @@ impl Toggle {
     }
 }
 
+/// A formatting edit can split one text node into many or wrap it in a
+/// span. On undo/redo those paths disappear, but positions in the unchanged
+/// text stream still identify the same characters. Other source edits keep
+/// using the structural anchors, clamped to valid UTF-8 boundaries.
+fn remap_selection(old: &Document, new: &Document, sel: Selection) -> Option<Selection> {
+    fn runs(doc: &Document) -> Vec<(usize, &str)> {
+        doc.descendants(ROOT)
+            .into_iter()
+            .filter_map(|node| doc.text(node).map(|s| (node, s)))
+            .collect()
+    }
+    fn remap(from: &[(usize, &str)], to: &[(usize, &str)], pos: Pos) -> Option<Pos> {
+        let i = from.iter().position(|&(node, _)| node == pos.node)?;
+        let mut n = pos.offset + from[..i].iter().map(|(_, s)| s.len()).sum::<usize>();
+        for &(node, text) in to {
+            // At a formatting boundary, stay on the same side as the old caret.
+            if n < text.len() || (n == text.len() && pos.offset > 0) {
+                return Some(Pos::new(node, n));
+            }
+            n -= text.len();
+        }
+        None
+    }
+    if old.text(sel.anchor.node).is_some() && old.text(sel.focus.node).is_some() {
+        let before = runs(old);
+        let after = runs(new);
+        if before
+            .iter()
+            .flat_map(|(_, s)| s.bytes())
+            .eq(after.iter().flat_map(|(_, s)| s.bytes()))
+            && let (Some(anchor), Some(focus)) = (
+                remap(&before, &after, sel.anchor),
+                remap(&before, &after, sel.focus),
+            )
+        {
+            return Some(Selection { anchor, focus });
+        }
+    }
+    Some(Selection {
+        anchor: Anchor::of(old, sel.anchor).resolve(new)?,
+        focus: Anchor::of(old, sel.focus).resolve(new)?,
+    })
+}
+
 impl RichApp {
     /// Parse the text again if it changed outside the design view, carrying the selection.
     pub(crate) fn sync_document(&mut self) {
-        if self.cache.doc.is_some() && self.cache.text == self.source.text() {
+        if self.cache.doc.is_some() && self.cache.generation == self.source.generation() {
             return;
         }
-        let anchors = match (&self.cache.doc, self.cache.selection) {
-            (Some(doc), Some(sel)) => {
-                Some((Anchor::of(doc, sel.anchor), Anchor::of(doc, sel.focus)))
-            }
-            _ => None,
-        };
-        let text = self.source.text().to_string();
-        let doc = Document::parse(&text);
+        self.reparse_document();
+    }
+
+    fn reparse_document(&mut self) {
+        let doc = Document::parse_indexed(self.source.text(), &mut self.cache.ranges);
         self.cache.has_scripts = doc.has_scripts_or_stylesheets();
-        self.cache.selection = anchors.and_then(|(a, f)| {
-            Some(Selection {
-                anchor: a.resolve(&doc)?,
-                focus: f.resolve(&doc)?,
-            })
-        });
+        if let (Some(old), Some(sel)) = (&self.cache.doc, self.cache.selection) {
+            self.cache.selection = remap_selection(old, &doc, sel);
+        }
         self.cache.doc = Some(doc);
-        self.cache.text = text;
-        self.cache.page = None;
+        self.cache.generation = self.source.generation();
+        self.cache.invalidate_page();
         self.cache.styles = None;
+        self.cache.selected_style = None;
     }
 
     /// The parsed document (parsed again if the text changed).
@@ -131,7 +170,14 @@ impl RichApp {
     }
 
     pub fn set_selection(&mut self, selection: Option<Selection>) {
-        self.cache.selection = selection;
+        self.sync_document();
+        let doc = self.cache.doc.as_ref().expect("synced");
+        self.cache.selection = selection.and_then(|sel| {
+            Some(Selection {
+                anchor: sel.anchor.clamped(doc)?,
+                focus: sel.focus.clamped(doc)?,
+            })
+        });
     }
 
     /// The selection, or a caret at the start of the body when there is none.
@@ -152,32 +198,35 @@ impl RichApp {
         let doc = self.cache.doc.as_mut().expect("synced");
         let (start, end) = edit::ordered(doc, sel.anchor, sel.focus);
         let selection = change(doc, start, end);
-        let text = doc.serialize();
+        let (text, live) = doc.serialize_indexed(&mut self.cache.ranges);
+        let compact = doc.nodes.len() > live.saturating_mul(2).saturating_add(64);
         self.cache.selection = Some(selection);
         self.commit(text, typing);
+        if compact {
+            self.reparse_document();
+        }
     }
 
     /// Make `text` the file's text as one edit (typing merges with the typing before it).
     fn commit(&mut self, text: String, typing: bool) {
         let old = self.source.text();
         if old == text {
+            // A no-op property removal can still split text at the two
+            // selection boundaries. Discard those transient nodes before
+            // reusing cached layout and computed styles.
+            self.reparse_document();
             return;
         }
-        let prefix = common_prefix(old, &text);
-        let suffix = common_suffix(&old[prefix..], &text[prefix..]);
-        let edit = Edit {
-            range: prefix..old.len() - suffix,
-            text: text[prefix..text.len() - suffix].to_string(),
-            selection: TextSelection::caret(text.len() - suffix),
-        };
+        let edit = difference(old, &text, 0);
         if typing {
             self.source.apply_typing(edit, self.cache.time);
         } else {
             self.source.apply(edit);
         }
-        self.cache.text = text;
-        self.cache.page = None;
+        self.cache.generation = self.source.generation();
+        self.cache.invalidate_page();
         self.cache.styles = None;
+        self.cache.selected_style = None;
         self.cache.has_scripts = self
             .cache
             .doc
@@ -185,33 +234,79 @@ impl RichApp {
             .is_some_and(Document::has_scripts_or_stylesheets);
     }
 
+    /// A change inside a non-empty text run cannot change the tree,
+    /// inherited styles or neighboring paragraphs. Patch just its source
+    /// bytes, leaving unrelated markup (including its spelling) untouched.
+    fn edit_run(&mut self, start: Pos, end: Pos, text: &str) -> bool {
+        if start.node != end.node {
+            return false;
+        }
+        let node = start.node;
+        let Some(range) = self.cache.ranges.get(node) else {
+            return false;
+        };
+        let Some(old) = self.source.text().get(range.clone()) else {
+            return false;
+        };
+        let Some(doc) = self.cache.doc.as_mut() else {
+            return false;
+        };
+        let Some(run) = doc.text_mut(node) else {
+            return false;
+        };
+        // An empty or whitespace-only remainder can need wrapper cleanup,
+        // a placeholder line break, or a different caret node.
+        if run[..start.offset].trim().is_empty() && run[end.offset..].trim().is_empty() {
+            return false;
+        }
+        run.replace_range(start.offset..end.offset, "");
+        let caret = edit::insert_text(doc, start, text);
+        self.cache.selection = Some(Selection::caret(caret));
+        self.cache.selected_style = None;
+        let new = doc.serialize_node(node);
+        if new != old {
+            let patch = difference(old, &new, range.start);
+            self.source.apply_typing(patch, self.cache.time);
+            self.cache.ranges.resize(node, new.len());
+            self.cache.generation = self.source.generation();
+            self.cache.invalidate_run(node);
+        }
+        true
+    }
+
     /// Type text over the selection.
     pub fn type_text(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
-        self.change(true, |doc, start, end| {
-            let at = edit::delete_range(doc, start, end);
-            Selection::caret(edit::insert_text(doc, at, text))
-        });
+        let sel = self.selection_or_start();
+        let (start, end) = edit::ordered(self.document(), sel.anchor, sel.focus);
+        if !self.edit_run(start, end, text) {
+            self.change(true, |doc, start, end| {
+                let at = edit::delete_range(doc, start, end);
+                Selection::caret(edit::insert_text(doc, at, text))
+            });
+        }
     }
 
-    /// Backspace (`forward` false) or Delete.
+    /// Backspace (forward false) or Delete.
     pub fn delete(&mut self, forward: bool) {
-        self.change(true, |doc, start, end| {
-            if start != end {
-                return Selection::caret(edit::delete_range(doc, start, end));
-            }
-            let range = if forward {
-                edit::forward_range(doc, start)
-            } else {
-                edit::backward_range(doc, start)
-            };
-            match range {
-                Some((a, b)) => Selection::caret(edit::delete_range(doc, a, b)),
-                None => Selection::caret(start),
-            }
-        });
+        let sel = self.selection_or_start();
+        let doc = self.document();
+        let range = if !sel.is_empty() {
+            Some(edit::ordered(doc, sel.anchor, sel.focus))
+        } else if forward {
+            edit::forward_range(doc, sel.focus)
+        } else {
+            edit::backward_range(doc, sel.focus)
+        };
+        if let Some((start, end)) = range
+            && !self.edit_run(start, end, "")
+        {
+            self.change(true, |doc, _, _| {
+                Selection::caret(edit::delete_range(doc, start, end))
+            });
+        }
     }
 
     /// Enter splits the paragraph; Shift+Enter breaks the line.
@@ -243,10 +338,7 @@ impl RichApp {
         self.sync_document();
         let sel = self.cache.selection.filter(|s| !s.is_empty())?;
         let doc = self.cache.doc.as_ref()?;
-        Some((
-            edit::range_html(doc, sel.anchor, sel.focus),
-            edit::range_text(doc, sel.anchor, sel.focus),
-        ))
+        Some(edit::clipboard_content(doc, sel.anchor, sel.focus))
     }
 
     /// Put the selection on the clipboard. Returns the plain text when no host clipboard
@@ -303,7 +395,33 @@ impl RichApp {
         if sel.is_empty() {
             return styles.get(sel.focus.node).is_some_and(|s| toggle.is_on(s));
         }
-        edit::all_text_with(doc, styles, sel.anchor, sel.focus, |s| toggle.is_on(s))
+        if let Some((selection, on)) = self.cache.selected_style
+            && selection == sel
+        {
+            return on[toggle as usize];
+        }
+        let mut on = [true; 4];
+        let order = self
+            .cache
+            .page
+            .as_ref()
+            .map_or_else(|| edit::Order::new(doc), |(_, page)| page.order.bind(doc));
+        let active = edit::all_text_in(doc, &order, styles, sel.anchor, sel.focus, |s| {
+            for t in [
+                Toggle::Bold,
+                Toggle::Italic,
+                Toggle::Underline,
+                Toggle::Strike,
+            ] {
+                on[t as usize] &= t.is_on(s);
+            }
+            on.contains(&true)
+        });
+        if !active {
+            on = [false; 4];
+        }
+        self.cache.selected_style = Some((sel, on));
+        on[toggle as usize]
     }
 
     /// Bold, italic, underline or strikethrough on or off for the selected text.
@@ -347,18 +465,21 @@ impl RichApp {
             if start == end {
                 return Selection::caret(start);
             }
-            let (mut s, mut e) = (start, end);
-            for property in [
-                "font-weight",
-                "font-style",
-                "text-decoration",
-                "color",
-                "background-color",
-                "font-size",
-                "letter-spacing",
-            ] {
-                (s, e) = edit::style_range(doc, s, e, property, None);
-            }
+            let (s, e) = edit::inline_properties(
+                doc,
+                start,
+                end,
+                &[
+                    "font-weight",
+                    "font-style",
+                    "text-decoration",
+                    "color",
+                    "background-color",
+                    "font-size",
+                    "letter-spacing",
+                ],
+                None,
+            );
             Selection {
                 anchor: s,
                 focus: e,
@@ -406,6 +527,11 @@ impl RichApp {
         let value = params.get("value").and_then(Value::as_str);
         match id {
             "edit.selectAll" => self.select_all(),
+            "edit.undo" | "edit.redo" => {
+                let result = self.source.command(id, params.clone());
+                self.sync_document();
+                return Some(result);
+            }
             "format.bold" => self.toggle(Toggle::Bold),
             "format.italic" => self.toggle(Toggle::Italic),
             "format.underline" => self.toggle(Toggle::Underline),
@@ -469,6 +595,16 @@ impl RichApp {
     }
 }
 
+fn difference(old: &str, new: &str, base: usize) -> Edit {
+    let prefix = common_prefix(old, new);
+    let suffix = common_suffix(&old[prefix..], &new[prefix..]);
+    Edit {
+        range: base + prefix..base + old.len() - suffix,
+        text: new[prefix..new.len() - suffix].to_string(),
+        selection: TextSelection::caret(base + new.len() - suffix),
+    }
+}
+
 fn common_prefix(a: &str, b: &str) -> usize {
     let mut n = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
     while !a.is_char_boundary(n) || !b.is_char_boundary(n) {
@@ -526,6 +662,88 @@ mod tests {
         // The caret survives the reparse and typing goes on.
         app.type_text("Z");
         assert!(app.text().contains("Z"), "{}", app.text());
+    }
+
+    #[test]
+    fn clear_keeps_links_identity_and_unrelated_css_including_semicolons() {
+        let source = r##"<p><a href="#target">跳转</a><span id="target" class="entry" lang="zh" data-index="3" style="color: red; --Case: 'a;b'; font-weight: bold; background-image: url(data:image/svg+xml;base64,abc); padding: 1px !important">项目</span></p>"##;
+        let mut app = app(source);
+        app.select_all();
+        app.clear_formatting();
+        assert_eq!(
+            app.text(),
+            r##"<p><a href="#target">跳转</a><span id="target" class="entry" lang="zh" data-index="3" style="--Case: 'a;b'; background-image: url(data:image/svg+xml;base64,abc); padding: 1px !important">项目</span></p>"##
+        );
+        let selected = app.copy_selection().unwrap().1;
+        assert_eq!(selected, "跳转项目");
+        app.command("edit.undo", json!({})).unwrap();
+        assert_eq!(app.text(), source);
+        app.command("edit.redo", json!({})).unwrap();
+        assert_eq!(app.copy_selection().unwrap().1, selected);
+    }
+
+    #[test]
+    fn clearing_only_the_middle_of_a_styled_run_preserves_both_ends_and_one_id() {
+        let mut app =
+            app(r#"<p><span id="x" style="color: red; font-weight: bold">甲乙丙</span></p>"#);
+        caret_in(&mut app, "甲乙丙", "甲".len());
+        let start = app.selection().unwrap().focus;
+        app.set_selection(Some(Selection {
+            anchor: Pos::new(start.node, "甲乙".len()),
+            focus: start,
+        }));
+        app.clear_formatting();
+        assert_eq!(
+            app.text(),
+            r#"<p><span id="x"><span style="color: red; font-weight: bold">甲</span>乙<span style="color: red; font-weight: bold">丙</span></span></p>"#
+        );
+        assert_eq!(app.copy_selection().unwrap().1, "乙");
+        assert!(!app.is_on(Toggle::Bold));
+        app.command("edit.undo", json!({})).unwrap();
+        assert_eq!(app.copy_selection().unwrap().1, "乙");
+        assert!(app.is_on(Toggle::Bold));
+    }
+
+    #[test]
+    fn clearing_plain_text_does_not_accumulate_detached_nodes_or_lose_a_span_id() {
+        let source = r#"<p><span id="anchor">untouched</span> plain text</p>"#;
+        let mut app = app(source);
+        let nodes = app.document().nodes.len();
+        app.select_all();
+        app.clear_formatting();
+        assert_eq!(app.text(), source);
+        caret_in(&mut app, "plain", 1);
+        let start = app.selection().unwrap().focus;
+        app.set_selection(Some(Selection {
+            anchor: start,
+            focus: Pos::new(start.node, start.offset + 3),
+        }));
+        for _ in 0..8 {
+            app.clear_formatting();
+            assert_eq!(app.document().nodes.len(), nodes);
+            assert_eq!(app.copy_selection().unwrap().1, "lai");
+            assert!(!app.is_on(Toggle::Bold));
+        }
+        assert_eq!(app.text(), source);
+    }
+
+    #[test]
+    fn many_sibling_styles_preserve_links_and_the_exact_selection_on_undo() {
+        let html = format!("<p>{}</p>", r#"# <a href="ref">引用</a>"#.repeat(500));
+        let mut app = app(&html);
+        app.select_all();
+        let expected = app.copy_selection().unwrap().1;
+        app.style_text("color", Some("#123456"));
+        let styled = app.text().to_owned();
+        assert_eq!(styled.matches("color: #123456").count(), 1000);
+        app.clear_formatting();
+        assert_eq!(app.text(), html);
+        assert_eq!(app.copy_selection().unwrap().1, expected);
+        app.command("edit.undo", json!({})).unwrap();
+        assert_eq!(app.text(), styled);
+        app.command("edit.redo", json!({})).unwrap();
+        assert_eq!(app.text(), html);
+        assert_eq!(app.copy_selection().unwrap().1, expected);
     }
 
     #[test]
@@ -597,5 +815,158 @@ mod tests {
         app.select_all();
         app.type_text("new");
         assert_eq!(app.text(), "<body><h1>new</h1></body>");
+    }
+
+    #[test]
+    fn selected_style_tracks_selection_content_undo_and_all_four_toggles() {
+        let mut app = app("<p><b><i><u><s>中文</s></u></i></b>xyz</p>");
+        let toggles = [
+            Toggle::Bold,
+            Toggle::Italic,
+            Toggle::Underline,
+            Toggle::Strike,
+        ];
+        let read = |app: &mut RichApp| toggles.map(|t| app.is_on(t));
+        app.select_all();
+        assert_eq!(read(&mut app), [false; 4]);
+        caret_in(&mut app, "中文", 0);
+        let start = app.selection().unwrap().focus;
+        let selection = Selection {
+            anchor: Pos::new(start.node, "中文".len()),
+            focus: start,
+        };
+        app.set_selection(Some(selection));
+        assert_eq!(read(&mut app), [true; 4]);
+        assert_eq!(app.copy_selection().unwrap().1, "中文");
+        app.toggle(Toggle::Bold);
+        assert_eq!(read(&mut app), [false, true, true, true]);
+        app.command("edit.undo", json!({})).unwrap();
+        assert_eq!(app.copy_selection().unwrap().1, "中文");
+        assert_eq!(read(&mut app), [true; 4]);
+        app.command("edit.redo", json!({})).unwrap();
+        assert_eq!(read(&mut app), [false, true, true, true]);
+        assert_eq!(app.copy_selection().unwrap().1, "中文");
+        app.select_all();
+        assert_eq!(read(&mut app), [false; 4]);
+    }
+
+    #[test]
+    fn formatting_undo_keeps_a_partial_unicode_selection_when_text_nodes_merge() {
+        let mut app = app("<p>Start 中🙂文 end</p>");
+        caret_in(&mut app, "中", 0);
+        let start = app.selection().unwrap().focus;
+        let end = Pos::new(start.node, start.offset + "中🙂文".len());
+        app.set_selection(Some(Selection {
+            anchor: start,
+            focus: end,
+        }));
+        app.toggle(Toggle::Italic);
+        assert!(app.is_on(Toggle::Italic));
+        for id in ["edit.undo", "edit.redo", "edit.undo"] {
+            app.command(id, json!({})).unwrap();
+            assert_eq!(app.copy_selection().unwrap().1, "中🙂文");
+            assert_eq!(app.is_on(Toggle::Italic), id == "edit.redo");
+        }
+        app.type_text("替换");
+        assert_eq!(app.text(), "<p>Start 替换 end</p>");
+    }
+
+    #[test]
+    fn an_explicit_selection_never_splits_a_character_or_uses_an_absent_node() {
+        let mut app = app("<p>á🙂</p>");
+        caret_in(&mut app, "á", 0);
+        let node = app.selection().unwrap().focus.node;
+        app.set_selection(Some(Selection {
+            anchor: Pos::new(node, 1),
+            focus: Pos::new(node, usize::MAX),
+        }));
+        assert_eq!(app.copy_selection().unwrap().1, "á🙂");
+        app.set_selection(Some(Selection::caret(Pos::new(usize::MAX, 0))));
+        assert!(app.selection().is_none());
+    }
+
+    #[test]
+    fn repeated_formatting_reclaims_detached_spans_without_losing_the_selection() {
+        let html = format!("<p>{}</p>", "示例 <em>text</em>".repeat(75));
+        let mut app = app(&html);
+        let initial = app.document().nodes.len();
+        app.select_all();
+        let expected = app.copy_selection().unwrap().1;
+        for _ in 0..10 {
+            app.style_text("color", Some("blue"));
+            app.clear_formatting();
+            assert!(app.document().nodes.len() <= initial * 2 + 64);
+            assert_eq!(app.text(), html);
+            assert_eq!(app.copy_selection().unwrap().1, expected);
+        }
+        app.type_text("短");
+        assert_eq!(app.copy_selection(), None);
+        assert!(app.document().nodes.len() < 16);
+        app.type_text("文");
+        assert!(app.text().contains("短文"));
+    }
+    #[test]
+    fn typing_only_rewrites_the_edited_run_and_shifts_later_source_ranges() {
+        let html = "<!DOCTYPE html>\n<P title='原样'>甲乙</P><!-- keep -->\n<P>二 &amp; 三</P>\n<P>last</P>";
+        let mut a = app(html);
+        caret_in(&mut a, "甲乙", "甲".len());
+        a.type_text("<🙂&");
+        let after = html.replace("甲乙", "甲&lt;🙂&amp;乙");
+        assert_eq!(a.text(), after);
+        caret_in(&mut a, "last", 1);
+        a.type_text("X");
+        caret_in(&mut a, "二 & 三", "二 ".len());
+        a.delete(true);
+        assert_eq!(
+            a.text(),
+            after
+                .replace("last", "lXast")
+                .replace("二 &amp; 三", "二  三")
+        );
+        caret_in(&mut a, "lXast", 2);
+        a.delete(false);
+        assert_eq!(a.text(), after.replace("二 &amp; 三", "二  三"));
+        for _ in 0..4 {
+            if !a.dirty() {
+                break;
+            }
+            a.command("edit.undo", json!({})).unwrap();
+        }
+        assert_eq!(a.text(), html);
+    }
+
+    #[test]
+    fn patches_after_structural_edits_and_reparse_target_the_right_runs() {
+        let mut a = app("<p>abc</p><p>def</p><p>ghi</p>");
+        caret_in(&mut a, "abc", 1);
+        a.enter(false);
+        assert_eq!(a.text(), "<p>a</p><p>bc</p><p>def</p><p>ghi</p>");
+        // The split run was created after the last paragraph in arena order.
+        caret_in(&mut a, "bc", 1);
+        a.type_text("🦀");
+        caret_in(&mut a, "ghi", 1);
+        a.type_text("中文");
+        assert_eq!(a.text(), "<p>a</p><p>b🦀c</p><p>def</p><p>g中文hi</p>");
+        a.command("edit.undo", json!({})).unwrap();
+        a.command("edit.redo", json!({})).unwrap();
+        caret_in(&mut a, "def", 2);
+        a.delete(false);
+        assert_eq!(a.text(), "<p>a</p><p>b🦀c</p><p>df</p><p>g中文hi</p>");
+    }
+
+    #[test]
+    fn noncontiguous_text_after_a_stray_end_tag_is_never_patched_in_place() {
+        let mut a = app("<p>左</oops>右</p><p>middle</p>");
+        caret_in(&mut a, "左右", "左".len());
+        assert!(
+            a.cache
+                .ranges
+                .get(a.selection().unwrap().anchor.node)
+                .is_none()
+        );
+        a.type_text("边");
+        assert_eq!(a.text(), "<p>左边右</p><p>middle</p>");
+        a.command("edit.undo", json!({})).unwrap();
+        assert_eq!(a.text(), "<p>左</oops>右</p><p>middle</p>");
     }
 }

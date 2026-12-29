@@ -1,5 +1,28 @@
 //! English labels for the editor's interface. Chinese is the source language.
 
+/// Ribbon tips and palette entries share the same compact key notation in
+/// their definitions. Render it using the keys present on the user's keyboard.
+pub(crate) fn shortcut(label: &str, mac: bool) -> std::borrow::Cow<'_, str> {
+    if mac || !label.contains(['⌘', '⌥', '⇧']) {
+        return label.into();
+    }
+    let mut out = String::with_capacity(label.len() + 16);
+    let mut chars = label.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '⌘' => out.push_str("Ctrl+"),
+            '⌥' if chars.next_if_eq(&'⌘').is_some() => out.push_str("Ctrl+Alt+"),
+            '⌥' => out.push_str("Alt+"),
+            '⇧' if chars.next_if_eq(&'⌘').is_some() => out.push_str("Ctrl+Shift+"),
+            '⇧' if chars.next_if_eq(&'⌥').is_some() => out.push_str("Alt+Shift+"),
+            '⇧' => out.push_str("Shift+"),
+            '↩' => out.push_str("Enter"),
+            ch => out.push(ch),
+        }
+    }
+    out.into()
+}
+
 pub fn tr(zh: bool, text: &str) -> &str {
     if zh {
         return text;
@@ -29,6 +52,11 @@ pub fn tr(zh: bool, text: &str) -> &str {
         "查找" => "Find",
         "替换" => "Replace",
         "全部替换" => "Replace All",
+        "仅选区" => "Selection only",
+        "替换选区内全部" => "Replace All in Selection",
+        "只在打开查找时所选的文字中查找和替换" => {
+            "Find and replace only in the text selected when you opened Find"
+        }
         "转到行" => "Go to Line",
         "代码块" => "Code block",
         "表格" => "Table",
@@ -58,7 +86,8 @@ pub fn tr(zh: bool, text: &str) -> &str {
         "下一个" => "Next",
         "关闭" => "Close",
         "无结果" => "No results",
-        "行号:" => "Line:",
+        "行号或行号与列号" => "Line or line and column",
+        "请输入有效的行号或行号与列号" => "Enter a valid line or line and column",
         "跳转" => "Go",
         "行 {line},列 {column}" => "Ln {line}, Col {column}",
         "已选 {count} 字符" => "{count} selected",
@@ -68,13 +97,29 @@ pub fn tr(zh: bool, text: &str) -> &str {
         "此语言没有行注释" => "This language has no line comments",
         "未知命令" => "Unknown command",
         "不支持此编码" => "Unsupported encoding",
+        "当前编码会改变部分字符，请改用 UTF-8 保存。" => {
+            "Some characters would change in this encoding. Switch to UTF-8 and save again."
+        }
+        "为避免重新打开时丢失字符，请选择 UTF-8 BOM 或 UTF-16 保存。" => {
+            "Choose UTF-8 BOM or UTF-16 to keep all characters when reopening the file."
+        }
+        "重新打开时会误判文件编码，请选择 UTF-8 或 UTF-8 BOM 保存。" => {
+            "The editor would misread this file on reopen. Choose UTF-8 or UTF-8 BOM and save again."
+        }
         "不支持此语言" => "Unsupported language",
         "文件较大,已关闭语法高亮" => "Large file: syntax colors are off",
         "找不到 {target}" => "Could not find {target}",
         "按住 ⌘ 点击打开链接" => "⌘-click to open the link",
+        "按住 Ctrl 点击打开链接" => "Ctrl-click to open the link",
+        "替换结果过大，未修改文档" => {
+            "The replacement would be too large. No changes were made."
+        }
         "已替换 {count} 处" => "Replaced {count}",
         "编码" => "Encoding",
         "换行符" => "Line endings",
+        "混合" => "Mixed",
+        "保留原有换行符" => "Keep original line endings",
+        "不支持此换行符" => "Unsupported line ending",
         "纯文本" => "Plain Text",
         "文件" => "Files",
         "搜索" => "Search",
@@ -87,9 +132,16 @@ pub fn tr(zh: bool, text: &str) -> &str {
         "未命名" => "Untitled",
         "文件过多，只列出前 5000 项" => "Too many files; showing the first 5000",
         "在文件夹中搜索" => "Search in folder",
+        "正在读取文件夹…" => "Reading folder…",
+        "读取文件夹失败" => "Could not read folder",
+        "重试" => "Retry",
+        "按回车搜索" => "Press Enter to search",
         "没有结果" => "No results",
-        "{files} 个文件中有 {hits} 处结果" => "{hits} results in {files} files",
-        "结果过多，只显示前 2000 处" => "Too many results; showing the first 2000",
+        "{files} 个文件中有 {hits} 行匹配" => "{hits} matching lines in {files} files",
+        "只显示前 2000 个匹配行" => "Showing the first 2000 matching lines",
+        "目录超过 5000 项，只搜索已列出的文件" => {
+            "Over 5000 entries. Searched only the listed files."
+        }
         "文件夹里的笔记还没有 #标签" => "No #tags in this folder's notes yet",
         "还没有笔记链接到这里" => "No notes link here yet",
         "未知侧栏" => "Unknown sidebar pane",

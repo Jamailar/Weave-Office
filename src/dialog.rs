@@ -1,5 +1,5 @@
 //! Shared surfaces and action hierarchy for application dialogs.
-//! File and folder panels remain owned by the operating system.
+//! Native file and folder panels are preferred when available.
 use eframe::egui::{self, Color32, Response, RichText, Stroke};
 
 #[derive(Clone, Copy)]
@@ -81,15 +81,13 @@ pub fn split_footer<L, R>(
 pub fn button(ui: &mut egui::Ui, label: &str, kind: ButtonKind) -> Response {
     let label = crate::language::tr(label);
     let dark = ui.visuals().dark_mode;
-    let accent = if dark {
-        Color32::from_rgb(89, 149, 225)
-    } else {
-        Color32::from_rgb(35, 103, 184)
-    };
+    let accent = ui.visuals().selection.bg_fill;
     let control = match kind {
-        ButtonKind::Primary => egui::Button::new(RichText::new(label).color(Color32::WHITE))
-            .fill(accent)
-            .stroke(Stroke::new(1.0, accent)),
+        ButtonKind::Primary => {
+            egui::Button::new(RichText::new(label).color(ui.visuals().selection.stroke.color))
+                .fill(accent)
+                .stroke(Stroke::new(1.0, accent))
+        }
         ButtonKind::Secondary => egui::Button::new(label)
             .fill(ui.visuals().window_fill())
             .stroke(ui.visuals().widgets.inactive.bg_stroke),

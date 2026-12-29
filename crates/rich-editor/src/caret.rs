@@ -2,11 +2,12 @@
 //! point or a galley cursor is, and how far a selection reaches on each line.
 
 use crate::dom::Document;
-use crate::edit::{self, Pos};
+#[cfg(test)]
+use crate::edit;
+use crate::edit::Pos;
 use crate::layout::{Item, Page, Seg, Target};
 use egui::text::CCursor;
 use egui::{Pos2, Rect, pos2};
-use std::cmp::Ordering;
 
 /// A caret on the page: a text item and a cursor in its galley.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,39 +66,33 @@ pub fn spot_of(page: &Page, doc: &Document, pos: Pos) -> Option<Spot> {
         item,
         cursor: CCursor::new(c),
     };
-    if doc.text(pos.node).is_some() {
-        for item in text_items(page) {
-            let (segs, _, _) = map(page, item)?;
-            for seg in segs {
-                if let Target::Text { node, bytes } = &seg.target
-                    && *node == pos.node
-                {
-                    let k = match bytes.binary_search(&pos.offset) {
-                        Ok(k) => k,
-                        Err(k) => k.saturating_sub(1),
-                    };
-                    let k = k.min(seg.chars.len());
-                    return Some(found(item, seg.chars.start + k));
-                }
-            }
-        }
+    let node = if doc.text(pos.node).is_some() {
+        Some(pos.node)
     } else {
-        for item in text_items(page) {
-            let (segs, _, _) = map(page, item)?;
-            for seg in segs {
-                if seg.target
-                    == (Target::Break {
-                        parent: pos.node,
-                        index: pos.offset,
-                    })
-                {
+        doc.children(pos.node).get(pos.offset).copied()
+    };
+    if let Some(&item) = node.and_then(|id| page.locations.get(id))
+        && let Some((segs, _, _)) = map(page, item)
+    {
+        for seg in segs {
+            match &seg.target {
+                Target::Text { node, bytes } if *node == pos.node => {
+                    let k = bytes
+                        .binary_search(&pos.offset)
+                        .unwrap_or_else(|k| k.saturating_sub(1));
+                    return Some(found(item, seg.chars.start + k.min(seg.chars.len())));
+                }
+                Target::Break { parent, index } if (*parent, *index) == (pos.node, pos.offset) => {
                     return Some(found(item, seg.chars.start));
                 }
+                _ => {}
             }
         }
     }
     // A position the page does not show (collapsed whitespace, an element boundary): the first
     // shown position after it, else the last before it.
+    let order = page.order.bind(doc);
+    let key = order.key(pos);
     let mut best_after: Option<(Pos, Spot)> = None;
     let mut best_before: Option<(Pos, Spot)> = None;
     for item in text_items(page) {
@@ -112,12 +107,12 @@ pub fn spot_of(page: &Page, doc: &Document, pos: Pos) -> Option<Spot> {
                     (Pos::new(*parent, *index), Pos::new(*parent, *index))
                 }
             };
-            if edit::compare(doc, start, pos) != Ordering::Less {
-                if best_after.is_none_or(|(p, _)| edit::compare(doc, start, p) == Ordering::Less) {
+            if order.key(start) >= key {
+                if best_after.is_none_or(|(p, _)| order.key(start) < order.key(p)) {
                     best_after = Some((start, found(item, seg.chars.start)));
                 }
-            } else if edit::compare(doc, end, pos) != Ordering::Greater
-                && best_before.is_none_or(|(p, _)| edit::compare(doc, end, p) == Ordering::Greater)
+            } else if order.key(end) <= key
+                && best_before.is_none_or(|(p, _)| order.key(end) > order.key(p))
             {
                 let end_char = match seg.target {
                     Target::Break { .. } => seg.chars.start,
@@ -186,15 +181,13 @@ pub fn step(page: &Page, spot: Spot, forward: bool) -> Spot {
             cursor: CCursor::new(c - 1),
         };
     }
-    let items: Vec<usize> = text_items(page).collect();
-    let at = items.iter().position(|&i| i == spot.item).unwrap_or(0);
     let next = if forward {
-        items.get(at + 1)
+        (spot.item + 1..page.items.len()).find(|&i| map(page, i).is_some())
     } else {
-        at.checked_sub(1).and_then(|i| items.get(i))
+        (0..spot.item).rev().find(|&i| map(page, i).is_some())
     };
     match next {
-        Some(&item) => {
+        Some(item) => {
             let (_, _, galley) = map(page, item).expect("text item");
             Spot {
                 item,
@@ -294,13 +287,33 @@ pub fn selected(
     a: Pos,
     b: Pos,
 ) -> Vec<(usize, std::ops::Range<usize>)> {
-    let (start, end) = edit::ordered(doc, a, b);
-    if start == end {
+    selected_in(page, doc, a, b, Rect::EVERYTHING)
+}
+
+/// Resolve only text that can be painted. The full selection stays in document
+/// coordinates so scrolling, formatting and copying still include offscreen text.
+pub(crate) fn selected_in(
+    page: &Page,
+    doc: &Document,
+    a: Pos,
+    b: Pos,
+    clip: Rect,
+) -> Vec<(usize, std::ops::Range<usize>)> {
+    if a == b {
         return Vec::new();
     }
+    let order = page.order.bind(doc);
+    let (start, end) = order.ordered(a, b);
+    let (sk, ek) = (order.key(start), order.key(end));
     let mut out = Vec::new();
-    for item in text_items(page) {
-        let (segs, _, _) = map(page, item).expect("text item");
+    for item in page.candidates(clip) {
+        let Some((segs, _, _)) = map(page, item) else {
+            continue;
+        };
+        let rect = page.items[item].rect();
+        if rect.min.y > clip.max.y || rect.max.y < clip.min.y {
+            continue;
+        }
         let mut range: Option<std::ops::Range<usize>> = None;
         for seg in segs {
             let mut add = |from: usize, to: usize| {
@@ -313,22 +326,30 @@ pub fn selected(
             };
             match &seg.target {
                 Target::Text { node, bytes } => {
-                    for k in 0..seg.chars.len() {
-                        let before = Pos::new(*node, bytes[k]);
-                        let after = Pos::new(*node, bytes[k + 1]);
-                        if edit::compare(doc, before, start) != Ordering::Less
-                            && edit::compare(doc, after, end) != Ordering::Greater
-                        {
-                            add(seg.chars.start + k, seg.chars.start + k + 1);
-                        }
-                    }
+                    // Offsets are monotone, including collapsed whitespace. A
+                    // character is selected when both byte boundaries fit.
+                    let from = if *node == start.node {
+                        bytes.partition_point(|&b| b < start.offset)
+                    } else if order.key(Pos::new(*node, 0)) < sk {
+                        continue;
+                    } else {
+                        0
+                    };
+                    let to = if *node == end.node {
+                        bytes
+                            .partition_point(|&b| b <= end.offset)
+                            .saturating_sub(1)
+                    } else if order.key(Pos::new(*node, 0)) > ek {
+                        continue;
+                    } else {
+                        seg.chars.len()
+                    };
+                    add(seg.chars.start + from, seg.chars.start + to);
                 }
                 Target::Break { parent, index } => {
                     let before = Pos::new(*parent, *index);
                     let after = Pos::new(*parent, index + 1);
-                    if edit::compare(doc, before, start) != Ordering::Less
-                        && edit::compare(doc, after, end) != Ordering::Greater
-                    {
+                    if order.key(before) >= sk && order.key(after) <= ek {
                         add(seg.chars.start, seg.chars.end);
                     }
                 }
@@ -343,36 +364,54 @@ pub fn selected(
 
 /// Rectangles (page coordinates) covering characters `range` of a text item, one per row.
 pub fn range_rects(page: &Page, item: usize, range: std::ops::Range<usize>) -> Vec<Rect> {
+    range_rects_in(page, item, range, Rect::EVERYTHING)
+}
+
+pub(crate) fn range_rects_in(
+    page: &Page,
+    item: usize,
+    range: std::ops::Range<usize>,
+    clip: Rect,
+) -> Vec<Rect> {
     let Some((_, pos, galley)) = map(page, item) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     let mut row_start = 0;
     for row in &galley.rows {
+        let top = pos.y + row.min_y();
+        let bottom = pos.y + row.max_y();
+        if row_start >= range.end || top > clip.bottom() {
+            break;
+        }
         let count = row.char_count_including_newline().0;
         let row_end = row_start + count;
         let from = range.start.max(row_start);
         let to = range.end.min(row_end);
-        if from < to || (count == 0 && range.start <= row_start && row_start < range.end) {
-            let left = galley.pos_from_cursor(CCursor {
-                index: from.into(),
-                prefer_next_row: true,
-            });
+        if bottom >= clip.top() && (from < to || (count == 0 && range.start <= row_start)) {
             let newline = row.ends_with_newline && to == row_end;
-            let right_index = if newline { to - 1 } else { to };
-            let right = galley.pos_from_cursor(CCursor {
-                index: right_index.into(),
-                prefer_next_row: false,
-            });
-            let mut x1 = right.max.x;
-            if newline || count == 0 {
-                x1 += 4.0;
+            let end = if newline { to - 1 } else { to };
+            let x = pos.x + row.pos.x;
+            // Work in this row, not from character zero in the whole galley.
+            // A logical range can cover multiple visual spans in mixed RTL/LTR text.
+            let spans = row.x_ranges((from - row_start).into()..(end - row_start).into());
+            for span in spans {
+                out.push(Rect::from_min_max(
+                    pos2(x + span.min, top),
+                    pos2(x + span.max, bottom),
+                ));
             }
-            let rect = Rect::from_min_max(
-                pos2(left.min.x.min(x1), row.min_y()),
-                pos2(x1.max(left.min.x), row.max_y()),
-            );
-            out.push(rect.translate(pos.to_vec2()));
+            if newline || count == 0 {
+                let edge = if row.rtl_paragraph {
+                    x - 4.0
+                } else {
+                    x + row.size.x
+                };
+                out.push(Rect::from_min_max(
+                    pos2(edge, top),
+                    pos2(edge + 4.0, bottom),
+                ));
+            }
         }
         row_start = row_end;
     }
@@ -464,5 +503,124 @@ mod tests {
         assert_eq!(parts[0].1, 1..2);
         assert_eq!(parts[1].1, 0..1);
         assert_eq!(range_rects(&page, parts[0].0, parts[0].1.clone()).len(), 1);
+    }
+
+    /// Slow definition of a selection, checked against the segment algorithm
+    /// at every combination of valid boundaries in the fixture.
+    fn selected_by_character(
+        page: &Page,
+        doc: &Document,
+        a: Pos,
+        b: Pos,
+    ) -> Vec<(usize, std::ops::Range<usize>)> {
+        let (start, end) = edit::ordered(doc, a, b);
+        if start == end {
+            return vec![];
+        }
+        let mut out = Vec::new();
+        for item in text_items(page) {
+            let (segs, _, _) = map(page, item).unwrap();
+            let mut first = usize::MAX;
+            let mut last = 0;
+            for seg in segs {
+                for c in seg.chars.clone() {
+                    let k = c - seg.chars.start;
+                    let (before, after) = match &seg.target {
+                        Target::Text { node, bytes } => {
+                            (Pos::new(*node, bytes[k]), Pos::new(*node, bytes[k + 1]))
+                        }
+                        Target::Break { parent, index } => {
+                            (Pos::new(*parent, *index), Pos::new(*parent, index + 1))
+                        }
+                    };
+                    if edit::compare(doc, before, start).is_ge()
+                        && edit::compare(doc, after, end).is_le()
+                    {
+                        first = first.min(c);
+                        last = last.max(c + 1);
+                    }
+                }
+            }
+            if first < last {
+                out.push((item, first..last));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn segment_selection_matches_every_character_in_both_directions() {
+        let doc = Document::parse(
+            "<body><p>  文  🙂 <b>e\u{301}</b><br>ab</p><pre>\tZ\r\nאa</pre><p></p></body>",
+        );
+        let page = page(&doc, 70.0);
+        let mut positions = Vec::new();
+        for node in doc.descendants(crate::dom::ROOT) {
+            if let Some(t) = doc.text(node) {
+                positions.extend(t.char_indices().map(|(i, _)| Pos::new(node, i)));
+                positions.push(Pos::new(node, t.len()));
+            } else {
+                positions.extend((0..=doc.children(node).len()).map(|i| Pos::new(node, i)));
+            }
+        }
+        for &a in &positions {
+            for &b in &positions {
+                assert_eq!(
+                    selected(&page, &doc, a, b),
+                    selected_by_character(&page, &doc, a, b),
+                    "{a:?}..{b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn visible_highlights_match_the_whole_selection_across_wraps_breaks_and_scroll() {
+        let doc =
+            Document::parse(&"<p>abc אבג xyz<br>中文 ✓&nbsp;weave office text</p>".repeat(75));
+        let page = page(&doc, 100.0);
+        let start = edit::start_of(&doc, doc.body());
+        let end = edit::end_of(&doc, doc.body());
+        let all: Vec<_> = selected(&page, &doc, start, end)
+            .into_iter()
+            .flat_map(|(item, range)| range_rects(&page, item, range))
+            .collect();
+        assert!(all.len() >= 150);
+        assert!(
+            all.iter()
+                .all(|rect| rect.is_finite() && rect.width() >= 0.0 && rect.height() > 0.0)
+        );
+        for top in [0.0, 87.0, page.size.y * 0.5, page.size.y - 120.0] {
+            let clip = Rect::from_min_max(pos2(-500.0, top), pos2(500.0, top + 96.0));
+            let rows = selected_in(&page, &doc, end, start, clip);
+            assert!(rows.len() < 10);
+            let visible: Vec<_> = rows
+                .into_iter()
+                .flat_map(|(item, range)| range_rects_in(&page, item, range, clip))
+                .collect();
+            let expected: Vec<_> = all.iter().copied().filter(|r| r.intersects(clip)).collect();
+            assert!(!expected.is_empty());
+            assert_eq!(visible, expected);
+        }
+    }
+
+    #[test]
+    fn viewport_bands_preserve_paint_order_in_multicolumn_tables() {
+        let cell = "<p>Multi-line 文字<br>more</p>".repeat(42);
+        let doc = Document::parse(&format!(
+            "<table><tr><td>{cell}</td><td>{cell}</td></tr></table><p>End</p>"
+        ));
+        let page = page(&doc, 480.0);
+        assert!(page.items.len() > 80);
+        for top in [0.0, 163.0, page.size.y * 0.45, page.size.y - 110.0] {
+            let clip = Rect::from_min_max(pos2(-10.0, top), pos2(510.0, top + 100.0));
+            let visible = |&i: &usize| page.items[i].rect().intersects(clip);
+            let expected: Vec<_> = (0..page.items.len()).filter(visible).collect();
+            let clipped: Vec<_> = page.candidates(clip).filter(visible).collect();
+            assert_eq!(clipped, expected);
+            assert!(!expected.is_empty());
+        }
+        let end = Pos::new(text_node(&doc, "End"), 3);
+        assert_eq!(pos_of(&page, spot_of(&page, &doc, end).unwrap()), Some(end));
     }
 }

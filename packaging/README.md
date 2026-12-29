@@ -1,13 +1,136 @@
-# macOS local bundle
+# Desktop packages
 
-## Five-architecture release
+## Manual builds on GitHub
 
-Release installers are two macOS disk images (`arm64`, `x64`) and three Windows NSIS
-installers (`x64`, `arm64`, `x86`). All builds use the root Cargo version and the same
+The [Build installers workflow](../.github/workflows/build-installers.yml) runs on manual
+dispatch only. It builds three Windows installers, a Windows x64 ZIP, two macOS disk
+images and two Linux archives. The jobs use the version in the root Cargo manifest,
+the pinned Rust toolchain and the checked font and translation inputs. Windows runners use
+MSVC directly. Linux builders can still use `cargo-xwin` as described below.
+
+To test packaging, choose **Actions → Build installers → Run workflow**. Leave
+`attach_to_draft` unchecked to keep the files in the run's artifacts for seven days.
+Each Windows installer is downloaded to a fresh runner. Windows Server runs the x64 and
+x86 installers, and Windows 11 on ARM runs the ARM64 installer. The tests install the
+application, create a DOCX, check its ZIP entries, then reinstall and uninstall.
+They check that the document and a separate user file under the installation directory
+survive, and that bundled notices are removed. The Windows build generates the list
+of notices to uninstall directly from the files staged for that package.
+The x64 job in the release repository also checks the hashes of the official
+v0.1.5 installer and program, upgrades that installation in place, verifies the
+new executable against the ZIP, and checks the user file again after uninstall.
+Both macOS jobs mount the disk image read-only, verify the ad-hoc signature
+and create a DOCX. The Linux jobs extract the archive and create a DOCX.
+Each Linux and macOS build runs on the corresponding CPU architecture and
+tests native file exchange, rollback and text encoding before packaging.
+
+Before packaging Windows x64, the build runs selected library tests,
+`host_integration` and `hosted_views` in release mode on Windows. They include a
+Windows sharing violation test covering all seven editors, conflict and retry
+checks, recovery, tab search and in-memory egui rendering with accessibility enabled.
+The text tests exercise rapid typing, mixed line endings, lossy legacy encodings
+and closing a document in the same frame as the last edit.
+For local Windows x64 builds, pass `--test-host` to `scripts/build-windows-app.py`.
+
+MSVC builds delay-load `Windows.Data.Pdf.dll`. The print spooler checks the system
+copy for `PdfCreateRenderer` before submitting a job. Opening and exporting files
+can work on systems missing that component. The Windows x64 build checks that
+the system entry point is available on its runner without sending a print job.
+
+For Windows x64 the installer and ZIP use the same executable and licenses.
+The Windows job compares every extracted file to the installed copy and runs
+the file checks on both programs. To use the ZIP, extract the entire folder and
+launch `weave-office.exe`. It uses the same per-user settings as the installed app.
+
+The [window checks](../scripts/smoke-window.py) launch the application with
+`--smoke-startup` on Windows x64 and on both macOS and Linux architectures.
+Each launch renders three frames and exits through normal close handling.
+The checks use fresh profiles with Chinese directory names. They verify
+first-run settings and reload a custom theme, scale and language. On Windows
+and Linux they also confirm that new preferences take precedence after
+migration and leave the old settings intact. Windows covers both a defined
+`HOME` and the temporary directory used by v0.1.5 when `HOME` is absent.
+The Windows x64 job places a pinned, SHA-256 verified Mesa software OpenGL
+driver next to a disposable copy of the extracted program. The driver stays on
+the test runner. Linux uses Xvfb. To check a local build from a desktop session,
+run `python3 scripts/smoke-window.py PATH_TO_WEAVE_OFFICE`.
+
+Each platform runs [the same file checks](../scripts/smoke-release.py) against
+the installed, mounted or extracted executable. These check redirected UTF-8 JSON,
+spreadsheet cell coordinates in the saved XML, sparse data up to XFD1048576,
+CSV edits, literal imports, oversize exports, rejected document switches,
+failed batches, writer locks, UTF-16 text edits, paragraph and table styles, presentation XML, PDF
+creation and failed export rollback.
+Run them locally with `python3 scripts/smoke-release.py PATH_TO_WEAVE_OFFICE`.
+
+To prepare a release, create a draft named `v<version>` with its target set
+to the full commit SHA at the head of the default branch. Fill in the release notes
+and leave the assets empty. Check the body on GitHub. The upload job rejects blank
+notes and file placeholders beginning with `@`. Run the workflow from that branch
+with `attach_to_draft` checked. After all checks pass, a separate job verifies the draft
+target and uploads the eight packages and `SHA256SUMS.txt`. It cannot replace existing assets
+or publish a release. Review the checksums, signing status and platform limitations before
+publishing the draft.
+
+## Verify release packages
+
+Put `SHA256SUMS.txt` and at least one package from the same release in a folder.
+Run the [offline verifier](../scripts/verify-packages.py) with Python 3.11 or newer.
+It checks the full list of eight filenames and hashes each downloaded package.
+Add `--all` if you downloaded all eight. The checksum list must come from a trusted
+source. Matching checksums do not establish a publisher's identity.
+
+```sh
+python3 scripts/verify-packages.py 0.1.7 /path/to/downloads
+```
+
+Maintainers can also verify a draft against a saved GitHub Releases REST API
+response. Use the release's numeric ID and the exact commit from the completed
+build. This checks the draft status, notes, target, uploaded filenames and all
+nine GitHub SHA-256 digests, including the manifest itself. Each local file's
+size must match its uploaded byte count.
+
+```sh
+gh api "repos/cfy114514/Weave-Office/releases/$RELEASE_ID" > /tmp/weave-release.json
+python3 scripts/verify-packages.py 0.1.7 /path/to/downloads \
+    --metadata /tmp/weave-release.json --draft --commit "$BUILD_SHA"
+```
+
+After publication, fetch fresh metadata by tag. Use `--published` to ensure the
+release has a publication time and is marked as stable. Keep `--commit` to
+check the build revision again.
+
+```sh
+gh api repos/cfy114514/Weave-Office/releases/tags/v0.1.11 > /tmp/weave-public.json
+python3 scripts/verify-packages.py 0.1.11 /path/to/downloads \
+    --metadata /tmp/weave-public.json --published --commit "$BUILD_SHA"
+```
+
+Run `python3 scripts/test_verify_packages.py` for the offline regression tests.
+
+## Local Linux packages
+
+On an x86-64 or ARM64 Linux machine with Python 3.11 or newer and the pinned Rust toolchain,
+use the matching architecture and an empty output directory outside the source tree.
+The script prepares the inputs, checks the executable's ELF header and version, and includes
+font and translation notices alongside the application.
+
+~~~sh
+work=$(mktemp -d)
+python3 scripts/build-release.py --arch x64 --work "$work/build" --output "$work/packages"
+~~~
+
+On a native ARM64 host, use `--arch arm64`. The release jobs use Ubuntu 24.04. The executable
+links to system libraries, so check glibc compatibility before distributing to older systems.
+
+## Local macOS and Windows installers
+
+These local instructions cover two macOS disk images (`arm64`, `x64`), the Windows x64 ZIP
+and three Windows NSIS installers (`x64`, `arm64`, `x86`). All builds use the root Cargo version and the same
 locked dependencies, pinned fonts, translations and bundled attribution.
 
-On the Mac, prepare the inputs below, install both Rust targets, and prefetch the
-target-specific dependencies before invoking the offline bundle builder:
+On the Mac, use Python 3.11 or newer. Prepare the inputs below, install both Rust
+targets and prefetch the target-specific dependencies before invoking the offline bundle builder.
 
 ```sh
 export WEAVE_DEV_VOLUME=/Volumes/MyDrive
@@ -15,27 +138,46 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo fetch --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
 python3 scripts/build-macos-app.py --target aarch64-apple-darwin --output "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/arm64/Weave Office.app"
 python3 scripts/build-macos-app.py --target x86_64-apple-darwin --output "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/x64/Weave Office.app"
-python3 scripts/package-macos-dmg.py --app "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/arm64/Weave Office.app" --output "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/WeaveOffice-0.1.2-macos-arm64.dmg"
-python3 scripts/package-macos-dmg.py --app "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/x64/Weave Office.app" --output "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/WeaveOffice-0.1.2-macos-x64.dmg"
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+packages="$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages"
+for arch in arm64 x64; do
+  python3 scripts/package-macos-dmg.py --app "$packages/$arch/Weave Office.app" \
+    --output "$packages/WeaveOffice-$version-macos-$arch.dmg"
+done
 ```
 
-Windows builds run on the local Linux builder through the SSH alias `jamdebian`,
-using Rust 1.95.0, `cargo-xwin`, LLVM/Clang and NSIS. Sync the source checkout
-(excluding `.git`, `target` directories and the machine-local `.cargo/config.toml`)
-to a dedicated directory such as `/home/jam/build/weave-office-release/source`.
-Sync `craft-fonts`, `craft-i18n` (including their Git metadata for revision checks),
-and `weave-document-fonts` to a sibling `inputs` directory. Keep all build outputs
-outside the source checkout. On the Linux builder:
+### Native Windows x64
+
+Use PowerShell from the repository root with Python 3.11 or newer, Git, the
+pinned Rust MSVC toolchain, Visual Studio C++ build tools, the Windows SDK,
+LLVM (including `llvm-rc`), NASM and NSIS on the build machine. Start with
+a checkout that preserves LF line endings. The following command prepares
+the pinned inputs, runs the host tests and produces the installer and ZIP
+in a fresh directory under the current user's temporary folder.
+
+```powershell
+$work = Join-Path $env:TEMP ("weave-build-" + [guid]::NewGuid())
+rustup target add x86_64-pc-windows-msvc
+python scripts/build-release.py --arch x64 --work "$work\build" --output "$work\packages"
+Get-ChildItem "$work\packages"
+```
+
+### Cross-compiling Windows packages on Linux
+
+Use Rust 1.95.0, `cargo-xwin`, LLVM/Clang and NSIS. Put the prepared
+`craft-fonts`, `craft-i18n` (including Git metadata for revision checks) and
+`weave-document-fonts` directories in an external `inputs` folder. Set
+`build_dir` to its parent and run the following from the repository root.
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
 export RUSTUP_TOOLCHAIN=1.95.0
 rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc i686-pc-windows-msvc
-cd /home/jam/build/weave-office-release/source
+build_dir=/path/to/weave-office-release
 python3 scripts/build-windows-app.py \
-  --inputs /home/jam/build/weave-office-release/inputs \
-  --target-dir /home/jam/build/weave-office-release/target \
-  --output /home/jam/build/weave-office-release/installers
+  --inputs "$build_dir/inputs" \
+  --target-dir "$build_dir/target" \
+  --output "$build_dir/installers"
 ```
 
 Use `--arch x64`, `--arch arm64` or `--arch x86` to build a subset, and `--offline`
@@ -69,7 +211,7 @@ This also supports a private SSH signing relay while credentials remain on the M
 Before publishing, run the existing workspace tests, check each executable's
 architecture and dependencies, verify the DMGs, and smoke-test installation,
 launch and uninstall on available runtimes. Document untested architectures and
-OS versions in the release notes. Include `SHA256SUMS.txt` for the five installers.
+OS versions in the release notes. Include all distributed packages in `SHA256SUMS.txt`.
 The default macOS build is ad-hoc signed and not notarized; Windows installers
 are unsigned unless a signing command is supplied. Windows packaging requires
 Python 3.11 or newer for `tomllib`.

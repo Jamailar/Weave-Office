@@ -8,6 +8,9 @@ use crate::dom::{Document, Kind, NodeId, ROOT, is_void};
 use crate::style;
 use std::cmp::Ordering;
 
+mod order;
+pub(crate) use order::{Index, Order};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pos {
     pub node: NodeId,
@@ -17,6 +20,15 @@ pub struct Pos {
 impl Pos {
     pub fn new(node: NodeId, offset: usize) -> Self {
         Self { node, offset }
+    }
+
+    pub(crate) fn clamped(self, doc: &Document) -> Option<Self> {
+        let node = doc.nodes.get(self.node)?;
+        let offset = match doc.text(self.node) {
+            Some(t) => t.floor_char_boundary(self.offset),
+            None => self.offset.min(node.children.len()),
+        };
+        Some(Self::new(self.node, offset))
     }
 }
 
@@ -38,17 +50,7 @@ impl Anchor {
     /// The position in `doc`, clamped to what exists.
     pub fn resolve(&self, doc: &Document) -> Option<Pos> {
         let node = doc.at_path(&self.path)?;
-        let max = match doc.text(node) {
-            Some(text) => {
-                let mut offset = self.offset.min(text.len());
-                while !text.is_char_boundary(offset) {
-                    offset -= 1;
-                }
-                return Some(Pos::new(node, offset));
-            }
-            None => doc.children(node).len(),
-        };
-        Some(Pos::new(node, self.offset.min(max)))
+        Pos::new(node, self.offset).clamped(doc)
     }
 }
 
@@ -126,6 +128,9 @@ fn key(doc: &Document, pos: Pos) -> Vec<i64> {
 }
 
 pub fn compare(doc: &Document, a: Pos, b: Pos) -> Ordering {
+    if a.node == b.node {
+        return a.offset.cmp(&b.offset);
+    }
     key(doc, a).cmp(&key(doc, b))
 }
 
@@ -138,16 +143,37 @@ pub fn ordered(doc: &Document, a: Pos, b: Pos) -> (Pos, Pos) {
     }
 }
 
-/// Leaves in document order: text nodes and void elements (pictures, line breaks).
-fn leaves(doc: &Document, root: NodeId) -> Vec<NodeId> {
-    doc.descendants(root)
-        .into_iter()
-        .filter(|&id| match &doc.node(id).kind {
-            Kind::Text(_) => true,
-            Kind::Element { name, .. } => is_void(name),
-            _ => false,
-        })
-        .collect()
+fn is_leaf(doc: &Document, id: NodeId) -> bool {
+    match &doc.node(id).kind {
+        Kind::Text(_) => true,
+        Kind::Element { name, .. } => is_void(name),
+        _ => false,
+    }
+}
+
+/// Seek a selection boundary without materializing every descendant.
+/// Keep one iterator per ancestor even for very wide bodies.
+fn boundary_leaf(doc: &Document, root: NodeId, last: bool) -> Option<NodeId> {
+    let mut path = vec![std::slice::from_ref(&root).iter()];
+    while let Some(siblings) = path.last_mut() {
+        let next = if last {
+            siblings.next_back()
+        } else {
+            siblings.next()
+        };
+        let Some(&node) = next else {
+            path.pop();
+            continue;
+        };
+        if is_leaf(doc, node) {
+            if !is_collapsible(doc, node) || (!last && doc.text(node).is_some_and(str::is_empty)) {
+                return Some(node);
+            }
+        } else {
+            path.push(doc.children(node).iter());
+        }
+    }
+    None
 }
 
 /// Text that layout throws away: whitespace between blocks.
@@ -221,14 +247,14 @@ pub fn insert_text(doc: &mut Document, pos: Pos, text: &str) -> Pos {
         }
     }
     let pos = to_text(doc, pos);
-    let current = doc.text(pos.node).unwrap_or("").to_string();
+    let current = doc.text(pos.node).unwrap_or("");
     let before = current[..pos.offset].chars().next_back();
     let after = current[pos.offset..].chars().next();
     let mut out = String::with_capacity(text.len());
     let mut previous = before;
-    let chars: Vec<char> = text.chars().collect();
-    for (i, &c) in chars.iter().enumerate() {
-        let next = chars.get(i + 1).copied().or(after);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let next = chars.peek().copied().or(after);
         let c = if c == '\t'
             || c == ' '
                 && (previous.is_none_or(|p| p == ' ' || p == '\u{a0}')
@@ -283,32 +309,23 @@ pub fn delete_range(doc: &mut Document, a: Pos, b: Pos) -> Pos {
     caret
 }
 
-/// The position just before any node, and just after it.
-fn node_start(doc: &Document, id: NodeId) -> Pos {
-    if doc.text(id).is_some() {
-        return Pos::new(id, 0);
-    }
-    Pos::new(
-        doc.node(id).parent.unwrap_or(ROOT),
-        doc.index_in_parent(id).unwrap_or(0),
-    )
-}
-
-fn node_end(doc: &Document, id: NodeId) -> Pos {
-    if let Some(text) = doc.text(id) {
-        return Pos::new(id, text.len());
-    }
-    Pos::new(
-        doc.node(id).parent.unwrap_or(ROOT),
-        doc.index_in_parent(id).map_or(0, |i| i + 1),
-    )
-}
-
 /// Remove what lies between two positions, without merging paragraphs: the ends of the two
 /// boundary text nodes and every node wholly inside. Whitespace between blocks stays, so the
 /// source keeps its line breaks.
 fn remove_between(doc: &mut Document, start: Pos, end: Pos) {
-    let (sk, ek) = (key(doc, start), key(doc, end));
+    if start == end {
+        return;
+    }
+    if start.node == end.node
+        && let Some(text) = doc.text_mut(start.node)
+    {
+        if start.offset < end.offset {
+            text.replace_range(start.offset..end.offset, "");
+        }
+        return;
+    }
+    let order = Order::new(doc);
+    let (sk, ek) = (order.key(start), order.key(end));
     if sk >= ek {
         return;
     }
@@ -317,10 +334,8 @@ fn remove_between(doc: &mut Document, start: Pos, end: Pos) {
     let mut stack = vec![ROOT];
     while let Some(node) = stack.pop() {
         if node != ROOT {
-            let (b, a) = (
-                key(doc, node_start(doc, node)),
-                key(doc, node_end(doc, node)),
-            );
+            let span = order.span(node);
+            let (b, a) = (span.start, span.end);
             if a <= sk || b >= ek {
                 continue;
             }
@@ -338,21 +353,13 @@ fn remove_between(doc: &mut Document, start: Pos, end: Pos) {
         }
         stack.extend(doc.children(node).iter().rev());
     }
-    if start.node == end.node {
-        if let Some(text) = doc.text_mut(start.node) {
-            text.replace_range(start.offset..end.offset, "");
-        }
-    } else {
-        if let Some(text) = doc.text_mut(start.node) {
-            text.truncate(start.offset);
-        }
-        if let Some(text) = doc.text_mut(end.node) {
-            text.replace_range(..end.offset, "");
-        }
+    if let Some(text) = doc.text_mut(start.node) {
+        text.truncate(start.offset);
     }
-    for node in doomed {
-        doc.detach(node);
+    if let Some(text) = doc.text_mut(end.node) {
+        text.replace_range(..end.offset, "");
     }
+    doc.detach_many(&doomed);
 }
 
 /// Move `from`'s content to the end of `into` and remove `from` (and wrappers it leaves empty).
@@ -461,11 +468,12 @@ pub fn backward_range(doc: &Document, pos: Pos) -> Option<(Pos, Pos)> {
             .map_or(0, |(i, _)| i);
         return Some((Pos::new(pos.node, previous), pos));
     }
-    let here = key(doc, pos);
+    let order = Order::new(doc);
+    let here = order.key(pos);
     let block = block_of(doc, pos);
-    let leaf = leaves(doc, ROOT).into_iter().rfind(|&l| {
+    let leaf = order.leaves().rfind(|&l| {
         !is_collapsible(doc, l)
-            && key(doc, after(doc, l)) <= here
+            && order.span(l).end <= here
             && doc.text(l).is_none_or(|t| !t.is_empty())
     })?;
     let leaf_block = block_of(doc, before(doc, leaf));
@@ -490,13 +498,14 @@ pub fn forward_range(doc: &Document, pos: Pos) -> Option<(Pos, Pos)> {
         let next = text[pos.offset..].chars().next().map_or(0, char::len_utf8);
         return Some((pos, Pos::new(pos.node, pos.offset + next)));
     }
-    let here = key(doc, pos);
+    let order = Order::new(doc);
+    let here = order.key(pos);
     let block = block_of(doc, pos);
-    let leaf = leaves(doc, ROOT)
-        .into_iter()
+    let leaf = order
+        .leaves()
         .filter(|&l| !is_collapsible(doc, l))
         .filter(|&l| doc.text(l).is_none_or(|t| !t.is_empty()))
-        .find(|&l| key(doc, before(doc, l)) >= here)?;
+        .find(|&l| order.span(l).start >= here)?;
     let leaf_block = block_of(doc, before(doc, leaf));
     if leaf_block != block && !doc.contains(block, leaf_block) {
         return Some((pos, before(doc, leaf)));
@@ -580,11 +589,8 @@ fn split_to(doc: &mut Document, pos: Pos, until: NodeId) -> (NodeId, usize) {
 }
 
 /// The first caret position inside `id`.
-pub fn start_of(doc: &mut Document, id: NodeId) -> Pos {
-    match leaves(doc, id)
-        .into_iter()
-        .find(|&l| !is_collapsible(doc, l) || doc.text(l).is_some_and(str::is_empty))
-    {
+pub fn start_of(doc: &Document, id: NodeId) -> Pos {
+    match boundary_leaf(doc, id, false) {
         Some(leaf) => before(doc, leaf),
         None => Pos::new(id, 0),
     }
@@ -592,10 +598,7 @@ pub fn start_of(doc: &mut Document, id: NodeId) -> Pos {
 
 /// The last caret position inside `id`.
 pub fn end_of(doc: &Document, id: NodeId) -> Pos {
-    match leaves(doc, id)
-        .into_iter()
-        .rfind(|&l| !is_collapsible(doc, l))
-    {
+    match boundary_leaf(doc, id, true) {
         Some(leaf) if doc.name(leaf) == Some("br") => before(doc, leaf),
         Some(leaf) => after(doc, leaf),
         None => Pos::new(id, doc.children(id).len()),
@@ -624,17 +627,40 @@ pub fn insert_break(doc: &mut Document, pos: Pos) -> Pos {
 
 /// Change one property in an element's `style` attribute (`None` removes it).
 pub fn set_style_property(doc: &mut Document, id: NodeId, property: &str, value: Option<&str>) {
-    let mut declarations = style::declarations(doc.attr(id, "style").unwrap_or(""));
-    declarations.retain(|(k, _)| k != property);
-    if let Some(value) = value {
-        declarations.push((property.to_string(), value.to_string()));
+    change_declarations(doc, id, &[property], value);
+}
+
+/// Preserve unedited declarations (including !important and custom-property
+/// case) as written. Return the removed declarations for a partial selection.
+fn change_declarations(
+    doc: &mut Document,
+    id: NodeId,
+    properties: &[&str],
+    value: Option<&str>,
+) -> Option<String> {
+    let css = doc.attr(id, "style").unwrap_or_default();
+    if css.is_empty() && value.is_none() {
+        return None;
     }
-    let css = declarations
-        .iter()
-        .map(|(k, v)| format!("{k}: {v}"))
-        .collect::<Vec<_>>()
-        .join("; ");
-    doc.set_attr(id, "style", (!css.is_empty()).then_some(css.as_str()));
+    let (removed, mut keep): (Vec<_>, Vec<_>) = style::declaration_items(css).partition(|item| {
+        item.split_once(':').is_some_and(|(name, _)| {
+            properties
+                .iter()
+                .any(|p| name.trim().eq_ignore_ascii_case(p))
+        })
+    });
+    if removed.is_empty() && value.is_none() {
+        return None;
+    }
+    let added;
+    if let Some(value) = value {
+        added = format!("{}: {value}", properties[0]);
+        keep.push(&added);
+    }
+    let updated = keep.join("; ");
+    let removed = (!removed.is_empty()).then(|| removed.join("; "));
+    doc.set_attr(id, "style", (!updated.is_empty()).then_some(&updated));
+    removed
 }
 
 /// Text nodes covered by a range, split at its ends so each lies wholly inside.
@@ -674,12 +700,16 @@ fn covered_text(doc: &mut Document, start: Pos, end: Pos) -> Vec<NodeId> {
         }
         start = Pos::new(new, 0);
     }
-    let start_key = key(doc, start);
-    let end_key = key(doc, end);
-    leaves(doc, ROOT)
-        .into_iter()
+    let order = Order::new(doc);
+    let start_key = order.key(start);
+    let end_key = order.key(end);
+    order
+        .leaves()
         .filter(|&l| doc.text(l).is_some_and(|t| !t.is_empty()) && !is_collapsible(doc, l))
-        .filter(|&l| key(doc, before(doc, l)) >= start_key && key(doc, after(doc, l)) <= end_key)
+        .filter(|&l| {
+            let span = order.span(l);
+            span.start >= start_key && span.end <= end_key
+        })
         .collect()
 }
 
@@ -691,22 +721,86 @@ pub fn style_range(
     property: &str,
     value: Option<&str>,
 ) -> (Pos, Pos) {
+    inline_properties(doc, a, b, &[property], value)
+}
+
+/// Apply one value or clear several properties in a single selection walk.
+/// Child slots stay valid while replacing a text node by a span or vice versa.
+/// Defer the two possible multi-child boundary unwraps until after that walk.
+pub(super) fn inline_properties(
+    doc: &mut Document,
+    a: Pos,
+    b: Pos,
+    properties: &[&str],
+    value: Option<&str>,
+) -> (Pos, Pos) {
     let texts = covered_text(doc, a, b);
+    let slots = doc.child_slots();
+    let mut selected = None;
+    let mut expanded = Vec::new();
+    let mut last_span = None;
+    let styled_span = |css: String| element("span", vec![("style".to_string(), css)]);
     for &text in &texts {
         let parent = doc.node(text).parent.unwrap_or(ROOT);
-        let sole_span = doc.name(parent) == Some("span") && doc.children(parent).len() == 1;
-        let target = if sole_span {
-            parent
-        } else {
-            let at = doc.index_in_parent(text).unwrap_or(0);
-            let span = doc.insert(parent, at, element("span", Vec::new()));
-            doc.attach(text, span, 0);
-            span
-        };
-        set_style_property(doc, target, property, value);
-        if doc.attr(target, "style").is_none() && doc.name(target) == Some("span") {
-            unwrap(doc, target);
+        let span = doc.name(parent) == Some("span");
+        let single = doc.children(parent).len() == 1;
+        if let Some(value) = value {
+            if span && single {
+                change_declarations(doc, parent, properties, Some(value));
+            } else {
+                doc.wrap_at(
+                    text,
+                    slots[text],
+                    styled_span(format!("{}: {value}", properties[0])),
+                );
+            }
+            continue;
         }
+
+        // Clearing plain text is a no-op. In particular, never allocate
+        // a temporary wrapper for every property of every unstyled run.
+        if !span || last_span == Some(parent) {
+            continue;
+        }
+        last_span = Some(parent);
+        if !single
+            && !doc
+                .children(parent)
+                .iter()
+                .all(|&node| doc.text(node).is_some())
+        {
+            continue;
+        }
+        let Some(removed) = change_declarations(doc, parent, properties, None) else {
+            continue;
+        };
+        if !single {
+            // A boundary split left unselected text in the same span.
+            // Keep any identity attributes on the original span and move
+            // only the cleared declarations to the unselected fragments.
+            let selected = selected.get_or_insert_with(|| {
+                let mut mask = vec![false; slots.len()];
+                for &id in &texts {
+                    mask[id] = true;
+                }
+                mask
+            });
+            for child in doc.children(parent).to_vec() {
+                if !selected[child] {
+                    doc.wrap_at(child, slots[child], styled_span(removed.clone()));
+                }
+            }
+        }
+        if matches!(&doc.node(parent).kind, Kind::Element {attrs, ..} if attrs.is_empty()) {
+            if single {
+                doc.unwrap_at(parent, slots[parent]);
+            } else {
+                expanded.push(parent);
+            }
+        }
+    }
+    for parent in expanded {
+        unwrap(doc, parent);
     }
     match (texts.first(), texts.last()) {
         (Some(&first), Some(&last)) => (
@@ -735,23 +829,34 @@ pub fn all_text<F: Fn(&style::Style) -> bool>(doc: &Document, a: Pos, b: Pos, te
 }
 
 /// [`all_text`] with the document's computed styles at hand.
-pub fn all_text_with<F: Fn(&style::Style) -> bool>(
+pub fn all_text_with<F: FnMut(&style::Style) -> bool>(
     doc: &Document,
     styles: &[style::Style],
     a: Pos,
     b: Pos,
     test: F,
 ) -> bool {
-    let (start, end) = ordered(doc, a, b);
-    let (sk, ek) = (key(doc, start), key(doc, end));
+    all_text_in(doc, &Order::new(doc), styles, a, b, test)
+}
+
+pub(super) fn all_text_in<F: FnMut(&style::Style) -> bool>(
+    doc: &Document,
+    order: &Order<'_>,
+    styles: &[style::Style],
+    a: Pos,
+    b: Pos,
+    mut test: F,
+) -> bool {
+    let (start, end) = order.ordered(a, b);
+    let (sk, ek) = (order.key(start), order.key(end));
     let mut any = false;
-    for leaf in leaves(doc, ROOT) {
+    for leaf in order.leaves() {
         let Some(text) = doc.text(leaf) else { continue };
         if text.trim().is_empty() {
             continue;
         }
-        let (lb, la) = (key(doc, before(doc, leaf)), key(doc, after(doc, leaf)));
-        if la <= sk || lb >= ek {
+        let span = order.span(leaf);
+        if span.end <= sk || span.start >= ek {
             continue;
         }
         any = true;
@@ -766,15 +871,19 @@ pub fn all_text_with<F: Fn(&style::Style) -> bool>(
 pub fn blocks_in(doc: &Document, a: Pos, b: Pos) -> Vec<NodeId> {
     let (start, end) = ordered(doc, a, b);
     let mut out = vec![block_of(doc, start)];
-    let (sk, ek) = (key(doc, start), key(doc, end));
-    for leaf in leaves(doc, ROOT) {
+    let mut seen = vec![false; doc.nodes.len()];
+    seen[out[0]] = true;
+    let order = Order::new(doc);
+    let (sk, ek) = (order.key(start), order.key(end));
+    for leaf in order.leaves() {
         if is_collapsible(doc, leaf) {
             continue;
         }
-        let k = key(doc, before(doc, leaf));
+        let k = order.span(leaf).start;
         if k >= sk && k < ek {
             let block = block_of(doc, before(doc, leaf));
-            if !out.contains(&block) {
+            if !seen[block] {
+                seen[block] = true;
                 out.push(block);
             }
         }
@@ -805,68 +914,183 @@ pub fn style_blocks(doc: &mut Document, a: Pos, b: Pos, property: &str, value: O
     }
 }
 
+/// A common copy covers a few runs of a single paragraph. Limit both
+/// clipboard representations to that block, regardless of document size.
+/// The boundary IDs must follow the import, including positions at a <br>.
+pub(super) fn clipboard_content(doc: &Document, a: Pos, b: Pos) -> (String, String) {
+    let block = block_of(doc, a);
+    if block != ROOT && block == block_of(doc, b) && !has_child_block(doc, block) {
+        let mut fragment = Document::new();
+        let (mut from, mut to) = (None, None);
+        let root = fragment.import_with(doc, block, &mut |old, new| {
+            if old == a.node {
+                from = Some(Pos::new(new, a.offset));
+            }
+            if old == b.node {
+                to = Some(Pos::new(new, b.offset));
+            }
+        });
+        if let (Some(from), Some(to)) = (from, to) {
+            fragment.attach(root, ROOT, 0);
+            let text = range_text(&fragment, from, to);
+            let (start, end) = ordered(&fragment, from, to);
+            return (trimmed_html(fragment, start, end, Some(root)), text);
+        }
+    }
+    (range_html(doc, a, b), range_text(doc, a, b))
+}
+
 /// The text of a range, paragraphs on their own lines.
 pub fn range_text(doc: &Document, a: Pos, b: Pos) -> String {
     let (start, end) = ordered(doc, a, b);
-    let (sk, ek) = (key(doc, start), key(doc, end));
+    let order = Order::new(doc);
+    let (sk, ek) = (order.key(start), order.key(end));
     let mut out = String::new();
     let mut last_block = None;
-    for leaf in leaves(doc, ROOT) {
-        let (lb, la) = (key(doc, before(doc, leaf)), key(doc, after(doc, leaf)));
-        if la <= sk || lb >= ek {
+    let mut space = false;
+    for leaf in order.leaves() {
+        let span = order.span(leaf);
+        if span.end <= sk || span.start >= ek {
             continue;
         }
         let block = block_of(doc, before(doc, leaf));
-        if last_block.is_some_and(|b| b != block) && !is_collapsible(doc, leaf) {
+        if is_collapsible(doc, leaf) && doc.name(block) != Some("pre") {
+            // A space between two differently styled words belongs to the
+            // clipboard. Indentation between paragraphs does not.
+            space = last_block == Some(block) && !out.ends_with(char::is_whitespace);
+            continue;
+        }
+        if last_block.is_some_and(|b| b != block) {
             out.push('\n');
+            space = false;
         }
         match doc.text(leaf) {
             Some(text) => {
-                if is_collapsible(doc, leaf) {
-                    continue;
-                }
                 let from = if leaf == start.node { start.offset } else { 0 };
                 let to = if leaf == end.node {
                     end.offset
                 } else {
                     text.len()
                 };
-                out.push_str(&text[from.min(to)..to].replace('\u{a0}', " "));
+                let content = &text[from.min(to)..to];
+                if space && !content.starts_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+                if content.contains('\u{a0}') {
+                    out.push_str(&content.replace('\u{a0}', " "));
+                } else {
+                    out.push_str(content);
+                }
             }
             None if doc.name(leaf) == Some("br") => out.push('\n'),
             None => {}
         }
-        if !is_collapsible(doc, leaf) {
-            last_block = Some(block);
-        }
+        space = false;
+        last_block = Some(block);
     }
     out
 }
 
 /// The HTML of a range: its nodes with their inline styles, cut at the ends.
 pub fn range_html(doc: &Document, a: Pos, b: Pos) -> String {
-    let mut copy = doc.clone();
     let (start, end) = ordered(doc, a, b);
-    // Delete everything after the end first, then everything before the start.
-    let last = end_of(&copy, ROOT);
-    let last = if compare(&copy, last, end) == Ordering::Greater {
-        last
-    } else {
-        end
-    };
-    trim_outside(&mut copy, end, last);
-    let first = Pos::new(ROOT, 0);
-    trim_outside(&mut copy, first, start);
-    // A range inside one paragraph copies as inline content.
     let block = block_of(doc, start);
-    let one_paragraph =
-        block == block_of(doc, end) && !has_child_block(doc, block) && block != ROOT;
-    // The smallest element holding what is left.
-    let mut root = if one_paragraph && copy.contains(ROOT, block) {
-        block
-    } else {
-        copy.body()
-    };
+    let paragraph = (block != ROOT && block == block_of(doc, end) && !has_child_block(doc, block))
+        .then_some(block);
+    if paragraph.is_none()
+        && let Some(markup) = complete_blocks(doc, start, end)
+    {
+        return markup;
+    }
+    trimmed_html(doc.clone(), start, end, paragraph)
+}
+
+/// A selection covering complete paragraphs needs neither a second DOM
+/// nor two destructive trimming passes. Use this only for siblings whose
+/// markup the general path would leave intact, including inline spaces.
+fn complete_blocks(doc: &Document, start: Pos, end: Pos) -> Option<String> {
+    fn edge(doc: &Document, mut node: NodeId, first: bool) -> Option<NodeId> {
+        while !is_block(doc, node) {
+            let parent = doc.node(node).parent?;
+            let siblings = doc.children(parent);
+            let boundary = if first {
+                siblings.first()
+            } else {
+                siblings.last()
+            };
+            if boundary != Some(&node) {
+                return None;
+            }
+            node = parent;
+        }
+        Some(node)
+    }
+    // Empty elements can be removed by the normal clipboard cleanup.
+    // Be conservative about non-text content and unusual wrappers.
+    fn intact(doc: &Document, id: NodeId, depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        match &doc.node(id).kind {
+            Kind::Text(_) => !is_collapsible(doc, id),
+            Kind::Element { name, .. } if is_void(name) => {
+                matches!(name.as_str(), "img" | "hr" | "br")
+            }
+            Kind::Element { .. } => {
+                let mut visible = false;
+                for &c in doc.children(id) {
+                    if is_collapsible(doc, c) {
+                        continue;
+                    }
+                    if !intact(doc, c, depth - 1) {
+                        return false;
+                    }
+                    visible = true;
+                }
+                visible
+            }
+            _ => false,
+        }
+    }
+    if start.offset != 0
+        || doc.text(start.node)?.is_empty()
+        || end.offset != doc.text(end.node)?.len()
+    {
+        return None;
+    }
+    let first = edge(doc, start.node, true)?;
+    let last = edge(doc, end.node, false)?;
+    let parent = doc.node(first).parent?;
+    if first == last || doc.node(last).parent != Some(parent) || parent != doc.body() {
+        return None;
+    }
+    let blocks = doc
+        .children(parent)
+        .get(doc.index_in_parent(first)?..=doc.index_in_parent(last)?)?;
+    let mut out = String::new();
+    for &id in blocks {
+        if is_collapsible(doc, id) {
+            continue;
+        }
+        if !is_block(doc, id) || !intact(doc, id, 64) {
+            return None;
+        }
+        doc.append_node(id, &mut out);
+    }
+    Some(out)
+}
+
+fn trimmed_html(mut copy: Document, start: Pos, end: Pos, paragraph: Option<NodeId>) -> String {
+    // Trimming the prefix always performs the empty-wrapper cleanup.
+    let last = end_of(&copy, ROOT);
+    if compare(&copy, last, end).is_gt() {
+        trim_outside(&mut copy, end, last);
+    }
+    trim_outside(&mut copy, Pos::new(ROOT, 0), start);
+    let one_paragraph = paragraph.is_some();
+    let mut root = paragraph
+        .filter(|&block| copy.contains(ROOT, block))
+        .unwrap_or_else(|| copy.body());
     // Descend through lone wrappers (sections and inline elements) around the content.
     let mut descend = !one_paragraph;
     while descend {
@@ -890,11 +1114,20 @@ pub fn range_html(doc: &Document, a: Pos, b: Pos) -> String {
             descend = false;
         }
     }
-    copy.children(root)
-        .iter()
-        .filter(|&&c| has_content_or_break(&copy, c))
-        .map(|&c| copy.serialize_node(c))
-        .collect()
+    let mut out = String::new();
+    let mut spaces = String::new();
+    for &child in copy.children(root) {
+        if has_content_or_break(&copy, child) {
+            if !out.is_empty() {
+                out.push_str(&spaces);
+            }
+            spaces.clear();
+            copy.append_node(child, &mut out);
+        } else if one_paragraph && is_collapsible(&copy, child) {
+            spaces.push_str(copy.text(child).unwrap_or_default());
+        }
+    }
+    out
 }
 
 fn has_content_or_break(doc: &Document, id: NodeId) -> bool {
@@ -909,6 +1142,7 @@ fn has_content_or_break(doc: &Document, id: NodeId) -> bool {
 fn trim_outside(doc: &mut Document, start: Pos, end: Pos) {
     remove_between(doc, start, end);
     // Blocks left empty are dropped.
+    let mut empty = Vec::new();
     for node in doc.descendants(ROOT).into_iter().rev() {
         if node != ROOT
             && doc
@@ -920,9 +1154,10 @@ fn trim_outside(doc: &mut Document, start: Pos, end: Pos) {
                 .iter()
                 .all(|&n| doc.text(n).is_none_or(|t| t.trim().is_empty()))
         {
-            doc.detach(node);
+            empty.push(node);
         }
     }
+    doc.detach_many(&empty);
 }
 
 /// Elements and attributes a paste keeps out.
@@ -1306,5 +1541,78 @@ mod tests {
             compare(&d, Pos::new(p, 0), Pos::new(d.children(p)[0], 0)),
             Ordering::Less
         );
+    }
+
+    #[test]
+    fn clipboard_keeps_spaces_between_inline_elements_and_skips_indentation() {
+        let d = doc("<p><strong>one</strong> <em>two</em></p>\n  <p>three</p>");
+        let start = at(&d, "one", 0);
+        let end = at(&d, "two", 3);
+        let (markup, plain) = clipboard_content(&d, end, start);
+        assert_eq!(markup, "<strong>one</strong> <em>two</em>");
+        assert_eq!(plain, "one two");
+        assert_eq!(range_text(&d, start, at(&d, "three", 5)), "one two\nthree");
+    }
+
+    #[test]
+    fn paragraph_copy_matches_the_full_tree_at_all_text_and_break_boundaries() {
+        let d = doc(
+            r#"<p>earlier</p><section><p><b>中a</b> b &amp; <a href="x">文</a><br>tail</p></section><p>later</p>"#,
+        );
+        let block = block_of(&d, at(&d, "文", 0));
+        let mut points = vec![];
+        for node in d.descendants(block) {
+            if let Some(text) = d.text(node) {
+                points.extend(text.char_indices().map(|(i, _)| Pos::new(node, i)));
+                points.push(Pos::new(node, text.len()));
+            } else if d.name(node) == Some("br") {
+                points.push(before(&d, node));
+                points.push(after(&d, node));
+            }
+        }
+        for &a in &points {
+            for &b in &points {
+                if a != b {
+                    assert_eq!(
+                        clipboard_content(&d, a, b),
+                        (range_html(&d, a, b), range_text(&d, a, b)),
+                        "{a:?}..{b:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selection_edges_skip_nested_empty_elements_and_boundary_whitespace() {
+        let d = doc(
+            "<body> \n<div>  <span></span>  <a>abc</a></div> <section><img src='a'><br> </section>\n</body>",
+        );
+        let start = start_of(&d, d.body());
+        let end = end_of(&d, d.body());
+        assert_eq!(start, at(&d, "abc", 0));
+        assert_eq!(end, before(&d, d.find("br").unwrap()));
+    }
+    #[test]
+    fn complete_blocks_copy_agrees_with_trimming_in_both_directions() {
+        let d = doc(
+            "<p>other</p><h2><b>甲</b> &amp; β</h2>\n<p>mid <a href='x'>lin<br>k</a></p><p>c <em>end</em></p><p>tail</p>",
+        );
+        let start = at(&d, "甲", 0);
+        let end = at(&d, "end", 3);
+        let expected = trimmed_html(d.clone(), start, end, None);
+        assert_eq!(complete_blocks(&d, start, end).unwrap(), expected);
+        assert_eq!(range_html(&d, end, start), expected);
+        assert_eq!(range_html(&d, start, end), expected);
+        let cut = at(&d, "end", 2);
+        assert!(complete_blocks(&d, start, cut).is_none());
+        assert_eq!(
+            range_html(&d, start, cut),
+            trimmed_html(d.clone(), start, cut, None)
+        );
+        let d = doc("<p>a<span></span></p><p>b</p>");
+        let (a, b) = (at(&d, "a", 0), at(&d, "b", 1));
+        assert!(complete_blocks(&d, a, b).is_none());
+        assert_eq!(range_html(&d, a, b), "<p>a</p><p>b</p>");
     }
 }

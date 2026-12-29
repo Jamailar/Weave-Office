@@ -6,13 +6,20 @@ description = "Weave Office command line: create, read and change documents, spr
 publish = false
 
 [dependencies]
+serde = "1"
 serde_json = "1"
+weave-workspace = { path = "../workspace" }
+weave-text-format = { path = "../text-format" }
 wordcraft-engine = { path = "../../vendor/wordcraft/crates/engine" }
 wordcraft-doc = { path = "../../vendor/wordcraft/crates/doc" }
 wordcraft-render = { path = "../../vendor/wordcraft/crates/render" }
 gridcraft-engine = { path = "../../vendor/gridcraft/crates/engine" }
+gridcraft-xlsx = { path = "../../vendor/gridcraft/crates/xlsx" }
 deckcraft-engine = { path = "../../vendor/deckcraft/crates/engine" }
 pdfcraft-automation = { path = "../../vendor/pdfcraft/crates/automation", default-features = false }
+pdfcraft-engine = { path = "../../vendor/pdfcraft/crates/engine" }
+pdfcraft-render = { path = "../../vendor/pdfcraft/crates/render" }
+tempfile = "3"
 
 [dev-dependencies]
-tempfile = "3"
+zip = { version = "3", default-features = false, features = ["deflate"] }

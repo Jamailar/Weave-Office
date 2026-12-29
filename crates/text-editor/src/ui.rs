@@ -1,11 +1,14 @@
 //! Drawing the editor: the command bar under the host's ribbon tabs, the find bar, the text
 //! with its gutter and live-preview decorations, the outline and the status bar.
 
+mod input;
+
 use crate::edit::{self, Selection};
 use crate::layout::{self, BOLD_FAMILY, MONO_FAMILY, Palette, Reveal, Style};
 use crate::markdown::{self, Decoration, Parsed};
-use crate::syntax::{self, Language, Token};
-use crate::{Kind, TextApp, View, byte_of_char};
+use crate::paragraphs::{Code, Viewport};
+use crate::syntax::{self, Highlighting, Language};
+use crate::{Kind, TextApp, View};
 use egui::text::{CCursor, Galley};
 use egui::{
     Color32, FontFamily, FontId, Key, Modifiers, Rect, RichText, Sense, Shape, Stroke, Ui, Vec2,
@@ -18,81 +21,265 @@ use std::sync::Arc;
 /// Above this size, code is shown without syntax colors so typing stays fluid.
 pub const HIGHLIGHT_LIMIT: usize = 2 << 20;
 
+/// Small files fit comfortably in the paragraph cache. Avoid rebuilding
+/// their layout during scrolling.
+const WINDOWED_LAYOUT: usize = 96 << 10;
+
+struct Target<'a> {
+    measure: &'a Arc<Galley>,
+    viewport: Option<Viewport>,
+}
+
 /// What the layouter derived from the text, kept until the text changes.
 #[derive(Default)]
 pub struct Cache {
-    source: String,
     language: &'static str,
-    valid: bool,
-    tokens: Vec<(Range<usize>, Token)>,
+    kind: Option<Kind>,
+    tokens: Highlighting,
     parsed: Option<Parsed>,
-    /// `(byte, char)` index of every line start, for byte → char conversions.
-    line_starts: Vec<(usize, usize)>,
+    layout: Option<Layout>,
+    paragraphs: crate::paragraphs::Paragraphs,
+    anchor: Option<ScrollAnchor>,
     composing: bool,
 }
 
-impl Cache {
-    fn update(&mut self, text: &str, kind: Kind, language: &'static Language) {
-        if self.valid && self.language == language.name && self.source == text {
-            return;
+/// Reflow changes the pixel height of the text above the viewport. Follow
+/// the character being edited, or the top row if the user scrolled away.
+#[derive(Clone, Copy)]
+struct ScrollAnchor {
+    character: usize,
+    offset: f32,
+    metrics: TextMetrics,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct TextMetrics {
+    width: f32,
+    size: f32,
+    scale: f32,
+}
+
+/// A galley and its cell geometry must share the same source, view,
+/// wrapping width and font atlas.
+struct Layout {
+    style: Style,
+    view: View,
+    revealed: Vec<Range<usize>>,
+    galley: Arc<Galley>,
+    tables: Vec<crate::tables::Table>,
+    /// Character offset of each visual row, including soft wraps.
+    row_starts: Vec<usize>,
+}
+
+impl Layout {
+    fn visible_rows(&self, clip: Rect) -> Range<usize> {
+        let rows = &self.galley.rows;
+        // Include neighboring rows for outlines, taller glyphs and code backgrounds.
+        let first = rows
+            .partition_point(|row| row.max_y() < clip.top())
+            .saturating_sub(1);
+        let end = rows.partition_point(|row| row.min_y() <= clip.bottom());
+        first..(end + 1).min(rows.len())
+    }
+
+    fn row_top(&self, index: usize) -> f32 {
+        let row = self
+            .row_starts
+            .partition_point(|&start| start <= index)
+            .saturating_sub(1);
+        self.galley.rows.get(row).map_or(0.0, |row| row.min_y())
+    }
+
+    fn preserve_position(
+        &self,
+        ui: &Ui,
+        origin: f32,
+        caret: usize,
+        metrics: TextMetrics,
+        previous: Option<ScrollAnchor>,
+    ) -> Option<ScrollAnchor> {
+        let clip = ui.clip_rect();
+        if !clip.is_positive() || self.galley.rows.is_empty() {
+            return None;
         }
-        self.valid = true;
-        self.language = language.name;
-        self.source.clear();
-        self.source.push_str(text);
-        self.tokens.clear();
-        self.parsed = None;
-        match kind {
-            Kind::Markdown => self.parsed = Some(markdown::parse(text)),
-            Kind::PlainText => {
-                if text.len() <= HIGHLIGHT_LIMIT {
-                    syntax::highlight(language, text, 0, &mut self.tokens);
-                    self.tokens.sort_by_key(|(range, _)| range.start);
-                }
+        let top = clip.top() - origin;
+        if let Some(old) = previous {
+            let offset = old
+                .offset
+                .min((clip.height() - 2.0 * metrics.size).max(0.0));
+            let shift = offset - (self.row_top(old.character) - top);
+            if shift.abs() > 0.5 {
+                ui.scroll_with_delta(vec2(0.0, shift));
+                ui.ctx()
+                    .request_discard("keep the same text in view after wrapping");
             }
         }
-        self.line_starts.clear();
-        self.line_starts.push((0, 0));
-        let mut chars = 0;
-        let mut last = 0;
-        for (i, _) in text.match_indices('\n') {
-            chars += text[last..=i].chars().count();
-            last = i + 1;
-            self.line_starts.push((i + 1, chars));
-        }
-    }
-
-    /// Character index of byte `at` in the cached text.
-    fn char_at(&self, at: usize) -> usize {
-        let at = at.min(self.source.len());
-        let line = self
-            .line_starts
-            .partition_point(|(byte, _)| *byte <= at)
-            .saturating_sub(1);
-        let (byte, char) = self.line_starts.get(line).copied().unwrap_or((0, 0));
-        let mut end = at;
-        while !self.source.is_char_boundary(end) {
-            end -= 1;
-        }
-        char + self.source[byte..end].chars().count()
-    }
-
-    fn cursor(&self, at: usize) -> CCursor {
-        CCursor::new(self.char_at(at))
+        let caret_y = self.row_top(caret);
+        let character = if caret_y >= top && caret_y < top + clip.height() {
+            caret
+        } else {
+            let row = self.galley.rows.partition_point(|r| r.min_y() < top);
+            *self.row_starts.get(row)?
+        };
+        Some(ScrollAnchor {
+            character,
+            offset: self.row_top(character) - top,
+            metrics,
+        })
     }
 }
 
-/// Install the editor's bold and monospace families once: bold from the interface's
-/// semibold faces, monospace with the interface's Chinese faces behind it.
+impl Cache {
+    // The galley already owns the source string. Reuse it for lookups,
+    // including edits made inside TextEdit before the revision advances.
+    fn renders(&self, text: &str) -> bool {
+        self.layout
+            .as_ref()
+            .is_some_and(|layout| layout.galley.job.text == text)
+    }
+
+    fn update(&mut self, text: &str, kind: Kind, language: &'static Language) {
+        if self.kind == Some(kind) && self.language == language.name && self.renders(text) {
+            return;
+        }
+        let previous = self.layout.take();
+        self.kind = Some(kind);
+        self.anchor = None;
+        self.language = language.name;
+        self.parsed = None;
+        match kind {
+            Kind::Markdown => {
+                self.tokens.clear();
+                self.parsed = Some(markdown::parse(text));
+            }
+            Kind::PlainText if text.len() <= HIGHLIGHT_LIMIT => {
+                self.tokens
+                    .reset(language, text, previous.as_ref().map(|l| l.galley.text()))
+            }
+            Kind::PlainText => self.tokens.clear(),
+        }
+    }
+
+    pub(super) fn release_layout(&mut self) {
+        // An inactive tab has no galley to validate cached byte ranges
+        // against. Release potentially large token and Markdown vectors too.
+        *self = Self::default();
+    }
+
+    fn layout(
+        &mut self,
+        ui: &Ui,
+        text: &str,
+        style: Style,
+        view: View,
+        revealed: &[Range<usize>],
+        target: Target<'_>,
+    ) -> Arc<Galley> {
+        if self.paragraphs.check_fonts(target.measure)
+            && self.paragraphs.covers(target.viewport)
+            && let Some(layout) = &self.layout
+            && layout.style == style
+            && layout.view == view
+            && layout.revealed == revealed
+        {
+            return Arc::clone(&layout.galley);
+        }
+        let mut tables = Vec::new();
+        let mut code = None;
+        let job = if let Some(parsed) = &self.parsed {
+            let reveal = match view {
+                View::Source => Reveal::All,
+                View::Reading => Reveal::None,
+                View::Live => Reveal::Lines(revealed),
+            };
+            let mut job = layout::markdown_job(text, parsed, reveal, &style);
+            tables = crate::tables::prepare(ui, &mut job, parsed, reveal, &style);
+            job
+        } else if let Some(view) = target.viewport {
+            code = Some(Code {
+                view,
+                tokens: &mut self.tokens,
+                style: &style,
+            });
+            // Preserve the full source for TextEdit. Apply syntax colors
+            // while building each paragraph that actually needs glyphs.
+            layout::code_job(text, &[], &style)
+        } else {
+            layout::code_job(text, self.tokens.through(text, text.len()), &style)
+        };
+        let galley = self.paragraphs.layout(ui, job, code);
+        let mut offset = 0;
+        let row_starts = galley
+            .rows
+            .iter()
+            .map(|row| {
+                let start = offset;
+                offset += row.char_count_including_newline().0;
+                start
+            })
+            .collect();
+        self.layout = Some(Layout {
+            style,
+            view,
+            revealed: revealed.to_vec(),
+            galley: Arc::clone(&galley),
+            tables,
+            row_starts,
+        });
+        galley
+    }
+}
+
+/// An embedder may supply only egui's built-in faces. In that case the
+/// fallback families already use exactly these chains. Registering duplicate
+/// names would clear the atlas and invalidate every cached paragraph.
+fn needs_families(definitions: &egui::FontDefinitions) -> bool {
+    let families = &definitions.families;
+    if families.contains_key(&FontFamily::Name(BOLD_FAMILY.into()))
+        && families.contains_key(&FontFamily::Name(MONO_FAMILY.into()))
+    {
+        return false;
+    }
+    if [
+        "weave-ui-semibold",
+        "weave-ui-cjk-medium",
+        "weave-ui-cjk",
+        "weave-ui-cjk-fallback",
+    ]
+    .iter()
+    .any(|name| definitions.font_data.contains_key(*name))
+    {
+        return true;
+    }
+    let Some(proportional) = families.get(&FontFamily::Proportional) else {
+        return false;
+    };
+    families
+        .get(&FontFamily::Monospace)
+        .is_none_or(|mono| proportional.iter().any(|name| !mono.contains(name)))
+}
+
+/// Provide missing editor faces in an existing egui context.
 pub fn ensure_fonts(ctx: &egui::Context) {
     if ctx.cumulative_pass_nr() == 0 {
         return;
     }
-    let bold = FontFamily::Name(BOLD_FAMILY.into());
-    if ctx.fonts(|f| f.definitions().families.contains_key(&bold)) {
-        return;
+    let next = ctx.fonts(|fonts| {
+        let definitions = fonts.definitions();
+        needs_families(definitions).then(|| definitions.clone())
+    });
+    if let Some(mut definitions) = next
+        && prepare_fonts(&mut definitions)
+    {
+        ctx.set_fonts(definitions);
     }
-    let mut definitions = ctx.fonts(|f| f.definitions().clone());
+}
+
+/// Call after registering the host's interface faces and before installing
+/// the first atlas. Markdown, code and HTML can then use their final fonts
+/// from the first frame, including Chinese fallbacks.
+pub fn prepare_fonts(definitions: &mut egui::FontDefinitions) -> bool {
+    let bold = FontFamily::Name(BOLD_FAMILY.into());
     let proportional = definitions
         .families
         .get(&FontFamily::Proportional)
@@ -130,13 +317,13 @@ pub fn ensure_fonts(ctx: &egui::Context) {
         &proportional,
     );
     if bold_chain.is_empty() || mono_chain.is_empty() {
-        return;
+        return false;
     }
     definitions.families.insert(bold, bold_chain);
     definitions
         .families
         .insert(FontFamily::Name(MONO_FAMILY.into()), mono_chain);
-    ctx.set_fonts(definitions);
+    true
 }
 
 fn families(ctx: &egui::Context) -> (FontFamily, FontFamily) {
@@ -162,7 +349,7 @@ fn families(ctx: &egui::Context) -> (FontFamily, FontFamily) {
 pub fn show(app: &mut TextApp, ui: &mut Ui) {
     ensure_fonts(ui.ctx());
     crate::sidebar::begin_frame(app);
-    shortcuts(app, ui);
+    let (passes, late) = input::collect(app, ui);
     if app.ribbon_tab.is_some() {
         egui::Panel::top("weave-text-commands")
             .exact_size(36.0)
@@ -202,7 +389,8 @@ pub fn show(app: &mut TextApp, ui: &mut Ui) {
     };
     egui::CentralPanel::no_frame()
         .frame(egui::Frame::NONE.fill(background))
-        .show(ui, |ui| editor(app, ui));
+        .show(ui, |ui| editor(app, ui, passes));
+    late.apply(app, ui);
     crate::palette::show(app, &ui.ctx().clone());
 }
 
@@ -242,287 +430,9 @@ fn run(app: &mut TextApp, id: &str, params: Value) {
     }
 }
 
-fn shortcuts(app: &mut TextApp, ui: &mut Ui) {
-    let text_id = app.text_id();
-    let focused = ui.memory(|m| m.has_focus(text_id));
-    let markdown = app.kind == Kind::Markdown;
-    let editable = !(markdown && app.view == View::Reading);
-    let code = !markdown && !app.language.is_plain();
-    let mut commands: Vec<(&'static str, Value)> = Vec::new();
-    let mut pairs: Vec<char> = Vec::new();
-    ui.input_mut(|i| {
-        // IME composition: Enter and Tab belong to the input method.
-        for event in &i.events {
-            if let egui::Event::Ime(ime) = event {
-                app.cache.composing =
-                    matches!(ime, egui::ImeEvent::Preedit { text, .. } if !text.is_empty());
-            }
-        }
-        let plain_enter = i.modifiers.is_none() || i.modifiers == Modifiers::SHIFT;
-        let cmd = Modifiers::COMMAND;
-        let shift = Modifiers::SHIFT;
-        let alt = Modifiers::ALT;
-        let mut key = |m: Modifiers,
-                       k: Key,
-                       id: &'static str,
-                       params: Value,
-                       commands: &mut Vec<(&'static str, Value)>| {
-            if i.consume_key(m, k) {
-                commands.push((id, params));
-                true
-            } else {
-                false
-            }
-        };
-        key(
-            cmd | shift,
-            Key::P,
-            "palette.commands",
-            json!({}),
-            &mut commands,
-        );
-        key(cmd | alt, Key::O, "palette.files", json!({}), &mut commands);
-        key(
-            cmd | shift,
-            Key::F,
-            "edit.searchFolder",
-            json!({}),
-            &mut commands,
-        );
-        key(cmd | alt, Key::F, "edit.replace", json!({}), &mut commands);
-        key(cmd, Key::F, "edit.find", json!({}), &mut commands);
-        key(
-            cmd | shift,
-            Key::G,
-            "edit.findPrevious",
-            json!({}),
-            &mut commands,
-        );
-        key(cmd, Key::G, "edit.findNext", json!({}), &mut commands);
-        key(
-            shift,
-            Key::F3,
-            "edit.findPrevious",
-            json!({}),
-            &mut commands,
-        );
-        key(
-            Modifiers::NONE,
-            Key::F3,
-            "edit.findNext",
-            json!({}),
-            &mut commands,
-        );
-        key(cmd, Key::L, "edit.goToLine", json!({}), &mut commands);
-        if !focused || !editable {
-            return;
-        }
-        if !app.cache.composing {
-            key(shift, Key::Tab, "edit.outdent", json!({}), &mut commands);
-            key(
-                Modifiers::NONE,
-                Key::Tab,
-                "edit.indent",
-                json!({}),
-                &mut commands,
-            );
-            if plain_enter {
-                key(
-                    Modifiers::NONE,
-                    Key::Enter,
-                    "edit.newline",
-                    json!({}),
-                    &mut commands,
-                );
-            }
-        }
-        // Undo goes through the editor's history, not the text widget's.
-        key(cmd | shift, Key::Z, "edit.redo", json!({}), &mut commands);
-        key(cmd, Key::Y, "edit.redo", json!({}), &mut commands);
-        key(cmd, Key::Z, "edit.undo", json!({}), &mut commands);
-        key(
-            cmd,
-            Key::Slash,
-            "edit.toggleComment",
-            json!({}),
-            &mut commands,
-        );
-        key(
-            shift | alt,
-            Key::ArrowDown,
-            "edit.duplicateLine",
-            json!({}),
-            &mut commands,
-        );
-        key(
-            shift | alt,
-            Key::ArrowUp,
-            "edit.duplicateLine",
-            json!({}),
-            &mut commands,
-        );
-        key(
-            alt,
-            Key::ArrowUp,
-            "edit.moveLineUp",
-            json!({}),
-            &mut commands,
-        );
-        key(
-            alt,
-            Key::ArrowDown,
-            "edit.moveLineDown",
-            json!({}),
-            &mut commands,
-        );
-        key(
-            cmd | shift,
-            Key::K,
-            "edit.deleteLine",
-            json!({}),
-            &mut commands,
-        );
-        if markdown {
-            key(
-                cmd | shift,
-                Key::X,
-                "format.strike",
-                json!({}),
-                &mut commands,
-            );
-            key(
-                cmd | shift,
-                Key::H,
-                "format.highlight",
-                json!({}),
-                &mut commands,
-            );
-            key(cmd, Key::B, "format.bold", json!({}), &mut commands);
-            key(cmd, Key::I, "format.italic", json!({}), &mut commands);
-            key(cmd, Key::K, "format.link", json!({}), &mut commands);
-            key(cmd, Key::E, "format.code", json!({}), &mut commands);
-            key(
-                cmd,
-                Key::Enter,
-                "format.toggleTask",
-                json!({}),
-                &mut commands,
-            );
-            for (k, level) in [
-                (Key::Num0, 0),
-                (Key::Num1, 1),
-                (Key::Num2, 2),
-                (Key::Num3, 3),
-                (Key::Num4, 4),
-                (Key::Num5, 5),
-                (Key::Num6, 6),
-            ] {
-                key(
-                    cmd,
-                    k,
-                    "format.heading",
-                    json!({"level": level}),
-                    &mut commands,
-                );
-            }
-        }
-        if code && !app.cache.composing {
-            // Bracket and quote pairs.
-            i.events.retain(|event| {
-                if let egui::Event::Text(text) = event {
-                    let mut chars = text.chars();
-                    if let (Some(c), None) = (chars.next(), chars.next())
-                        && matches!(c, '(' | '[' | '{' | '"' | '\'' | '`' | ')' | ']' | '}')
-                    {
-                        pairs.push(c);
-                        return false;
-                    }
-                }
-                true
-            });
-        }
-    });
-    for c in pairs {
-        auto_pair(app, c);
-    }
-    for (id, params) in commands {
-        match id {
-            "edit.newline" => {
-                let selection = app.selection();
-                let text = app.text.clone();
-                let indent = app.indent.clone();
-                app.apply(edit::newline(&text, selection, markdown, &indent));
-            }
-            "format.toggleTask" => {
-                let selection = app.selection();
-                let start = edit::line_start(&app.text, selection.head);
-                let line = &app.text[start..edit::line_end(&app.text, selection.head)];
-                let indent = line.len() - line.trim_start().len();
-                let rest = &line[indent..];
-                let marker = ["- [", "* [", "+ ["]
-                    .iter()
-                    .find(|p| rest.starts_with(**p))
-                    .map(|_| start + indent + 2);
-                match marker.and_then(|m| edit::toggle_task(&app.text, m)) {
-                    Some(mut toggle) => {
-                        toggle.selection = selection;
-                        app.apply(toggle);
-                    }
-                    None => run(app, "format.task", json!({})),
-                }
-            }
-            _ => run(app, id, params),
-        }
-    }
-}
-
-fn auto_pair(app: &mut TextApp, c: char) {
-    let selection = app.selection();
-    let range = selection.range();
-    let next = app.text[range.end..].chars().next();
-    let close = match c {
-        '(' => ')',
-        '[' => ']',
-        '{' => '}',
-        other => other,
-    };
-    // Typing a closer that is already there steps over it.
-    if matches!(c, ')' | ']' | '}' | '"' | '\'' | '`') && range.is_empty() && next == Some(c) {
-        app.select(Selection::caret(range.end + c.len_utf8()));
-        return;
-    }
-    let opener = matches!(c, '(' | '[' | '{' | '"' | '\'' | '`');
-    let before = app.text[..range.start].chars().next_back();
-    let quote_inside_word =
-        matches!(c, '"' | '\'' | '`') && before.is_some_and(|b| b.is_alphanumeric());
-    let next_is_word = next.is_some_and(|n| n.is_alphanumeric() || n == '_');
-    let edit = if opener && !range.is_empty() {
-        let inner = app.text[range.clone()].to_owned();
-        let start = range.start + 1;
-        edit::Edit {
-            range: range.clone(),
-            text: format!("{c}{inner}{close}"),
-            selection: Selection::new(start, start + inner.len()),
-        }
-    } else if opener && !quote_inside_word && !next_is_word {
-        edit::Edit {
-            range: range.clone(),
-            text: format!("{c}{close}"),
-            selection: Selection::caret(range.start + 1),
-        }
-    } else {
-        edit::Edit {
-            range: range.clone(),
-            text: c.to_string(),
-            selection: Selection::caret(range.start + c.len_utf8()),
-        }
-    };
-    app.apply(edit);
-}
-
 fn tool(ui: &mut Ui, label: impl Into<egui::WidgetText>, tip: &str) -> bool {
     ui.add(egui::Button::new(label).frame_when_inactive(false))
-        .on_hover_text(tip)
+        .on_hover_text(crate::i18n::shortcut(tip, cfg!(target_os = "macos")).as_ref())
         .clicked()
 }
 
@@ -574,7 +484,11 @@ fn command_bar(app: &mut TextApp, ui: &mut Ui) {
                 .response;
             let c = pos2(response.rect.right() - 9.0, response.rect.center().y + 1.0);
             ui.painter().add(Shape::convex_polygon(
-                vec![c + vec2(-3.5, -2.0), c + vec2(3.5, -2.0), c + vec2(0.0, 2.0)],
+                vec![
+                    c + vec2(-3.5, -2.0),
+                    c + vec2(3.5, -2.0),
+                    c + vec2(0.0, 2.0),
+                ],
                 ui.visuals().weak_text_color(),
                 Stroke::NONE,
             ));
@@ -1055,37 +969,98 @@ fn current_heading(app: &TextApp) -> u8 {
     }
 }
 
+/// Both text widgets see the same frame's events. When the document takes
+/// focus again, do not replay the input already handled by the search bar.
+/// Keep any typing that followed the key that closed the bar.
+fn finish_find(app: &mut TextApp, ui: &Ui) {
+    use egui::Event;
+    app.find.open = false;
+    app.clear_find_scope();
+    app.focus_text = true;
+    if ui.memory(|m| m.has_focus(app.text_id())) {
+        return;
+    }
+    ui.input_mut(|input| {
+        let mut in_bar = true;
+        input.events.retain(|event| {
+            if !in_bar {
+                return true;
+            }
+            match event {
+                Event::Key {
+                    key: Key::Enter | Key::Escape,
+                    pressed: true,
+                    ..
+                } => {
+                    in_bar = false;
+                    false
+                }
+                Event::Text(_)
+                | Event::Paste(_)
+                | Event::Copy
+                | Event::Cut
+                | Event::Ime(_)
+                | Event::Key { pressed: true, .. } => false,
+                _ => true,
+            }
+        });
+    });
+}
+
+fn parse_position(input: &str, lines: usize) -> Option<(usize, usize)> {
+    let positive = |s: &str| s.trim().parse::<usize>().ok()?.checked_sub(1);
+    let mut parts = input.split([':', '：', ',', '，']);
+    let line = positive(parts.next()?)?;
+    let column = if let Some(column) = parts.next() {
+        positive(column)?
+    } else {
+        0
+    };
+    (line < lines && parts.next().is_none()).then_some((line, column))
+}
+
 fn find_bar(app: &mut TextApp, ui: &mut Ui) {
+    let close_label = tr(app, "关闭");
     let focus = std::mem::take(&mut app.find.focus);
     let mut close = false;
     if let Some(mut line) = app.find.goto.take() {
         ui.horizontal(|ui| {
-            ui.label(tr(app, "行号:"));
-            let response = ui.add(egui::TextEdit::singleline(&mut line).desired_width(80.0));
+            ui.label(tr(app, "行号或行号与列号"));
+            let id = app.id.with("go-to-position");
             if focus {
-                response.request_focus();
+                ui.memory_mut(|m| m.request_focus(id));
             }
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut line)
+                    .id(id)
+                    .hint_text("12:4")
+                    .desired_width(100.0),
+            );
             let go = (response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
                 || ui.button(tr(app, "跳转")).clicked();
-            let count = app.text.matches('\n').count() + 1;
+            let count = app.lines().len();
             ui.weak(tr(app, "{count} 行").replace("{count}", &count.to_string()));
-            if go {
-                if let Ok(number) = line.trim().parse::<usize>() {
-                    let at = edit::offset_of_line(&app.text, number.max(1));
-                    app.select(Selection::caret(at));
-                    app.focus_text = true;
-                }
+            let target = parse_position(&line, count);
+            if ui.input(|i| i.key_pressed(Key::Escape)) || ui.button(close_label).clicked() {
                 close = true;
-            } else if ui.input(|i| i.key_pressed(Key::Escape)) || tool(ui, "✕", tr(app, "关闭"))
-            {
+            } else if go && let Some((row, column)) = target {
+                app.jump_to_position(row, column);
                 close = true;
             } else {
+                if go {
+                    response.request_focus();
+                }
+                if target.is_none() && !line.is_empty() {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        tr(app, "请输入有效的行号或行号与列号"),
+                    );
+                }
                 app.find.goto = Some(line);
             }
         });
         if close {
-            app.find.open = false;
-            app.focus_text = true;
+            finish_find(app, ui);
         }
         return;
     }
@@ -1093,30 +1068,59 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
     let mut step: Option<bool> = None;
     let mut replace_one = false;
     let mut replace_all = false;
-    ui.horizontal(|ui| {
+    let query_id = app.id.with("find-query");
+    let replacement_id = app.id.with("find-replacement");
+    if focus {
+        // A new Find command should let the next keystroke replace the old
+        // query. Give the field focus before processing this frame's input.
+        let mut state = egui::TextEdit::load_state(ui.ctx(), query_id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                CCursor::new(0),
+                CCursor::new(app.find.query.chars().count()),
+            )));
+        state.store(ui.ctx(), query_id);
+        ui.memory_mut(|m| m.request_focus(query_id));
+    }
+    let can_scope = app.history.bookmark().is_some();
+    let field_width =
+        (ui.available_width() - if can_scope { 418.0 } else { 312.0 }).clamp(88.0, 220.0);
+    ui.horizontal_wrapped(|ui| {
         let response = ui.add(
             egui::TextEdit::singleline(&mut app.find.query)
-                .desired_width(220.0)
+                .id(query_id)
+                .desired_width(field_width)
                 .hint_text(find_hint),
         );
-        if focus {
-            response.request_focus();
-        }
-        if response.changed() {
-            // Search as you type, from where the selection starts.
-            let start = app.selection().range().start;
-            app.select(Selection::caret(start));
-            step = Some(true);
-        }
         if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             step = Some(!ui.input(|i| i.modifiers.shift));
             response.request_focus();
         }
-        ui.toggle_value(&mut app.find.match_case, "Aa")
+        let case = ui
+            .toggle_value(&mut app.find.match_case, "Aa")
             .on_hover_text(tr(app, "区分大小写"));
-        ui.toggle_value(&mut app.find.whole_word, "ab|")
+        let word = ui
+            .toggle_value(&mut app.find.whole_word, "ab|")
             .on_hover_text(tr(app, "全词匹配"));
+        let scope_label = tr(app, "仅选区");
+        let scope_changed = can_scope
+            && ui
+                .checkbox(&mut app.find.in_selection, scope_label)
+                .on_hover_text(tr(app, "只在打开查找时所选的文字中查找和替换"))
+                .changed();
         app.refresh_matches();
+        if response.changed() || case.changed() || word.changed() || scope_changed {
+            // Search from the current selection when typing or changing options.
+            let start = app.selection().range().start;
+            app.select(Selection::caret(start));
+            app.find_step(true);
+        } else if focus {
+            let selected = app.selection().range();
+            let hits = &app.find.matches;
+            let index = hits.starting_at_or_after(selected.start);
+            app.find.current = (hits.get(index).as_ref() == Some(&selected)).then_some(index);
+        }
         let count = app.find.matches.len();
         let label = if app.find.query.is_empty() {
             String::new()
@@ -1136,16 +1140,17 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
             app.find.replace = true;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if tool(ui, "✕", tr(app, "关闭")) {
+            if ui.button(close_label).clicked() {
                 close = true;
             }
         });
     });
     if app.find.replace && !(app.kind == Kind::Markdown && app.view == View::Reading) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let response = ui.add(
                 egui::TextEdit::singleline(&mut app.find.replacement)
-                    .desired_width(220.0)
+                    .id(replacement_id)
+                    .desired_width(field_width)
                     .hint_text(replace_hint),
             );
             if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -1155,7 +1160,18 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
             if ui.button(tr(app, "替换")).clicked() {
                 replace_one = true;
             }
-            if ui.button(tr(app, "全部替换")).clicked() {
+            let all = if app.find.in_selection {
+                "替换选区内全部"
+            } else {
+                "全部替换"
+            };
+            if ui
+                .add_enabled(
+                    !app.find.matches.is_empty(),
+                    egui::Button::new(tr(app, all)),
+                )
+                .clicked()
+            {
                 replace_all = true;
             }
         });
@@ -1170,14 +1186,13 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
         app.replace_current();
     }
     if replace_all {
-        let count = app.replace_all();
-        app.notice = Some(tr(app, "已替换 {count} 处").replace("{count}", &count.to_string()));
+        app.notice = Some(match app.replace_all() {
+            Ok(count) => tr(app, "已替换 {count} 处").replace("{count}", &count.to_string()),
+            Err(error) => error,
+        });
     }
     if close {
-        app.find.open = false;
-        app.find.matches.clear();
-        app.find.searched = None;
-        app.focus_text = true;
+        finish_find(app, ui);
     }
 }
 
@@ -1187,7 +1202,7 @@ fn status_bar(app: &mut TextApp, ui: &mut Ui) {
         let small = |text: String| RichText::new(text).size(11.5);
         let selection = app.selection();
         let head = selection.head.min(app.text.len());
-        let (line, column) = edit::line_column(&app.text, head);
+        let (line, column) = app.lines().line_column(&app.text, head);
         if let Some(notice) = &app.notice {
             ui.label(small(notice.clone()).color(ui.visuals().warn_fg_color));
         }
@@ -1197,23 +1212,35 @@ fn status_bar(app: &mut TextApp, ui: &mut Ui) {
                 .replace("{column}", &column.to_string()),
         ));
         if !selection.is_empty() {
-            let count = app.text[selection.range()].chars().count();
+            let count = app
+                .lines()
+                .char_at(&app.text, selection.head)
+                .abs_diff(app.lines().char_at(&app.text, selection.anchor));
             ui.label(small(
                 tr(app, "已选 {count} 字符").replace("{count}", &count.to_string()),
             ));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
-            let format = app.format;
+            let format = app.format();
             let zh = app.zh;
             let mut chosen: Option<(&'static str, Value)> = None;
-            ui.menu_button(small(format.line_ending.label().into()), |ui| {
+            let label = if app.mixed_lines().is_some() {
+                crate::i18n::tr(zh, "混合")
+            } else {
+                format.line_ending.label()
+            };
+            ui.menu_button(small(label.into()), |ui| {
                 ui.label(crate::i18n::tr(zh, "换行符"));
-                if ui.button("LF").clicked() {
-                    chosen = Some(("file.lineEnding", json!({"value": "lf"})));
+                if app.history.lines().is_some()
+                    && ui.button(crate::i18n::tr(zh, "保留原有换行符")).clicked()
+                {
+                    chosen = Some(("file.lineEnding", json!({"value": "mixed"})));
                 }
-                if ui.button("CRLF").clicked() {
-                    chosen = Some(("file.lineEnding", json!({"value": "crlf"})));
+                for (label, value) in [("LF", "lf"), ("CRLF", "crlf"), ("CR", "cr")] {
+                    if ui.button(label).clicked() {
+                        chosen = Some(("file.lineEnding", json!({"value": value})));
+                    }
                 }
             });
             let encoding = format!(
@@ -1263,7 +1290,7 @@ fn status_bar(app: &mut TextApp, ui: &mut Ui) {
                     },
                 );
             } else {
-                let words = word_count(&app.text);
+                let words = app.lines().words(&app.text);
                 ui.label(small(
                     tr(app, "{count} 字").replace("{count}", &words.to_string()),
                 ));
@@ -1298,93 +1325,162 @@ pub fn word_count(text: &str) -> usize {
 }
 
 pub(crate) fn outline(app: &mut TextApp, ui: &mut Ui) {
-    let headings: Vec<_> = app
+    let headings = app
         .cache
         .parsed
         .as_ref()
-        .map(|p| {
-            p.headings
-                .iter()
-                .map(|h| (h.level, h.title.clone(), h.start))
-                .collect()
-        })
+        .map(|p| p.headings.as_slice())
         .unwrap_or_default();
     if headings.is_empty() {
         ui.weak(tr(app, "没有标题"));
         return;
     }
     let head = app.selection().head;
-    let current = headings.iter().rposition(|(_, _, start)| *start <= head);
-    let min_level = headings
-        .iter()
-        .map(|(level, _, _)| *level)
-        .min()
-        .unwrap_or(1);
-    egui::ScrollArea::vertical()
-        .auto_shrink(false)
-        .show(ui, |ui| {
-            for (index, (level, title, start)) in headings.iter().enumerate() {
+    let current = headings.partition_point(|h| h.start <= head).checked_sub(1);
+    let min_level = headings.iter().map(|h| h.level).min().unwrap_or(1);
+    let height =
+        ui.spacing().interact_size.y.max(
+            ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y,
+        );
+    let mut jump = None;
+    egui::ScrollArea::vertical().auto_shrink(false).show_rows(
+        ui,
+        height,
+        headings.len(),
+        |ui, visible| {
+            for index in visible {
+                let heading = &headings[index];
                 ui.horizontal(|ui| {
-                    ui.add_space(f32::from(level - min_level) * 14.0);
-                    let text = if title.is_empty() {
-                        "—".to_owned()
+                    ui.add_space(f32::from(heading.level - min_level) * 14.0);
+                    let title = if heading.title.is_empty() {
+                        "—"
                     } else {
-                        title.clone()
+                        &heading.title
                     };
-                    if ui.selectable_label(current == Some(index), text).clicked() {
-                        app.select(Selection::caret(*start));
-                        app.focus_text = true;
+                    if ui
+                        .add(egui::Button::selectable(current == Some(index), title).truncate())
+                        .clicked()
+                    {
+                        jump = Some(heading.start);
                     }
                 });
             }
-        });
+        },
+    );
+    if let Some(start) = jump {
+        app.select(Selection::caret(start));
+        app.focus_text = true;
+    }
 }
 
-/// The byte ranges of the lines the cursor or selection is on, while the text has focus.
+fn decoration_range(decoration: &Decoration) -> &Range<usize> {
+    match decoration {
+        Decoration::CodeBlock { range, .. }
+        | Decoration::Quote { line: range, .. }
+        | Decoration::Rule(range)
+        | Decoration::Bullet(range)
+        | Decoration::Task { marker: range, .. } => range,
+    }
+}
+
+/// The parser emits decorations in source order. Starting at a logical line
+/// keeps nested markers (a task inside a quote) together. Only a fenced code
+/// block can start on a previous line and extend through the first one.
+fn decorations_in(items: &[Decoration], lines: Range<usize>) -> impl Iterator<Item = &Decoration> {
+    let first = items
+        .partition_point(|d| decoration_range(d).start < lines.start)
+        .saturating_sub(1);
+    items[first..]
+        .iter()
+        .take_while(move |d| decoration_range(d).start <= lines.end)
+        .filter(move |d| decoration_range(d).end >= lines.start)
+}
+
+fn tables_in(parsed: &Parsed, range: Range<usize>) -> &[markdown::Table] {
+    let tables = &parsed.tables;
+    let start = tables.partition_point(|table| table.range.end < range.start);
+    let end = tables.partition_point(|table| table.range.start <= range.end);
+    &tables[start..end]
+}
+
+/// The byte ranges whose Markdown source is visible during editing.
 fn revealed_lines(app: &TextApp, focused: bool) -> Vec<Range<usize>> {
-    if !focused {
+    if !focused || app.kind != Kind::Markdown || app.view != View::Live {
         return Vec::new();
     }
-    let selection = app.selection();
     let text = &app.text;
-    let range = selection.range();
+    let range = app.selection().range();
     let range = range.start.min(text.len())..range.end.min(text.len());
-    let mut lines = vec![edit::line_start(text, range.start)..edit::line_end(text, range.end)];
-    // Inside a code block its fences show too, as in Obsidian.
-    if let Some(parsed) = &app.cache.parsed
-        && app.cache.source.len() == text.len()
+    // Keep the preview stable across large selections. Revealing every
+    // marker on Select All can reshape the entire document on the next
+    // frame (often Copy), even though the clipboard always uses the source.
+    // A selected table needs its source shown for cell highlighting.
+    let parsed = app
+        .cache
+        .parsed
+        .as_ref()
+        .filter(|_| app.cache.renders(text));
+    if !range.is_empty()
+        && let Some(parsed) = parsed
+        && app.lines().line_of(range.end) - app.lines().line_of(range.start) >= 128
+        && tables_in(parsed, range.clone()).is_empty()
     {
-        for decoration in &parsed.decorations {
+        let mut first = reveal_block(text, Some(parsed), range.start..range.start);
+        let last = reveal_block(text, Some(parsed), range.end..range.end);
+        if first.end < last.start {
+            return vec![first, last];
+        }
+        first.end = first.end.max(last.end);
+        return vec![first];
+    }
+    vec![reveal_block(text, parsed, range)]
+}
+
+fn reveal_block(text: &str, parsed: Option<&Parsed>, range: Range<usize>) -> Range<usize> {
+    let mut lines = edit::line_start(text, range.start)..edit::line_end(text, range.end);
+    // Inside a code block its fences show too, as in Obsidian.
+    if let Some(parsed) = parsed {
+        for decoration in decorations_in(&parsed.decorations, lines.clone()) {
             if let Decoration::CodeBlock { range: block, .. } = decoration
                 && block.start <= range.end
                 && range.start <= block.end
             {
-                lines.push(block.clone());
+                lines.start = lines.start.min(block.start);
+                lines.end = lines.end.max(block.end);
             }
         }
-        for table in &parsed.tables {
-            if table.range.start <= range.end && range.start <= table.range.end {
-                lines.push(table.range.clone());
-            }
+        for table in tables_in(parsed, range) {
+            lines.start = lines.start.min(table.range.start);
+            lines.end = lines.end.max(table.range.end);
         }
     }
     lines
 }
 
-fn editor(app: &mut TextApp, ui: &mut Ui) {
+fn editor(app: &mut TextApp, ui: &mut Ui, passes: input::Passes) {
     let ctx = ui.ctx().clone();
     let text_id = app.text_id();
     let markdown = app.kind == Kind::Markdown;
     let reading = markdown && app.view == View::Reading;
+    // An unfocused TextEdit collapses its selection before processing input.
+    // Request focus first so navigation before the first frame also works.
+    if std::mem::take(&mut app.focus_text) && !reading && !app.find.open && app.palette.is_none() {
+        ctx.memory_mut(|m| m.request_focus(text_id));
+    }
     let focused = ctx.memory(|m| m.has_focus(text_id));
     let (bold, mono) = families(&ctx);
     let palette = Palette::new(ui.visuals().dark_mode, ui.visuals().text_color());
     let size = app.font_size;
     let mono_size = if markdown { size * 0.92 } else { size };
-    let char_width = ctx
-        .fonts_mut(|f| f.glyph_width(&FontId::new(mono_size, mono.clone()), '0'))
-        .max(4.0);
-    let line_count = app.text.matches('\n').count() + 1;
+    let measure = ctx.fonts_mut(|f| {
+        f.layout_no_wrap(
+            "0".into(),
+            FontId::new(mono_size, mono.clone()),
+            palette.text,
+        )
+    });
+    let char_width = measure.size().x.max(4.0);
+    let line_count = app.lines().len();
     let gutter = if !markdown && app.line_numbers {
         (line_count.to_string().len().max(3) as f32) * char_width + 24.0
     } else {
@@ -1411,8 +1507,17 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
     let view = app.view;
     let kind = app.kind;
     let language = app.language;
+    let metrics = TextMetrics {
+        width: style.wrap_width.round(),
+        size,
+        scale: ui.pixels_per_point(),
+    };
+    let reflow = app.cache.anchor.is_some_and(|a| a.metrics != metrics);
     let scroll = egui::ScrollArea::new([!wrap, true])
         .id_salt(app.id.with("scroll"))
+        // An animated scroll target can be canceled by a pending wheel
+        // event before the new offset is applied.
+        .animated(!reflow)
         .auto_shrink(false);
     // A newly opened document starts with the caret at the top.
     if egui::TextEdit::load_state(&ctx, text_id).is_none() {
@@ -1423,10 +1528,15 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
         state.store(&ctx, text_id);
     }
     let scroll_to = app.scroll_to.take();
-    let focus_text = std::mem::take(&mut app.focus_text);
+    let held_selection = if (app.find.open && !focused) || app.palette.is_some() {
+        egui::TextEdit::load_state(&ctx, text_id)
+            .and_then(|state| state.cursor.char_range())
+            .filter(|range| !range.is_empty())
+    } else {
+        None
+    };
     let mut clicked_task: Option<usize> = None;
     let mut clicked_link: Option<markdown::Link> = None;
-    let mut rendered_tables = Vec::new();
     scroll.show(ui, |ui| {
         let background = ui.painter().add(Shape::Noop);
         let height = ui.available_height();
@@ -1434,46 +1544,62 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
             .horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(gutter + side);
-                let cache = &mut app.cache;
-                let reveal_lines = &reveal_lines;
-                let mut layouter =
-                    |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| -> Arc<Galley> {
-                        let text = buf.as_str();
-                        cache.update(text, kind, language);
-                        let mut style = style.clone();
-                        style.wrap_width = if wrap { wrap_width } else { f32::INFINITY };
-                        rendered_tables.clear();
-                        let job = match (kind, &cache.parsed) {
-                            (Kind::Markdown, Some(parsed)) => {
-                                let reveal = match view {
-                                    View::Source => Reveal::All,
-                                    View::Reading => Reveal::None,
-                                    View::Live => Reveal::Lines(reveal_lines),
-                                };
-                                let mut job = layout::markdown_job(text, parsed, reveal, &style);
-                                rendered_tables = crate::tables::prepare(
-                                    ui, &mut job, parsed, reveal, &style,
-                                );
-                                job
-                            }
-                            _ => layout::code_job(text, &cache.tokens, &style),
-                        };
-                        ui.fonts_mut(|f| f.layout_job(job))
-                    };
-                let edit = egui::TextEdit::multiline(&mut app.text)
-                    .id(text_id)
-                    .frame(egui::Frame::NONE)
-                    .margin(egui::Margin::symmetric(0, if markdown { 28 } else { 6 }))
-                    .desired_width(if wrap {
-                        width
+                // Input batches can run intermediate TextEdits in a clipped
+                // child Ui. Use the actual viewport for every pass.
+                let viewport =
+                    if !markdown && app.text.len() >= WINDOWED_LAYOUT && app.lines().len() > 512 {
+                        Viewport::new(ui, text_id)
                     } else {
-                        width.max(available - gutter - side)
-                    })
-                    .min_size(vec2(0.0, height))
-                    .lock_focus(true)
-                    .interactive(!reading)
-                    .layouter(&mut layouter);
-                edit.show(ui)
+                        None
+                    };
+                let show_edit = |app: &mut TextApp, ui: &mut Ui| {
+                    let viewport = viewport.map(|v| v.at_caret(app.selection().head));
+                    let cache = &mut app.cache;
+                    let reveal_lines = &reveal_lines;
+                    let mut layouter =
+                        |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| -> Arc<Galley> {
+                            let text = buf.as_str();
+                            cache.update(text, kind, language);
+                            let mut style = style.clone();
+                            style.wrap_width = if wrap { wrap_width } else { f32::INFINITY };
+                            cache.layout(
+                                ui,
+                                text,
+                                style,
+                                view,
+                                reveal_lines,
+                                Target {
+                                    measure: &measure,
+                                    viewport,
+                                },
+                            )
+                        };
+                    let mut buffer = crate::history::Buffer {
+                        text: &mut app.text,
+                        history: &mut app.history,
+                        time: ui.input(|input| input.time),
+                    };
+                    let edit = egui::TextEdit::multiline(&mut buffer)
+                        .id(text_id)
+                        .frame(egui::Frame::NONE)
+                        .margin(egui::Margin::symmetric(0, if markdown { 28 } else { 6 }))
+                        .desired_width(if wrap {
+                            width
+                        } else {
+                            width.max(available - gutter - side)
+                        })
+                        .min_size(vec2(0.0, height))
+                        .lock_focus(true)
+                        .interactive(!reading && app.palette.is_none())
+                        .layouter(&mut layouter);
+                    let mut output = edit.show(ui);
+                    // The application already owns the delta history. Drop the
+                    // widget's duplicate full-document snapshots after this pass.
+                    output.state.clear_undoer();
+                    output
+                };
+                passes.run(app, ui, show_edit);
+                show_edit(app, ui)
             })
             .inner;
         if app.typewriter {
@@ -1483,28 +1609,49 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
         if output.response.changed() {
             app.changed();
         }
-        if output.response.changed() || app.undoer.is_in_flux() {
-            app.typed(ui.input(|i| i.time));
-        }
-        if focus_text && !reading {
-            output.response.request_focus();
+        // Keep the selected match while typing in Find or Replace. The user
+        // can then replace it, or close the bar and edit the selection.
+        if let Some(range) = held_selection
+            && !output.response.has_focus()
+            && !output.response.changed()
+        {
+            let mut state = output.state.clone();
+            state.cursor.set_char_range(Some(range));
+            state.store(&ctx, text_id);
         }
         let galley = output.galley.clone();
         let origin = output.galley_pos;
         let clip = ui.clip_rect();
         let cache = &app.cache;
-        let row_top = |at: usize| galley.pos_from_cursor(cache.cursor(at)).top();
+        let Some(layout) = cache.layout.as_ref() else {
+            return;
+        };
+        let rendered_tables = &layout.tables;
+        let lines = app.lines();
+        let cursor = |at: usize| CCursor::new(lines.char_at(&app.text, at));
+        let row_top = |at: usize| layout.row_top(cursor(at).index.0);
+        let visible_rows = layout.visible_rows(clip.translate(-origin.to_vec2()).expand(8.0));
+        let row_byte = |row: usize| {
+            layout
+                .row_starts
+                .get(row)
+                .map_or(app.text.len(), |&start| lines.byte_at(&app.text, start))
+        };
+        let visible = row_byte(visible_rows.start)..row_byte(visible_rows.end);
         let rect_of = |at: usize| {
             rendered_tables
-                .iter()
-                .find_map(|table| table.rect_at(at, row_top))
-                .unwrap_or_else(|| galley.pos_from_cursor(cache.cursor(at)))
+                .get(rendered_tables.partition_point(|table| table.range.end < at))
+                .and_then(|table| table.rect_at(at, row_top))
+                .unwrap_or_else(|| galley.pos_from_cursor(cursor(at)))
                 .translate(origin.to_vec2())
         };
+        let first = rendered_tables.partition_point(|table| table.range.end < visible.start);
+        let end = rendered_tables.partition_point(|table| table.range.start <= visible.end);
+        let visible_tables = &rendered_tables[first..end];
         let mut shapes: Vec<Shape> = Vec::new();
         let mut over: Vec<Shape> = Vec::new();
-        for table in &rendered_tables {
-            for mut shape in table.shapes(row_top, &style) {
+        for table in visible_tables {
+            for mut shape in table.shapes(row_top, &style, &visible) {
                 shape.translate(origin.to_vec2());
                 if matches!(shape, Shape::Text(_)) {
                     over.push(shape);
@@ -1523,13 +1670,38 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
                 palette.line_bg,
             ));
         }
-        if app.find.open && !app.find.matches.is_empty() {
-            let current = app
+        if app.find.open && app.find.in_selection && !output.response.changed() {
+            let range = app.search_bounds();
+            let start = cursor(range.start).index.0;
+            let end = cursor(range.end).index.0;
+            for i in visible_rows.clone() {
+                use egui::text::CharIndex;
+                let row = &galley.rows[i];
+                let offset = layout.row_starts[i];
+                let a = start.saturating_sub(offset);
+                let b = end.saturating_sub(offset).min(row.glyphs.len());
+                if a >= b {
+                    continue;
+                }
+                for xs in row.x_ranges(CharIndex(a)..CharIndex(b)) {
+                    let upper = origin + row.pos.to_vec2() + vec2(xs.min, 0.0);
+                    shapes.push(Shape::rect_filled(
+                        Rect::from_min_size(upper, vec2(xs.span(), row.size.y)),
+                        0.0,
+                        palette.accent.gamma_multiply(0.12),
+                    ));
+                }
+            }
+        }
+        if app.find.open && !output.response.changed() && !app.find.matches.is_empty() {
+            let first = app.find.matches.ended_by(visible.start);
+            for (i, m) in app
                 .find
-                .current
-                .and_then(|c| app.find.matches.get(c))
-                .cloned();
-            for m in app.find.matches.iter().take(5000) {
+                .matches
+                .iter_from(first)
+                .take_while(|m| m.start <= visible.end)
+                .enumerate()
+            {
                 let start = rect_of(m.start);
                 if start.bottom() < clip.top() || start.top() > clip.bottom() {
                     continue;
@@ -1540,7 +1712,7 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
                 } else {
                     start.left() + 8.0
                 };
-                let color = if Some(m) == current.as_ref() {
+                let color = if Some(first + i) == app.find.current {
                     palette.current_match_bg
                 } else {
                     palette.match_bg
@@ -1567,7 +1739,8 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
                     .iter()
                     .any(|r| r.start <= range.end && range.start <= r.end)
             };
-            for decoration in &parsed.decorations {
+            let first_line = lines.line_start(&app.text, lines.line_of(visible.start));
+            for decoration in decorations_in(&parsed.decorations, first_line..visible.end) {
                 match decoration {
                     Decoration::CodeBlock { range, label } => {
                         let top = rect_of(range.start).top();
@@ -1632,15 +1805,24 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
                         let center =
                             pos2((start.left() + end.left()) / 2.0, start.center().y + 0.5);
                         let check = Rect::from_center_size(center, Vec2::splat(side_len));
-                        let response = ui.interact(
-                            check.expand(3.0),
-                            app.id.with(("task", marker.start)),
-                            Sense::click(),
-                        );
-                        if response.clicked() && !reading {
-                            clicked_task = Some(marker.start);
-                        }
-                        let hovered = response.hovered();
+                        // Own the press as well as the click. Otherwise TextEdit
+                        // starts a selection underneath and reveals the source
+                        // before we receive the release on a later frame.
+                        let hovered = if reading {
+                            false
+                        } else {
+                            let response = ui.interact(
+                                check.expand(3.0),
+                                app.id.with(("task", marker.start)),
+                                Sense::click_and_drag(),
+                            );
+                            if response.clicked() {
+                                clicked_task = Some(marker.start);
+                            }
+                            response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .hovered()
+                        };
                         if *checked {
                             over.push(Shape::rect_filled(check, 3.0, palette.accent));
                             let a = pos2(check.left() + side_len * 0.22, check.center().y);
@@ -1673,12 +1855,12 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
             if let Some(pointer) = ui.input(|i| i.pointer.hover_pos())
                 && output.response.rect.contains(pointer)
             {
-                let table_byte = rendered_tables
+                let table_byte = visible_tables
                     .iter()
                     .find_map(|table| table.byte_at(pointer - origin.to_vec2(), row_top));
                 let byte = table_byte.unwrap_or_else(|| {
                     let at = galley.cursor_from_pos(pointer - origin);
-                    byte_of_char(&app.text, at.index.0)
+                    lines.byte_at(&app.text, at.index.0)
                 });
                 if let Some(byte) = table_byte
                     && !reading
@@ -1686,9 +1868,9 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
                     && !command
                 {
                     let mut state = output.state.clone();
-                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
-                        cache.cursor(byte),
-                    )));
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(cursor(byte))));
                     state.store(&ctx, text_id);
                     output.response.request_focus();
                     ctx.request_repaint();
@@ -1710,7 +1892,14 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
                             .response
                             .response
                             .clone()
-                            .on_hover_text_at_pointer(tr(app, "按住 ⌘ 点击打开链接"));
+                            .on_hover_text_at_pointer(tr(
+                                app,
+                                if cfg!(target_os = "macos") {
+                                    "按住 ⌘ 点击打开链接"
+                                } else {
+                                    "按住 Ctrl 点击打开链接"
+                                },
+                            ));
                     }
                     if reading && !command && ui.input(|i| i.pointer.primary_clicked()) {
                         clicked_link = Some(link.clone());
@@ -1721,14 +1910,14 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
         ui.painter().set(background, Shape::Vec(shapes));
         // Gutter line numbers.
         if gutter > 0.0 {
-            let current_line =
-                edit::line_column(&app.text, app.selection().head.min(app.text.len())).0;
+            let current_line = lines.line_of(app.selection().head) + 1;
             let painter = ui.painter();
             let font = FontId::new(mono_size * 0.92, mono.clone());
             let x = origin.x - side - 12.0;
-            let mut number = 1;
-            let mut new_line = true;
-            for row in &galley.rows {
+            let mut number = lines.line_of(visible.start) + 1;
+            let mut new_line =
+                visible_rows.start == 0 || galley.rows[visible_rows.start - 1].ends_with_newline;
+            for row in &galley.rows[visible_rows] {
                 if new_line {
                     let y = origin.y + row.pos.y;
                     if y + row.size.y >= clip.top() && y <= clip.bottom() {
@@ -1745,9 +1934,11 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
                             color,
                         );
                     }
-                    number += 1;
                 }
                 new_line = row.ends_with_newline;
+                if new_line {
+                    number += 1;
+                }
             }
         }
         if !over.is_empty() {
@@ -1763,9 +1954,16 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
             let head = app.selection().head.min(app.text.len());
             let key = (head, app.generation);
             if app.typewriter_at != Some(key) {
-                app.typewriter_at = Some(key);
                 ui.scroll_to_rect(rect_of(head), Some(egui::Align::Center));
+                app.typewriter_at = Some(key);
             }
+        }
+        if !markdown {
+            let previous = cache
+                .anchor
+                .filter(|_| reflow && scroll_to.is_none() && !output.response.changed());
+            let caret = app.lines().char_at(&app.text, app.selection().head);
+            app.cache.anchor = layout.preserve_position(ui, origin.y, caret, metrics, previous);
         }
     });
     if let Some(marker) = clicked_task {
@@ -1773,7 +1971,9 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
         if let Some(mut toggle) = edit::toggle_task(&app.text, marker) {
             toggle.selection = selection;
             app.apply(toggle);
-            app.focus_text = false;
+            // Keep keyboard undo available without scrolling back to a caret
+            // that may be several screens away from the task being clicked.
+            app.scroll_to = None;
         }
     }
     if let Some(link) = clicked_link {
@@ -1892,6 +2092,624 @@ pub(crate) fn percent_decode(text: &str) -> String {
 mod tests {
     use super::*;
 
+    fn frame(
+        app: &mut TextApp,
+        ctx: &egui::Context,
+        width: f32,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 630.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.hosted_ui(ui))
+    }
+
+    fn shortcut(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            modifiers,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+        }
+    }
+
+    mod coalesced_input;
+    mod windowed;
+
+    #[test]
+    fn decorations_near_the_viewport_match_a_full_scan_including_nested_markers() {
+        let text = "- [ ] first\n> - [x] nested\n~~~rust\nline one\nline two\n~~~\n\n---\n- item\n";
+        let parsed = markdown::parse(text);
+        for line in &parsed.lines {
+            let range = &line.range;
+            let expected = parsed.decorations.iter().filter(|d| {
+                let r = decoration_range(d);
+                r.start <= range.end && r.end >= range.start
+            });
+            assert!(decorations_in(&parsed.decorations, range.clone()).eq(expected));
+        }
+    }
+
+    fn scroll_to_bottom(pos: egui::Pos2) -> Vec<egui::Event> {
+        use egui::{Event, MouseWheelSource, MouseWheelUnit, TouchPhase};
+        vec![
+            Event::PointerMoved(pos),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0.0, -50_000.0),
+                phase: TouchPhase::Move,
+                source: MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn primary_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn scrolling_a_long_outline_and_clicking_a_late_heading_uses_its_byte_offset() {
+        let text: String = (0..800).map(|i| format!("## 标题 {i}\n")).collect();
+        let mut app = TextApp::from_bytes(Kind::Markdown, "headings.md", text.as_bytes()).unwrap();
+        app.cache.parsed = Some(markdown::parse(&text));
+        let ctx = egui::Context::default();
+        let mut run = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(250.0, 300.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| outline(&mut app, ui))
+        };
+        for _ in 0..2 {
+            run(vec![]).drop_without_applying_deltas();
+        }
+        run(scroll_to_bottom(pos2(50.0, 100.0))).drop_without_applying_deltas();
+        for _ in 0..30 {
+            run(vec![]).drop_without_applying_deltas();
+        }
+        let output = run(vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.job.text == "标题 795" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("a heading near the end is visible");
+        output.drop_without_applying_deltas();
+        for pressed in [true, false] {
+            run(vec![
+                egui::Event::PointerMoved(pos),
+                primary_button(pos, pressed),
+            ])
+            .drop_without_applying_deltas();
+        }
+        assert_eq!(
+            app.selection(),
+            Selection::caret(text.find("## 标题 795").unwrap())
+        );
+    }
+
+    #[test]
+    fn preselected_text_ime_paste_and_commands_use_one_undo_stack() {
+        let mut app =
+            TextApp::from_bytes(Kind::PlainText, "a.txt", "甲乙\nend".as_bytes()).unwrap();
+        app.select(Selection::new(3, 6));
+        assert_eq!(app.selection(), Selection::new(3, 6));
+        let ctx = egui::Context::default();
+        let run = |app: &mut TextApp, events| {
+            frame(app, &ctx, 900.0, events).drop_without_applying_deltas()
+        };
+        for _ in 0..4 {
+            run(&mut app, vec![]);
+        }
+        assert_eq!(app.selection(), Selection::new(3, 6));
+        run(&mut app, vec![egui::Event::Text("🙂".into())]);
+        assert_eq!(app.text(), "甲🙂\nend");
+        assert_eq!(app.selection(), Selection::caret(7));
+        assert!(app.dirty());
+        run(&mut app, vec![shortcut(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(app.text(), "甲乙\nend");
+        assert!(!app.dirty());
+        run(&mut app, vec![shortcut(Key::Y, Modifiers::COMMAND)]);
+        assert_eq!(app.text(), "甲🙂\nend");
+        run(
+            &mut app,
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: "zhong".into(),
+                active_range_chars: None,
+            })],
+        );
+        run(
+            &mut app,
+            vec![egui::Event::Ime(egui::ImeEvent::Commit("中".into()))],
+        );
+        run(&mut app, vec![egui::Event::Paste("文".into())]);
+        assert_eq!(app.text(), "甲🙂中文\nend");
+        app.command("edit.undo", Value::Null).unwrap();
+        assert_eq!(app.text(), "甲🙂\nend");
+        assert!(app.undo(false));
+        assert!(!app.dirty());
+    }
+
+    #[test]
+    fn go_to_accepts_one_based_positions_including_chinese_punctuation() {
+        for (input, expected) in [
+            ("1", (0, 0)),
+            (" 2 : 3 ", (1, 2)),
+            ("3：4", (2, 3)),
+            ("2，1", (1, 0)),
+            ("1,4", (0, 3)),
+        ] {
+            assert_eq!(parse_position(input, 3), Some(expected));
+        }
+        for invalid in [
+            "",
+            "0",
+            "-1",
+            "4",
+            "1:0",
+            "2:",
+            "3,5:2",
+            "3:1.2",
+            "18446744073709551616",
+        ] {
+            assert_eq!(parse_position(invalid, 3), None);
+        }
+        let mut app =
+            TextApp::from_bytes(Kind::PlainText, "text.txt", "甲\n中🐶文\n\n尾".as_bytes())
+                .unwrap();
+        for (line, column, expected) in [(2, 3, 11), (2, 99, 14), (3, 2, 15), (4, 1, 16)] {
+            app.command("edit.goToLine", json!({"line":line,"column":column}))
+                .unwrap();
+            assert_eq!(app.selection().range(), expected..expected);
+        }
+    }
+
+    #[test]
+    fn go_to_stays_open_after_invalid_input_and_accepts_a_correction() {
+        let mut app =
+            TextApp::from_bytes(Kind::PlainText, "text.txt", "甲\n中🐶文\n".as_bytes()).unwrap();
+        let ctx = egui::Context::default();
+        let render = |app: &mut TextApp, events| {
+            frame(app, &ctx, 900.0, events).drop_without_applying_deltas()
+        };
+        render(&mut app, vec![]);
+        render(&mut app, vec![shortcut(Key::L, Modifiers::COMMAND)]);
+        render(&mut app, vec![egui::Event::Text("9".into())]);
+        render(&mut app, vec![shortcut(Key::Enter, Modifiers::NONE)]);
+        assert!(app.find.open);
+        assert_eq!(app.selection().range(), 0..0);
+        render(
+            &mut app,
+            vec![
+                shortcut(Key::A, Modifiers::COMMAND),
+                egui::Event::Paste("2：3".into()),
+            ],
+        );
+        render(&mut app, vec![shortcut(Key::Enter, Modifiers::NONE)]);
+        assert!(!app.find.open);
+        assert_eq!(app.selection().range(), 11..11);
+        assert!(!app.dirty());
+    }
+
+    #[test]
+    fn reopening_find_selects_the_old_query_and_preserves_the_document() {
+        let source = "猫和狗 🐶 猫";
+        let mut app = TextApp::from_bytes(Kind::PlainText, "text.txt", source.as_bytes()).unwrap();
+        let ctx = egui::Context::default();
+        let render = |app: &mut TextApp, events| {
+            frame(app, &ctx, 900.0, events).drop_without_applying_deltas()
+        };
+        render(&mut app, vec![]);
+        app.select(Selection::new(0, 3));
+        render(&mut app, vec![shortcut(Key::F, Modifiers::COMMAND)]);
+        assert_eq!(app.find.query, "猫");
+        assert_eq!(app.find.current, Some(0));
+        render(&mut app, vec![egui::Event::Paste("🐶".into())]);
+        assert_eq!(app.find.query, "🐶");
+        assert_eq!(&app.text()[app.selection().range()], "🐶");
+        render(&mut app, vec![shortcut(Key::Escape, Modifiers::NONE)]);
+        render(&mut app, vec![]);
+        render(&mut app, vec![shortcut(Key::F, Modifiers::COMMAND)]);
+        render(&mut app, vec![egui::Event::Text("狗".into())]);
+        assert_eq!(app.find.query, "狗");
+        assert_eq!(&app.text()[app.selection().range()], "狗");
+        assert_eq!(app.text(), source);
+        assert!(!app.dirty());
+    }
+
+    #[test]
+    fn replace_shortcuts_do_not_capture_markdown_highlighting() {
+        let mut app = TextApp::from_bytes(Kind::Markdown, "note.md", b"word").unwrap();
+        let ctx = egui::Context::default();
+        let render = |app: &mut TextApp, events| {
+            frame(app, &ctx, 900.0, events).drop_without_applying_deltas()
+        };
+        render(&mut app, vec![]);
+        app.select(Selection::new(0, 4));
+        render(
+            &mut app,
+            vec![shortcut(Key::H, Modifiers::COMMAND | Modifiers::SHIFT)],
+        );
+        assert_eq!(app.text(), "==word==");
+        assert!(!app.find.open);
+        render(&mut app, vec![shortcut(Key::H, Modifiers::COMMAND)]);
+        assert_eq!(app.find.open, !cfg!(target_os = "macos"));
+        assert_eq!(app.find.replace, !cfg!(target_os = "macos"));
+        render(
+            &mut app,
+            vec![shortcut(Key::F, Modifiers::COMMAND | Modifiers::ALT)],
+        );
+        assert!(app.find.open && app.find.replace);
+        assert_eq!(app.text(), "==word==");
+    }
+
+    #[test]
+    fn folder_result_in_the_current_tab_stays_selected_after_pointer_release() {
+        use crate::sidebar::{self, Pane};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        let input = "start\n工单 Needle end\n";
+        std::fs::write(&path, input).unwrap();
+        let mut app = TextApp::open(Kind::PlainText, &path).unwrap();
+        let ctx = egui::Context::default();
+        let draw = |app: &mut TextApp, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(780., 450.))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                app.bind_context(ui.ctx());
+                sidebar::begin_frame(app);
+                // Supply a completed scan locally without changing shared pane
+                // preferences, starting a worker or relying on scheduling.
+                app.sidebar.pane = Some(Pane::Search);
+                app.sidebar.folder = Some(sidebar::scan(dir.path()));
+                app.sidebar.query = "needle".into();
+                app.sidebar.results = Some(sidebar::search(
+                    std::slice::from_ref(&path),
+                    "needle",
+                    false,
+                    None,
+                ));
+                side_panels(app, ui);
+                app.sidebar.pane = None;
+                egui::CentralPanel::no_frame().show(ui, |ui| editor(app, ui, Default::default()));
+            })
+        };
+        draw(&mut app, vec![]).drop_without_applying_deltas();
+        let output = draw(&mut app, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.job.text == "工单 Needle end" && t.pos.x < 280. => {
+                    Some(t.pos + vec2(4., 6.))
+                }
+                _ => None,
+            })
+            .expect("matching line in the search results");
+        output.drop_without_applying_deltas();
+        for pressed in [true, false] {
+            draw(
+                &mut app,
+                vec![egui::Event::PointerMoved(pos), primary_button(pos, pressed)],
+            )
+            .drop_without_applying_deltas();
+        }
+        for _ in 0..2 {
+            draw(&mut app, vec![]).drop_without_applying_deltas();
+            assert_eq!(&app.text()[app.selection().range()], "Needle");
+        }
+        assert_eq!(app.text(), input);
+        assert!(!app.dirty());
+    }
+
+    #[test]
+    fn clicking_replace_in_selection_keeps_document_undo_available() {
+        let source = "猫 top\n猫一\n猫二\n猫 end";
+        let mut app = TextApp::from_bytes(Kind::PlainText, "scope.txt", source.as_bytes()).unwrap();
+        app.zh = false;
+        let ctx = egui::Context::default();
+        let render = |app: &mut TextApp, events| {
+            frame(app, &ctx, 560.0, events).drop_without_applying_deltas()
+        };
+        let click = |app: &mut TextApp, label: &str| {
+            render(app, vec![]);
+            let output = frame(app, &ctx, 560.0, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.job.text == label => {
+                        let pos = t.pos + t.galley.size() * 0.5;
+                        assert!(s.clip_rect.contains(pos), "{label}");
+                        Some(pos)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing button {label}"));
+            output.drop_without_applying_deltas();
+            for pressed in [true, false] {
+                render(
+                    app,
+                    vec![egui::Event::PointerMoved(pos), primary_button(pos, pressed)],
+                );
+            }
+        };
+        render(&mut app, vec![]);
+        app.select(Selection::new(
+            source.find("\n猫 end").unwrap(),
+            "猫 top\n".len(),
+        ));
+        app.command("edit.replace", Value::Null).unwrap();
+        render(&mut app, vec![]);
+        render(&mut app, vec![egui::Event::Paste("猫".into())]);
+        assert_eq!(app.find.matches.len(), 4);
+        click(&mut app, "Selection only");
+        assert_eq!(app.find.matches.len(), 2);
+        app.find.replacement = "海豚🐬".into();
+        click(&mut app, "Replace All in Selection");
+        let after = "猫 top\n海豚🐬一\n海豚🐬二\n猫 end";
+        assert_eq!(app.text(), after);
+        render(&mut app, vec![]);
+        render(&mut app, vec![shortcut(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(app.text(), source);
+        assert!(!app.dirty());
+        assert!(app.find.open && app.find.in_selection);
+        assert_eq!(app.find.matches.len(), 2);
+        render(&mut app, vec![shortcut(Key::Y, Modifiers::COMMAND)]);
+        assert_eq!(app.text(), after);
+        // TextEdit keeps its own history while editing the actual query.
+        render(&mut app, vec![shortcut(Key::F, Modifiers::COMMAND)]);
+        render(&mut app, vec![egui::Event::Paste("other".into())]);
+        render(&mut app, vec![shortcut(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(app.text(), after);
+        click(&mut app, "Close");
+        assert!(!app.find.in_selection);
+        assert!(app.history.bookmark().is_none());
+    }
+
+    #[test]
+    fn replace_current_survives_focus_in_the_search_field() {
+        let mut app = TextApp::from_bytes(Kind::PlainText, "text.txt", b"cat and cat").unwrap();
+        let ctx = egui::Context::default();
+        let render =
+            |app: &mut TextApp| frame(app, &ctx, 900.0, vec![]).drop_without_applying_deltas();
+        render(&mut app);
+        app.command("edit.replace", Value::Null).unwrap();
+        app.find.query = "cat".into();
+        app.find.replacement = "猫".into();
+        app.find_step(true);
+        for _ in 0..3 {
+            render(&mut app);
+        }
+        assert!(!ctx.memory(|mem| mem.has_focus(app.text_id())));
+        assert_eq!(app.selection().range(), 0..3);
+        app.replace_current();
+        render(&mut app);
+        assert_eq!(app.text(), "猫 and cat");
+        assert_eq!(app.selection().range(), 8..11);
+        app.replace_current();
+        assert_eq!(app.text(), "猫 and 猫");
+        assert_eq!(app.find.current, None);
+    }
+
+    #[test]
+    fn large_live_selections_keep_the_preview_and_copy_complete_markdown() {
+        let tasks = "- [x] **完成** [文档](note.md) 🐱\n".repeat(256);
+        let text = format!("# Title\n{tasks}**last**");
+        let mut app = TextApp::from_bytes(Kind::Markdown, "tasks.md", text.as_bytes()).unwrap();
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, 850., vec![]).drop_without_applying_deltas();
+        }
+        let select = |app: &mut TextApp, selection| {
+            app.select(selection);
+            let output = frame(app, &ctx, 850., vec![egui::Event::Copy]);
+            assert_eq!(app.selection(), selection);
+            assert!(output.platform_output.commands.iter().any(|cmd|
+                matches!(cmd, egui::OutputCommand::CopyText(s) if s == &text[selection.range()])
+            ));
+            output.drop_without_applying_deltas();
+            assert_eq!(app.text(), text);
+            assert!(!app.dirty());
+        };
+        for selection in [Selection::new(0, text.len()), Selection::new(text.len(), 0)] {
+            select(&mut app, selection);
+            let reveal = revealed_lines(&app, true);
+            assert_eq!(reveal, [0..7, text.find("**last").unwrap()..text.len()]);
+            let galley = &app.cache.layout.as_ref().unwrap().galley;
+            assert_eq!(galley.text(), text);
+            let marker = text.find("**完成").unwrap();
+            assert!(galley.job.sections.iter().any(|part| {
+                part.byte_range
+                    .contains(&egui::epaint::text::ByteIndex(marker))
+                    && part.format.color == Color32::TRANSPARENT
+            }));
+        }
+        select(&mut app, Selection::new(0, 10));
+        let small = revealed_lines(&app, true);
+        assert_eq!(small.len(), 1);
+        assert_eq!(small[0], 0..edit::line_end(&text, 10));
+        app.view = View::Source;
+        assert!(revealed_lines(&app, true).is_empty());
+    }
+
+    #[test]
+    fn large_selections_keep_code_fences_and_selected_table_sources_visible() {
+        for (block, table) in [
+            ("~~~rust\nlet x = 3;\n~~~\n", false),
+            ("| A | B |\n| --- | --- |\n| a | b |\n", true),
+        ] {
+            let text = format!("{block}{}last", "text\n".repeat(300));
+            let mut app = TextApp::from_bytes(Kind::Markdown, "a.md", text.as_bytes()).unwrap();
+            let ctx = egui::Context::default();
+            frame(&mut app, &ctx, 840., vec![]).drop_without_applying_deltas();
+            app.select(Selection::new(10, text.len()));
+            let reveal = revealed_lines(&app, true);
+            assert_eq!(reveal.len(), if table { 1 } else { 2 });
+            assert_eq!(reveal[0].start, 0);
+            assert!(reveal[0].end >= block.len() - 1);
+            assert_eq!(reveal.last().unwrap().end, text.len());
+        }
+    }
+
+    #[test]
+    fn initial_text_fonts_keep_the_first_layout_for_builtin_and_host_faces() {
+        for host in [false, true] {
+            let mut definitions = egui::FontDefinitions::default();
+            if host {
+                let face = definitions.font_data.values().next().unwrap().clone();
+                for name in [
+                    "weave-ui-semibold",
+                    "weave-ui-cjk-medium",
+                    "weave-ui-cjk",
+                    "weave-ui-cjk-fallback",
+                ] {
+                    definitions.font_data.insert(name.to_owned(), face.clone());
+                }
+                assert!(needs_families(&definitions));
+                assert!(prepare_fonts(&mut definitions));
+                let bold = &definitions.families[&FontFamily::Name(BOLD_FAMILY.into())];
+                assert_eq!(&bold[..2], ["weave-ui-semibold", "weave-ui-cjk-medium"]);
+                let mono = &definitions.families[&FontFamily::Name(MONO_FAMILY.into())];
+                assert!(mono.starts_with(&definitions.families[&FontFamily::Monospace]));
+                assert!(mono.iter().any(|face| face == "weave-ui-cjk-fallback"));
+                let original = definitions.clone();
+                assert!(prepare_fonts(&mut definitions));
+                assert_eq!(definitions, original);
+            }
+            assert!(!needs_families(&definitions));
+            let ctx = egui::Context::default();
+            ctx.set_fonts(definitions);
+            let mut app = TextApp::from_bytes(
+                Kind::Markdown,
+                "tasks.md",
+                "- [ ] **任务** and `x`\n".repeat(100).as_bytes(),
+            )
+            .unwrap();
+            let draw = |app: &mut TextApp| {
+                frame(app, &ctx, 940., vec![]).drop_without_applying_deltas();
+                Arc::clone(&app.cache.layout.as_ref().unwrap().galley)
+            };
+            let first = draw(&mut app);
+            for _ in 0..3 {
+                let next = draw(&mut app);
+                assert!(Arc::ptr_eq(&first, &next), "host={host}");
+            }
+        }
+    }
+
+    #[test]
+    fn layout_tracks_text_view_wrap_zoom_theme_and_font_atlas() {
+        let source = "# Start\n\n| A | B |\n| --- | --- |\n| abc | def |\n\nlast";
+        let mut app = TextApp::from_bytes(Kind::Markdown, "a.md", source.as_bytes()).unwrap();
+        let ctx = egui::Context::default();
+        let draw = |app: &mut TextApp, width| {
+            frame(app, &ctx, width, vec![]).drop_without_applying_deltas();
+            let layout = app.cache.layout.as_ref().unwrap();
+            assert_eq!(layout.galley.job.text, app.text());
+            Arc::clone(&layout.galley)
+        };
+        for _ in 0..4 {
+            draw(&mut app, 900.0);
+        }
+        let first = draw(&mut app, 900.0);
+        assert!(Arc::ptr_eq(&first, &draw(&mut app, 900.0)));
+        assert_eq!(app.cache.layout.as_ref().unwrap().tables.len(), 1);
+        app.apply(edit::Edit {
+            range: 2..7,
+            text: "Hello".into(),
+            selection: Selection::caret(7),
+        });
+        let changed = draw(&mut app, 900.0);
+        assert!(!Arc::ptr_eq(&first, &changed));
+        let narrow = draw(&mut app, 500.0);
+        assert!(narrow.job.wrap.max_width < changed.job.wrap.max_width);
+        app.command("view.zoomIn", Value::Null).unwrap();
+        let large = draw(&mut app, 500.0);
+        assert!(!Arc::ptr_eq(&narrow, &large));
+        let dark = ctx.global_style().visuals.dark_mode;
+        ctx.set_visuals(if dark {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        });
+        let themed = draw(&mut app, 500.0);
+        assert!(!Arc::ptr_eq(&large, &themed));
+        let mut fonts = ctx.fonts(|f| f.definitions().clone());
+        fonts
+            .families
+            .insert(FontFamily::Name("test".into()), vec![]);
+        ctx.set_fonts(fonts);
+        assert!(!Arc::ptr_eq(&themed, &draw(&mut app, 500.0)));
+        app.view = View::Source;
+        draw(&mut app, 500.0);
+        assert!(app.cache.layout.as_ref().unwrap().tables.is_empty());
+        app.view = View::Live;
+        app.select(Selection::caret(source.find("abc").unwrap()));
+        draw(&mut app, 500.0);
+        assert!(app.cache.layout.as_ref().unwrap().tables.is_empty());
+        app.view = View::Reading;
+        draw(&mut app, 500.0);
+        assert_eq!(app.cache.layout.as_ref().unwrap().tables.len(), 1);
+        app.hosted_deactivate(&ctx).unwrap();
+        assert!(app.cache.layout.is_none());
+        assert!(app.cache.parsed.is_none());
+        draw(&mut app, 500.0);
+        assert_eq!(app.cache.layout.as_ref().unwrap().tables.len(), 1);
+    }
+
+    #[test]
+    fn scroll_to_late_search_hit_paints_it_and_its_gutter_number() {
+        let mut app =
+            TextApp::from_bytes(Kind::PlainText, "a.rs", "cat\n".repeat(6_100).as_bytes()).unwrap();
+        let ctx = egui::Context::default();
+        app.find.open = true;
+        app.find.query = "cat".into();
+        app.jump_to_line(6_080);
+        app.find_step(true);
+        assert_eq!(app.find.current, Some(6_080));
+        for _ in 0..30 {
+            frame(&mut app, &ctx, 900.0, vec![]).drop_without_applying_deltas();
+        }
+        let output = frame(&mut app, &ctx, 900.0, vec![]);
+        let color = app
+            .cache
+            .layout
+            .as_ref()
+            .unwrap()
+            .style
+            .palette
+            .current_match_bg;
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.job.text == "6081"))
+        );
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Vec(items) if items.iter().any(|s| matches!(s, Shape::Rect(r) if r.fill == color)))));
+        output.drop_without_applying_deltas();
+    }
+
     #[test]
     fn counts_words_in_mixed_text() {
         assert_eq!(word_count("Hello, world! 你好世界 don't"), 7);
@@ -1907,14 +2725,161 @@ mod tests {
     }
 
     #[test]
-    fn cache_maps_bytes_to_chars() {
-        let mut cache = Cache::default();
-        cache.update("a中\nb文c", Kind::PlainText, &syntax::PLAIN);
-        assert_eq!(cache.char_at(0), 0);
-        assert_eq!(cache.char_at(4), 2);
-        assert_eq!(cache.char_at(5), 3);
-        assert_eq!(cache.char_at(9), 5);
-        assert_eq!(cache.char_at(100), 6);
+    fn confirming_a_line_jump_never_edits_the_document() {
+        let source = "第一行\n第二行\n第三行\n";
+        for kind in [Kind::Markdown, Kind::PlainText] {
+            for together in [false, true] {
+                let mut app = TextApp::from_bytes(kind, "lines.txt", source.as_bytes()).unwrap();
+                let ctx = egui::Context::default();
+                let render = |app: &mut TextApp, events| {
+                    frame(app, &ctx, 900.0, events).drop_without_applying_deltas();
+                };
+                render(&mut app, vec![]);
+                render(&mut app, vec![shortcut(Key::L, Modifiers::COMMAND)]);
+                let mut events = vec![egui::Event::Paste("2".into())];
+                if !together {
+                    render(&mut app, std::mem::take(&mut events));
+                }
+                events.push(shortcut(Key::Enter, Modifiers::NONE));
+                render(&mut app, events);
+                assert!(!app.find.open);
+                assert_eq!(app.text(), source);
+                let at = "第一行\n".len();
+                assert_eq!(app.selection().range(), at..at);
+                assert!(!app.dirty());
+                assert_eq!(app.undo_redo_available(), (false, false));
+            }
+        }
+    }
+
+    #[test]
+    fn text_typed_after_enter_belongs_to_the_document() {
+        let mut app = TextApp::from_bytes(Kind::PlainText, "a.txt", b"one\ntwo").unwrap();
+        let ctx = egui::Context::default();
+        for events in [
+            vec![],
+            vec![shortcut(Key::L, Modifiers::COMMAND)],
+            vec![
+                egui::Event::Text("2".into()),
+                shortcut(Key::Enter, Modifiers::NONE),
+                egui::Event::Text("new ".into()),
+            ],
+        ] {
+            frame(&mut app, &ctx, 900.0, events).drop_without_applying_deltas();
+        }
+        assert_eq!(app.text(), "one\nnew two");
+        assert!(app.undo(false));
+        assert_eq!(app.text(), "one\ntwo");
+        assert!(!app.dirty());
+    }
+
+    #[test]
+    fn find_and_line_navigation_have_a_localized_close_button() {
+        for (zh, command, label) in [
+            (true, "edit.find", "关闭"),
+            (false, "edit.goToLine", "Close"),
+        ] {
+            let mut app = TextApp::new(Kind::PlainText);
+            let ctx = egui::Context::default();
+            app.zh = zh;
+            app.command(command, json!({})).unwrap();
+            frame(&mut app, &ctx, 900.0, vec![]).drop_without_applying_deltas();
+            let output = frame(&mut app, &ctx, 900.0, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.job.text == label => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .expect("close button uses the interface language");
+            output.drop_without_applying_deltas();
+            for pressed in [true, false] {
+                frame(
+                    &mut app,
+                    &ctx,
+                    900.0,
+                    vec![egui::Event::PointerMoved(pos), primary_button(pos, pressed)],
+                )
+                .drop_without_applying_deltas();
+            }
+            assert!(!app.find.open);
+            assert!(!app.dirty());
+        }
+    }
+
+    #[test]
+    fn task_click_survives_a_frame_between_press_and_release() {
+        let text = "# Project\n\n- [x] first\n- [ ] second\n";
+        let mut app = TextApp::from_bytes(Kind::Markdown, "tasks.md", text.as_bytes()).unwrap();
+        let ctx = egui::Context::default();
+        let marker = text.find("[ ]").unwrap();
+        let id = app.id.with(("task", marker));
+        let draw = |app: &mut TextApp, events| {
+            frame(app, &ctx, 900.0, events).drop_without_applying_deltas();
+        };
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        let pos = ctx.read_response(id).expect("visible task").rect.center();
+        let away = pos + vec2(50.0, 0.0);
+        for release in [away, pos] {
+            draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            draw(&mut app, vec![primary_button(pos, true)]);
+            draw(&mut app, vec![]);
+            assert_eq!(app.text(), text, "a press alone must not toggle a task");
+            draw(&mut app, vec![egui::Event::PointerMoved(release)]);
+            draw(&mut app, vec![primary_button(release, false)]);
+            draw(&mut app, vec![]);
+            if release == away {
+                assert_eq!(app.text(), text, "dragging away cancels the click");
+            }
+        }
+        assert_eq!(app.text(), text.replace("[ ]", "[x]"));
+        draw(&mut app, vec![shortcut(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(app.text(), text);
+        assert!(!app.dirty());
+    }
+
+    #[test]
+    fn task_click_keeps_the_scrolled_list_in_view() {
+        let text: String = (0..250).map(|n| format!("- [ ] item {n}\n")).collect();
+        let mut app = TextApp::from_bytes(Kind::Markdown, "tasks.md", text.as_bytes()).unwrap();
+        let ctx = egui::Context::default();
+        let draw = |app: &mut TextApp, events| {
+            frame(app, &ctx, 900.0, events).drop_without_applying_deltas();
+        };
+        let marker = text.find("[ ] item 245").unwrap();
+        let id = app.id.with(("task", marker));
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        assert!(ctx.read_response(id).is_none());
+        draw(&mut app, scroll_to_bottom(pos2(440.0, 300.0)));
+        for _ in 0..30 {
+            draw(&mut app, vec![]);
+        }
+        let pos = ctx
+            .read_response(id)
+            .expect("late task is visible")
+            .rect
+            .center();
+        for pressed in [true, false] {
+            draw(
+                &mut app,
+                vec![egui::Event::PointerMoved(pos), primary_button(pos, pressed)],
+            );
+        }
+        for _ in 0..15 {
+            draw(&mut app, vec![]);
+        }
+        assert_eq!(app.text(), text.replace("[ ] item 245", "[x] item 245"));
+        assert!(
+            ctx.read_response(id)
+                .expect("task stayed visible")
+                .rect
+                .contains(pos)
+        );
     }
 
     #[test]

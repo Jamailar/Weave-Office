@@ -2,41 +2,77 @@
 // must not open a console window next to it. Debug builds keep the console for logs.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 use weave_office::app::WeaveApp;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Launch {
+    Help,
+    Version,
+    Smoke,
+    Files(Vec<PathBuf>),
+}
+
+/// The first standalone `--` ends option parsing. Keep native path bytes
+/// intact, including a second `--` or a document named `--version`.
+fn gui_launch(args: Vec<OsString>) -> Result<Launch, &'static str> {
+    let mut args = args.into_iter();
+    let mut files = Vec::new();
+    let mut smoke = false;
+    let mut version = false;
+    while let Some(argument) = args.next() {
+        if argument == "--" {
+            files.extend(args.map(PathBuf::from));
+            break;
+        }
+        if argument == "--help" || argument == "-h" {
+            return Ok(Launch::Help);
+        }
+        if argument == "--version" {
+            version = true;
+        } else if argument == "--smoke-startup" {
+            smoke = true;
+        } else {
+            files.push(PathBuf::from(argument));
+        }
+    }
+    if version {
+        Ok(Launch::Version)
+    } else if !smoke {
+        Ok(Launch::Files(files))
+    } else if files.is_empty() {
+        Ok(Launch::Smoke)
+    } else {
+        Err("--smoke-startup cannot be combined with document paths")
+    }
+}
 
 fn main() -> eframe::Result {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     // `weave-office <verb> …` (create, view, run, batch …) is the command line: no window.
-    let console_output = weave_cli::is_cli(&args)
-        || args.iter().any(|s| s == "--help" || s == "-h" || s == "--version");
-    if console_output {
-        attach_parent_console();
-    }
     if weave_cli::is_cli(&args) {
+        attach_parent_console();
         std::process::exit(weave_cli::main(&args));
     }
-    if args.iter().any(|s| s == "--help" || s == "-h") {
-        println!(
-            "Weave Office\nUsage: weave-office [FILE...]\nOpen documents, spreadsheets, presentations and PDFs in one workspace.\n\nCommand line (no window): weave-office help"
-        );
-        return Ok(());
-    }
-    if args.iter().any(|s| s == "--version") {
-        println!("Weave Office {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
-    let startup_smoke = args.iter().any(|argument| argument == "--smoke-startup");
-    let files: Vec<_> = args
-        .into_iter()
-        .filter(|argument| argument != "--smoke-startup")
-        .map(PathBuf::from)
-        .collect();
-    if startup_smoke && !files.is_empty() {
-        attach_parent_console();
-        eprintln!("--smoke-startup cannot be combined with document paths");
-        std::process::exit(2);
-    }
+    let (files, startup_smoke) = match gui_launch(args) {
+        Ok(Launch::Help) => {
+            report(weave_cli::Outcome {
+                stdout: "Weave Office\nUsage: weave-office [--] [FILE...]\nOpen documents, spreadsheets, presentations and PDFs in one workspace.\nUse -- before a list of literal file names.\n\nCommand line (no window): weave-office help\n".into(),
+                ..Default::default()
+            })
+        }
+        Ok(Launch::Version) => report(weave_cli::Outcome {
+            stdout: format!("Weave Office {}\n", env!("CARGO_PKG_VERSION")),
+            ..Default::default()
+        }),
+        Ok(Launch::Files(files)) => (files, false),
+        Ok(Launch::Smoke) => (Vec::new(), true),
+        Err(error) => report(weave_cli::Outcome {
+            code: 2,
+            stderr: format!("{error}\n"),
+            ..Default::default()
+        }),
+    };
     #[cfg(target_os = "macos")]
     let (_registration, inbox) = fmv_macos_events::Registration::install();
     let viewport = eframe::egui::ViewportBuilder::default()
@@ -57,7 +93,9 @@ fn main() -> eframe::Result {
     let viewport = viewport.with_decorations(false);
     // Title bar, taskbar and Alt-Tab icon on Windows and Linux; the macOS bundle has its .icns.
     #[cfg(not(target_os = "macos"))]
-    let viewport = match eframe::icon_data::from_png_bytes(include_bytes!("../assets/app-icon/weave-office-256.png")) {
+    let viewport = match eframe::icon_data::from_png_bytes(include_bytes!(
+        "../assets/app-icon/weave-office-256.png"
+    )) {
         Ok(icon) => viewport.with_icon(icon),
         Err(_) => viewport,
     };
@@ -98,6 +136,11 @@ fn main() -> eframe::Result {
     )
 }
 
+fn report(outcome: weave_cli::Outcome) -> ! {
+    attach_parent_console();
+    std::process::exit(outcome.emit());
+}
+
 /// A Windows GUI program starts without standard output. When it was started from a console with
 /// nothing redirected (`weave-office help` typed into a terminal), write the command line's
 /// output to that console. Redirected or piped output (scripts, AI agents) is inherited as is and
@@ -122,5 +165,51 @@ fn attach_parent_console() {
                 AttachConsole(ATTACH_PARENT_PROCESS);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_paths_do_not_show_help_or_disable_recovery() {
+        for prefix in [vec![], vec!["first.md"]] {
+            let args = prefix
+                .iter()
+                .copied()
+                .chain([
+                    "--",
+                    "help",
+                    "--help",
+                    "-h",
+                    "--version",
+                    "--smoke-startup",
+                    "--",
+                    "订单.csv",
+                ])
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            assert!(!weave_cli::is_cli(&args));
+            let expected = args
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != prefix.len())
+                .map(|(_, arg)| PathBuf::from(arg))
+                .collect();
+            assert_eq!(gui_launch(args), Ok(Launch::Files(expected)));
+        }
+    }
+
+    #[test]
+    fn explicit_launch_options_still_work() {
+        assert_eq!(gui_launch(vec![]), Ok(Launch::Files(vec![])));
+        assert_eq!(gui_launch(vec!["--version".into()]), Ok(Launch::Version));
+        assert_eq!(gui_launch(vec!["-h".into()]), Ok(Launch::Help));
+        assert_eq!(
+            gui_launch(vec!["--smoke-startup".into()]),
+            Ok(Launch::Smoke)
+        );
+        assert!(gui_launch(vec!["--smoke-startup".into(), "--".into(), "draft".into()]).is_err());
     }
 }

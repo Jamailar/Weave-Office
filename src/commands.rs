@@ -41,6 +41,9 @@ pub enum HostRequest {
     Open {
         path: Option<PathBuf>,
     },
+    ReopenClosed,
+    ShowRecent,
+    SaveAll,
     Save {
         path: Option<PathBuf>,
         save_as: bool,
@@ -122,6 +125,11 @@ fn classify_known(id: &str, params: &Value) -> Option<HostRequest> {
             let path = optional_path(params)??;
             R::Open { path: Some(path) }
         }
+        "file.reopen_closed" if params.is_null() || params.as_object()?.is_empty() => {
+            R::ReopenClosed
+        }
+        "file.show_recent" if params.is_null() || params.as_object()?.is_empty() => R::ShowRecent,
+        "file.save_all" if params.is_null() || params.as_object()?.is_empty() => R::SaveAll,
         "file.save" | "file.saveAs" | "file.save_as" | "app.saveAsDialog" => {
             if ["password", "format", "data"]
                 .iter()
@@ -465,6 +473,25 @@ mod tests {
             classify("file.closeDocument", &json!({"id":7})),
             HostRequest::Unsupported { .. }
         ));
+    }
+
+    #[test]
+    fn save_all_only_accepts_a_parameterless_request() {
+        assert_eq!(
+            classify("file.save_all", &Value::Null),
+            HostRequest::SaveAll
+        );
+        assert_eq!(classify("file.save_all", &json!({})), HostRequest::SaveAll);
+        for p in [
+            json!({"path":"other.txt"}),
+            json!({"overwrite":true}),
+            json!({"tab":7}),
+        ] {
+            assert!(matches!(
+                classify("file.save_all", &p),
+                HostRequest::Unsupported { .. }
+            ));
+        }
     }
 
     #[test]

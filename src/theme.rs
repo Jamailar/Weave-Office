@@ -7,6 +7,16 @@ use egui::{Color32, CornerRadius, Frame, Pos2, Rect, Sense, Stroke, Vec2};
 
 const ACCENT: Color32 = Color32::from_rgb(35, 103, 184);
 const ACCENT_LIGHT: Color32 = Color32::from_rgb(112, 165, 224);
+// A light blue works for links on charcoal but washes out white labels.
+const DARK_SELECTION: Color32 = Color32::from_rgb(50, 117, 196);
+
+pub(crate) fn scale_rail(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(151, 156, 165)
+    } else {
+        Color32::from_rgb(107, 113, 122)
+    }
+}
 pub const TITLE_BAR_HEIGHT: f32 = 38.0;
 pub const NATIVE_CONTROLS_WIDTH: f32 = 84.0;
 /// The ribbon tab row the host draws above every editor's commands.
@@ -22,7 +32,7 @@ pub fn style(ctx: &egui::Context) -> egui::Style {
             Color32::from_rgb(31, 32, 35),
             Color32::from_rgb(68, 69, 73),
             Color32::from_rgb(233, 234, 236),
-            Color32::from_rgb(163, 165, 170),
+            Color32::from_rgb(189, 194, 202),
             Color32::from_rgb(57, 59, 63),
             Color32::from_rgb(69, 72, 78),
         )
@@ -33,7 +43,7 @@ pub fn style(ctx: &egui::Context) -> egui::Style {
             Color32::from_rgb(255, 255, 255),
             Color32::from_rgb(214, 215, 217),
             Color32::from_rgb(37, 38, 40),
-            Color32::from_rgb(117, 119, 123),
+            Color32::from_rgb(89, 94, 101),
             Color32::from_rgb(231, 232, 234),
             Color32::from_rgb(218, 221, 225),
         )
@@ -75,7 +85,7 @@ pub fn style(ctx: &egui::Context) -> egui::Style {
     visuals.text_edit_bg_color = Some(field);
     visuals.code_bg_color = panel;
     visuals.hyperlink_color = accent;
-    visuals.selection.bg_fill = accent;
+    visuals.selection.bg_fill = if dark { DARK_SELECTION } else { ACCENT };
     visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
     visuals.button_frame = true;
     visuals.text_options.subpixel_binning = false;
@@ -296,4 +306,50 @@ pub fn window_bar<R>(
         }
     }
     (result, close, rect)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        fn luminance(c: Color32) -> f64 {
+            let component = |channel: u8| {
+                let s = f64::from(channel) / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * component(c.r()) + 0.7152 * component(c.g()) + 0.0722 * component(c.b())
+        }
+        let a = luminance(a);
+        let b = luminance(b);
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_and_controls_keep_contrast_in_both_themes() {
+        let ctx = egui::Context::default();
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            ctx.set_theme(theme);
+            let v = style(&ctx).visuals;
+            assert_eq!(v.dark_mode, theme == egui::Theme::Dark);
+            assert!(contrast(v.selection.stroke.color, v.selection.bg_fill) >= 4.5);
+            for background in [v.panel_fill, v.window_fill] {
+                assert!(contrast(v.hyperlink_color, background) >= 4.5);
+                assert!(contrast(scale_rail(v.dark_mode), background) >= 3.0);
+            }
+            for background in [
+                v.panel_fill,
+                v.window_fill,
+                v.widgets.hovered.bg_fill,
+                v.widgets.active.bg_fill,
+            ] {
+                assert!(contrast(v.text_color(), background) >= 4.5);
+                assert!(contrast(v.weak_text_color(), background) >= 4.5);
+            }
+        }
+    }
 }

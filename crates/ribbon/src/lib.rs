@@ -130,7 +130,9 @@ pub fn strip(ui: &mut Ui, tabs: &Tabs) -> Response {
     let visuals = ui.visuals().clone();
     let text = visuals.text_color();
     let dim = visuals.weak_text_color();
-    let accent = visuals.selection.bg_fill;
+    // Contextual tab captions and the active underline are drawn on the
+    // ribbon surface. Use the foreground accent, especially in dark mode.
+    let accent = visuals.hyperlink_color;
     let hover = visuals.widgets.hovered.weak_bg_fill;
     let regular = FontId::new(LABEL_SIZE, FontFamily::Proportional);
     let strong = FontId::new(LABEL_SIZE, medium(ui));

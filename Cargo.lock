@@ -4896,6 +4896,7 @@ dependencies = [
  "pdfcraft-cos",
  "pdfcraft-model",
  "thiserror 2.0.21",
+ "winsafe",
 ]
 
 [[package]]
@@ -8033,12 +8034,19 @@ version = "0.1.0"
 dependencies = [
  "deckcraft-engine",
  "gridcraft-engine",
+ "gridcraft-xlsx",
  "pdfcraft-automation",
+ "pdfcraft-engine",
+ "pdfcraft-render",
+ "serde",
  "serde_json",
  "tempfile",
+ "weave-text-format",
+ "weave-workspace",
  "wordcraft-doc",
  "wordcraft-engine",
  "wordcraft-render",
+ "zip",
 ]
 
 [[package]]
@@ -8047,7 +8055,7 @@ version = "0.1.0"
 
 [[package]]
 name = "weave-office"
-version = "0.1.2"
+version = "0.1.11"
 dependencies = [
  "arboard",
  "craft-quit",
@@ -8086,6 +8094,7 @@ dependencies = [
  "wordcraft-fonts",
  "wordcraft-metafile",
  "wordcraft-ui-egui",
+ "zbus",
 ]
 
 [[package]]
@@ -8109,6 +8118,7 @@ dependencies = [
  "egui",
  "image",
  "serde_json",
+ "tempfile",
  "weave-ribbon",
  "weave-text-editor",
 ]
@@ -8118,24 +8128,44 @@ name = "weave-system-fonts"
 version = "0.1.0"
 dependencies = [
  "skrifa 0.44.0",
+ "tempfile",
 ]
 
 [[package]]
 name = "weave-text-editor"
 version = "0.1.0"
 dependencies = [
- "chardetng",
  "chrono",
  "egui",
  "encoding_rs",
+ "memchr",
  "serde_json",
  "tempfile",
+ "unicode-bidi",
  "weave-ribbon",
+ "weave-text-format",
+]
+
+[[package]]
+name = "weave-text-format"
+version = "0.1.0"
+dependencies = [
+ "chardetng",
+ "encoding_rs",
+ "memchr",
 ]
 
 [[package]]
 name = "weave-workspace"
 version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix 1.1.6",
+ "sha2 0.11.1",
+ "tempfile",
+ "winapi-util",
+ "winsafe",
+]
 
 [[package]]
 name = "web-sys"
@@ -9426,23 +9456,3 @@ dependencies = [
  "syn 3.0.9",
  "winnow",
 ]
-
-[[patch.unused]]
-name = "egui_demo_lib"
-version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=6d518fc799681571963842f95b55a6b68431b15a#6d518fc799681571963842f95b55a6b68431b15a"
-
-[[patch.unused]]
-name = "egui_inspection"
-version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=6d518fc799681571963842f95b55a6b68431b15a#6d518fc799681571963842f95b55a6b68431b15a"
-
-[[patch.unused]]
-name = "egui_kittest"
-version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=6d518fc799681571963842f95b55a6b68431b15a#6d518fc799681571963842f95b55a6b68431b15a"
-
-[[patch.unused]]
-name = "egui_system_font_provider"
-version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=6d518fc799681571963842f95b55a6b68431b15a#6d518fc799681571963842f95b55a6b68431b15a"

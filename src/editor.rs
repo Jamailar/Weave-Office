@@ -2,9 +2,13 @@ use crate::language::{self, UiLanguage};
 use eframe::egui;
 use serde_json::{Value, json};
 use std::{cell::Cell, path::Path, rc::Rc};
-use weave_workspace::DocumentKind;
+use weave_workspace::{DiskVersion, DocumentKind};
 
 pub use crate::clipboard::Clipboard;
+
+/// One synchronous publication, between serialization and the editor's
+/// update of its path, save point and undo bookkeeping.
+pub(crate) type SaveWriter = Box<dyn FnOnce(&Path, &[u8]) -> Result<(), String> + Send + Sync>;
 
 pub enum Editor {
     Word(Box<wordcraft_ui_egui::WordApp>),
@@ -26,6 +30,88 @@ fn text_kind(kind: DocumentKind) -> weave_text_editor::Kind {
 }
 
 impl Editor {
+    /// Read and hash source bytes through one checked handle. The disk
+    /// baseline describes bytes before decoding and newline normalization.
+    pub(crate) fn open_versioned(
+        kind: DocumentKind,
+        path: &Path,
+        clipboard: &Clipboard,
+    ) -> Result<(Self, DiskVersion), String> {
+        let read = || {
+            use weave_text_editor::file::MAX_BYTES;
+            DiskVersion::read_bounded(path, MAX_BYTES).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::FileTooLarge {
+                    format!(
+                        "{}: {}",
+                        path.display(),
+                        language::tr("文本文件超过 64 MB 的打开限制。")
+                    )
+                } else {
+                    format!("{}: {err}", path.display())
+                }
+            })
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let (editor, version) = match kind {
+            DocumentKind::Markdown | DocumentKind::PlainText => {
+                let (version, bytes) = read()?;
+                let mut app =
+                    weave_text_editor::TextApp::from_bytes(text_kind(kind), &name, &bytes)?;
+                app.set_path(Some(path.to_path_buf()));
+                (Self::text_app(app), version)
+            }
+            DocumentKind::RichText => {
+                let (version, bytes) = read()?;
+                let mut app = weave_rich_editor::RichApp::from_bytes(&name, &bytes)?;
+                app.set_path(Some(path.to_path_buf()));
+                (Self::rich_app(app, clipboard), version)
+            }
+            _ => {
+                let disk =
+                    DiskVersion::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                return Ok((Self::create(kind, Some(path), clipboard)?, disk));
+            }
+        };
+        Ok((editor, version))
+    }
+
+    fn text_app(mut app: weave_text_editor::TextApp) -> Self {
+        app.set_language_code(language::current().code());
+        Self::TextFile(Box::new(app))
+    }
+
+    pub(crate) fn merge_source(&self) -> Option<(&str, &str, weave_text_editor::Format)> {
+        match self {
+            Self::TextFile(app) => Some((app.saved_text(), app.text(), app.format())),
+            Self::Rich(app) => Some((app.saved_text(), app.text(), app.source_format())),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn merged_copy(
+        &self,
+        plan: &weave_text_editor::file::merge::Plan,
+        clipboard: &Clipboard,
+    ) -> Option<Self> {
+        match self {
+            Self::TextFile(app) => Some(Self::text_app(app.merged_copy(plan)?)),
+            Self::Rich(app) => Some(Self::rich_app(app.merged_copy(plan)?, clipboard)),
+            _ => None,
+        }
+    }
+
+    fn rich_app(mut app: weave_rich_editor::RichApp, clipboard: &Clipboard) -> Self {
+        app.set_language_code(language::current().code());
+        let (read_html, read_text, write) =
+            (clipboard.clone(), clipboard.clone(), clipboard.clone());
+        app.set_clipboard(weave_rich_editor::ClipboardHooks {
+            read_html: Box::new(move || read_html.html()),
+            read_text: Box::new(move || read_text.text()),
+            write: Box::new(move |html, text| write.write_rich(html, text, "")),
+        });
+        Self::Rich(Box::new(app))
+    }
+
     pub fn generated_pdf(
         name: &str,
         bytes: Vec<u8>,
@@ -198,27 +284,18 @@ impl Editor {
                 Self::Pdf(Box::new(app))
             }
             DocumentKind::Markdown | DocumentKind::PlainText => {
-                let mut app = match path {
+                let app = match path {
                     Some(path) => weave_text_editor::TextApp::open(text_kind(kind), path)?,
                     None => weave_text_editor::TextApp::new(text_kind(kind)),
                 };
-                app.set_language_code(language::current().code());
-                Self::TextFile(Box::new(app))
+                Self::text_app(app)
             }
             DocumentKind::RichText => {
-                let mut app = match path {
+                let app = match path {
                     Some(path) => weave_rich_editor::RichApp::open(path)?,
                     None => weave_rich_editor::RichApp::new(),
                 };
-                app.set_language_code(language::current().code());
-                let (read_html, read_text, write) =
-                    (clipboard.clone(), clipboard.clone(), clipboard.clone());
-                app.set_clipboard(weave_rich_editor::ClipboardHooks {
-                    read_html: Box::new(move || read_html.html()),
-                    read_text: Box::new(move || read_text.text()),
-                    write: Box::new(move |html, text| write.write_rich(html, text, "")),
-                });
-                Self::Rich(Box::new(app))
+                Self::rich_app(app, clipboard)
             }
         })
     }
@@ -433,15 +510,8 @@ impl Editor {
                     .map_err(|error| error.to_string())?;
                 Box::new(move || Ok(std::sync::Arc::unwrap_or_clone(bytes)))
             }
-            // The copy keeps the file's own encoding and line endings.
-            Self::TextFile(app) => {
-                let bytes = app.bytes()?;
-                Box::new(move || Ok(bytes))
-            }
-            Self::Rich(app) => {
-                let bytes = app.bytes()?;
-                Box::new(move || Ok(bytes))
-            }
+            Self::TextFile(app) => app.recovery_snapshot(),
+            Self::Rich(app) => app.recovery_snapshot(),
         })
     }
     /// Reopen a recovery copy as an unsaved document that belongs to `origin` (its file before
@@ -460,7 +530,17 @@ impl Editor {
                 .unwrap_or_else(|| "PDF".into());
             return Self::generated_pdf(&name, bytes, None);
         }
-        let mut editor = Self::create(kind, Some(copy), clipboard)?;
+        let limit = crate::recovery::MAX_COPY;
+        let mut editor = match kind {
+            DocumentKind::PlainText | DocumentKind::Markdown => Self::text_app(
+                weave_text_editor::TextApp::open_recovery(text_kind(kind), copy, limit)?,
+            ),
+            DocumentKind::RichText => Self::rich_app(
+                weave_rich_editor::RichApp::open_recovery(copy, limit)?,
+                clipboard,
+            ),
+            _ => Self::create(kind, Some(copy), clipboard)?,
+        };
         let origin_text = origin.and_then(Path::to_str).map(str::to_owned);
         match &mut editor {
             Self::Word(app) => app.session.path = origin.map(Path::to_path_buf),
@@ -496,6 +576,20 @@ impl Editor {
             Self::Rich(a) => a.hosted_save(path),
         }
     }
+
+    pub(crate) fn save_with(&mut self, path: &Path, write: SaveWriter) -> Result<(), String> {
+        match self {
+            Self::Word(a) => a.hosted_save_with(path, Some(write)),
+            Self::Sheet(a) => a.hosted_save_with(path, Some(write)),
+            Self::Slides(a) => a.hosted_save_with(path, Some(write)),
+            Self::Pdf(a) => {
+                a.hosted_save_with(path, |target, bytes| write(Path::new(target), bytes))
+            }
+            Self::TextFile(a) => a.save_with(path, write),
+            Self::Rich(a) => a.save_with(path, write),
+        }
+    }
+
     pub fn command(&mut self, id: &str, params: Value) -> Result<Value, String> {
         match self {
             Self::Word(a) => a.hosted_command(id, params),

@@ -1,0 +1,322 @@
+name: Build installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      attach_to_draft:
+        description: Attach verified packages to an existing draft for this exact commit
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.os }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows, arch: x64, runner: windows-2025, target: x86_64-pc-windows-msvc}
+          - {os: windows, arch: arm64, runner: windows-2025, target: aarch64-pc-windows-msvc}
+          - {os: windows, arch: x86, runner: windows-2025, target: i686-pc-windows-msvc}
+          - {os: macos, arch: arm64, runner: macos-15, target: aarch64-apple-darwin}
+          - {os: macos, arch: x64, runner: macos-15-intel, target: x86_64-apple-darwin}
+          - {os: linux, arch: x64, runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu}
+          - {os: linux, arch: arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu}
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_BUILD_JOBS: "3"
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Preserve source bytes on Windows
+        if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          channel=$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml","rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$channel" --profile minimal --target "$TARGET" --no-self-update
+          rustc --version
+      - name: Set up NSIS and NASM
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nsis nasm -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "Unable to prepare Windows tools" }
+          "${env:ProgramFiles(x86)}\NSIS" >> $env:GITHUB_PATH
+          "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
+      - name: Mount a disposable build volume
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          volume="$RUNNER_TEMP/WeaveBuild"
+          hdiutil create -size 12g -type SPARSE -fs APFS -volname WeaveBuild "$RUNNER_TEMP/build.sparseimage"
+          hdiutil attach -nobrowse -mountpoint "$volume" "$RUNNER_TEMP/build.sparseimage"
+          echo "WEAVE_DEV_VOLUME=$volume" >> "$GITHUB_ENV"
+      - name: Install Linux build and display dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-x11-0 libgl1-mesa-dri libgl1 libwayland-dev libx11-dev libxrandr-dev libudev-dev xvfb xauth unzip
+      - name: Verify inputs and build
+        shell: bash
+        run: |
+          work="$RUNNER_TEMP/weave"
+          if [[ "$RUNNER_OS" == macOS ]]; then work="$WEAVE_DEV_VOLUME/DevCache/WeaveOffice"; fi
+          python scripts/build-release.py --arch "$ARCH" --work "$work" --output "$RUNNER_TEMP/packages"
+      - name: Check Windows resources
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $file = Get-Item "$env:RUNNER_TEMP\weave\target\$env:TARGET\release\weave-office.exe"
+          $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])"
+          if ($file.VersionInfo.ProductVersion -ne $version -or $file.VersionInfo.ProductName -ne 'Weave Office') {
+            throw "Unexpected Windows product metadata"
+          }
+          Add-Type -AssemblyName System.Drawing
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($file.FullName)
+          if (!$icon) { throw "Missing application icon" }
+          $icon.Dispose()
+      - name: Check the app from the read-only macOS disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          volume="$RUNNER_TEMP/WeaveTest"
+          hdiutil attach -readonly -nobrowse -mountpoint "$volume" packages/*.dmg
+          trap 'hdiutil detach "$volume"' EXIT
+          app="$volume/Weave Office.app"
+          codesign --verify --deep --strict "$app"
+          "$app/Contents/MacOS/weave-office" --version
+          python "$GITHUB_WORKSPACE/scripts/smoke-release.py" "$app/Contents/MacOS/weave-office"
+          python "$GITHUB_WORKSPACE/scripts/smoke-window.py" "$app/Contents/MacOS/weave-office"
+          "$app/Contents/MacOS/weave-office" create example.docx
+          unzip -tq example.docx
+      - name: Check the extracted Linux package
+        if: runner.os == 'Linux'
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          cd "$RUNNER_TEMP"
+          tar -xzf packages/*.tar.gz
+          WeaveOffice-*/weave-office --version
+          python "$GITHUB_WORKSPACE/scripts/smoke-release.py" WeaveOffice-*/weave-office
+          WeaveOffice-*/weave-office create example.docx
+          unzip -tq example.docx
+          xvfb-run -a python "$GITHUB_WORKSPACE/scripts/smoke-window.py" WeaveOffice-*/weave-office
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: package-${{ matrix.os }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/packages/WeaveOffice-*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  test_windows:
+    name: Install Windows ${{ matrix.arch }}
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x64, runner: windows-2025}
+          - {arch: x86, runner: windows-2025}
+          - {arch: arm64, runner: windows-11-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          # Keep the file and window checks together, including their helpers.
+          sparse-checkout: scripts
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: package-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/packages
+      - name: Install, verify file output, reinstall and uninstall
+        shell: pwsh
+        run: |
+          $installer = Get-Item "$env:RUNNER_TEMP\packages\*.exe"
+          $dir = "$env:LOCALAPPDATA\Programs\Weave Office"
+          if (Test-Path $dir) { throw "A previous installation exists" }
+          $process = Start-Process $installer.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Installation failed" }
+          $app = Join-Path $dir 'weave-office.exe'
+          $doc = Join-Path $env:RUNNER_TEMP 'example.docx'
+          function Invoke-WeaveCli([string[]]$Arguments, [int]$ExpectedExit = 0) {
+            $result = Start-Process $app -ArgumentList $Arguments -WorkingDirectory $env:RUNNER_TEMP -Wait -PassThru
+            if ($result.ExitCode -ne $ExpectedExit) {
+              throw "weave-office $Arguments returned $($result.ExitCode), expected $ExpectedExit"
+            }
+          }
+          if (!(Test-Path "$dir\licenses\WEAVE-OFFICE-LICENSE.txt")) { throw "Missing licenses" }
+          python scripts/smoke-release.py "$app"
+          if ($LASTEXITCODE -ne 0) { throw "Installed application checks failed" }
+          Invoke-WeaveCli -Arguments @('create', ('"' + $doc + '"'))
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($doc)
+          try {
+            if (!$zip.GetEntry('word/document.xml') -or !$zip.GetEntry('[Content_Types].xml')) {
+              throw "Incomplete DOCX"
+            }
+          } finally {
+            $zip.Dispose()
+          }
+          Invoke-WeaveCli -Arguments @('create', '示例.xlsx')
+          Invoke-WeaveCli -Arguments @('run', '示例.xlsx', 'cell.set', 'cell=A1', 'input=42')
+          Invoke-WeaveCli -Arguments @('export', '示例.xlsx', 'result.csv')
+          $csv = Join-Path $env:RUNNER_TEMP 'result.csv'
+          if ([System.IO.File]::ReadAllText($csv).Trim() -ne '42') { throw "Incorrect cell value" }
+          $csvHash = (Get-FileHash $csv).Hash
+          Invoke-WeaveCli -Arguments @('create', 'note.pdf')
+          Invoke-WeaveCli -Arguments @('export', 'note.pdf', 'result.csv') -ExpectedExit 1
+          if ((Get-FileHash $csv).Hash -ne $csvHash) { throw "Failed export changed the CSV" }
+          $hash = (Get-FileHash $doc).Hash
+          $notices = @(Get-ChildItem -LiteralPath "$dir\licenses" -File -Recurse)
+          $appHash = (Get-FileHash -LiteralPath $app).Hash
+          if ("${{ matrix.arch }}" -eq 'x64') {
+            $archive = Get-Item "$env:RUNNER_TEMP\packages\*-windows-x64.zip"
+            $unpacked = Join-Path $env:RUNNER_TEMP 'Unpacked Weave Office'
+            Expand-Archive -LiteralPath $archive.FullName -DestinationPath $unpacked
+            $folder = Join-Path $unpacked $archive.BaseName
+            $standalone = Join-Path $folder 'weave-office.exe'
+            $contents = @(Get-ChildItem -LiteralPath $folder -File -Recurse)
+            if ($contents.Count -ne ($notices.Count + 1) -or
+                (Get-FileHash -LiteralPath $standalone).Hash -ne $appHash) {
+              throw "Unexpected Windows x64 ZIP contents"
+            }
+            foreach ($notice in $notices) {
+              $zipCopy = Join-Path $folder ([IO.Path]::GetRelativePath($dir, $notice.FullName))
+              if ((Get-FileHash -LiteralPath $notice.FullName).Hash -ne (Get-FileHash -LiteralPath $zipCopy).Hash) {
+                throw "ZIP notice mismatch for $zipCopy"
+              }
+            }
+            python scripts/smoke-release.py "$standalone"
+            if ($LASTEXITCODE -ne 0) { throw "Extracted application checks failed" }
+          }
+          $kept = "$dir\licenses\weave-document-fonts\个人记录.txt"
+          [System.IO.File]::WriteAllText($kept, 'Keep this file 个人记录')
+          $keptHash = (Get-FileHash -LiteralPath $kept).Hash
+          $process = Start-Process $installer.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or (Get-FileHash -LiteralPath $app).Hash -ne $appHash -or
+              (Get-FileHash -LiteralPath $kept).Hash -ne $keptHash) {
+            throw "Reinstallation failed or changed unrelated files"
+          }
+          $process = Start-Process "$dir\Uninstall.exe" -ArgumentList @('/S', "_?=$dir") -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or (Test-Path $app) -or (Get-FileHash $doc).Hash -ne $hash -or
+              (Get-FileHash -LiteralPath $kept).Hash -ne $keptHash) {
+            throw "Uninstall failed or changed personal files"
+          }
+          foreach ($notice in $notices) {
+            if (Test-Path -LiteralPath $notice.FullName) { throw "Stale notice $($notice.FullName)" }
+          }
+
+      - name: Upgrade the official v0.1.5 x64 installation in place
+        if: matrix.arch == 'x64' && github.repository == 'cfy114514/Weave-Office'
+        shell: pwsh
+        run: |
+          $previous = Join-Path $env:RUNNER_TEMP 'previous-setup.exe'
+          $url = 'https://github.com/cfy114514/Weave-Office/releases/download/v0.1.5/WeaveOffice-0.1.5-windows-x64-setup.exe'
+          Invoke-WebRequest -Uri $url -OutFile $previous -MaximumRetryCount 3 -RetryIntervalSec 3
+          $expected = 'bc365a0aa4d23e1e760b51c97d70c1716448ac7b3e992735dcff8ccf0f1b5cb2'
+          if ((Get-FileHash $previous).Hash -ne $expected) { throw 'Unexpected v0.1.5 installer' }
+          $installer = Get-Item "$env:RUNNER_TEMP\packages\*.exe"
+          $reference = Get-Item "$env:RUNNER_TEMP\Unpacked Weave Office\*-windows-x64\weave-office.exe"
+          $dir = "$env:LOCALAPPDATA\Programs\Weave Office"
+          $app = Join-Path $dir 'weave-office.exe'
+          $kept = "$dir\licenses\weave-document-fonts\个人记录.txt"
+          $keptHash = (Get-FileHash -LiteralPath $kept).Hash
+          $old = Start-Process $previous -ArgumentList '/S' -Wait -PassThru
+          $oldHash = '53eda0079853fdc77b3f2bf51a8ce3a1a913220ea160ee9c0d9a4a1056e73711'
+          if ($old.ExitCode -ne 0 -or (Get-FileHash $app).Hash -ne $oldHash) {
+            throw 'Could not install v0.1.5 for upgrade'
+          }
+          $upgrade = Start-Process $installer.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($upgrade.ExitCode -ne 0 -or (Get-FileHash $app).Hash -ne (Get-FileHash $reference.FullName).Hash -or
+              (Get-FileHash -LiteralPath $kept).Hash -ne $keptHash) {
+            throw 'Upgrade failed or changed personal files'
+          }
+          python scripts/smoke-release.py "$app"
+          if ($LASTEXITCODE -ne 0) { throw 'Upgraded application checks failed' }
+          $remove = Start-Process "$dir\Uninstall.exe" -ArgumentList @('/S', "_?=$dir") -Wait -PassThru
+          if ($remove.ExitCode -ne 0 -or (Test-Path $app) -or (Get-FileHash -LiteralPath $kept).Hash -ne $keptHash) {
+            throw 'Upgraded uninstaller failed or changed personal files'
+          }
+
+      - name: Render Windows x64 frames and check new and migrated profiles
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          # Hosted runners lack accelerated OpenGL. Use a pinned Mesa build
+          # only beside a disposable copy of the verified executable.
+          $stage = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\Window test"
+          $mesa = Join-Path $stage.FullName 'mesa.7z'
+          $url = 'https://github.com/pal1000/mesa-dist-win/releases/download/26.3.2/mesa3d-26.3.2-release-msvc.7z'
+          Invoke-WebRequest -Uri $url -OutFile $mesa -MaximumRetryCount 3 -RetryIntervalSec 3
+          $expected = 'c84f03ab5732298821e9d72c9d459f5301a1f1a98ce9a195f0e5fabfc8056d08'
+          if ((Get-FileHash $mesa -Algorithm SHA256).Hash -ne $expected) { throw 'Unexpected Mesa digest' }
+          7z e -y "-o$($stage.FullName)" $mesa 'x64\opengl32.dll' 'x64\libgallium_wgl.dll'
+          if ($LASTEXITCODE -ne 0) { throw 'Mesa extraction failed' }
+          $standalone = Get-Item "$env:RUNNER_TEMP\Unpacked Weave Office\*-windows-x64\weave-office.exe"
+          $app = Join-Path $stage.FullName 'weave-office.exe'
+          Copy-Item -LiteralPath $standalone.FullName -Destination $app
+          $env:GALLIUM_DRIVER = 'llvmpipe'
+          python scripts/smoke-window.py "$app"
+          if ($LASTEXITCODE -ne 0) { throw 'Window or settings migration check failed' }
+
+  attach:
+    name: Attach builds and checksums to the draft
+    if: inputs.attach_to_draft && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    needs: [package, test_windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: package-*
+          path: packages
+          merge-multiple: true
+      - name: Verify names and the draft target before attaching
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd packages
+          linux=(WeaveOffice-*-linux-x64.tar.gz)
+          [[ "${linux[0]}" =~ ^WeaveOffice-([0-9]+\.[0-9]+\.[0-9]+)-linux-x64\.tar\.gz$ ]]
+          version="${BASH_REMATCH[1]}"
+          files=(WeaveOffice-"$version"-{linux-{x64,arm64}.tar.gz,macos-{arm64,x64}.dmg,windows-{x64,arm64,x86}-setup.exe,windows-x64.zip})
+          for file in "${files[@]}"; do
+            [[ -s "$file" && -f "$file" && ! -L "$file" ]]
+          done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          gh release view "v$version" --json isDraft,targetCommitish,body |
+            jq -e --arg sha "$GITHUB_SHA" '
+              .isDraft and .targetCommitish == $sha and
+              (.body | test("[^[:space:]]") and (test("^[[:space:]]*@") | not))'
+          gh release upload "v$version" "${files[@]}" SHA256SUMS.txt

@@ -2,10 +2,15 @@
 //! "command id + JSON params → JSON"; the adapters only give them one shape.
 
 use std::path::Path;
+use std::sync::LazyLock;
 
 use serde_json::{Value, json};
 
 use crate::error::CliError;
+
+// Building all PDF JSON schemas is expensive. A batch only needs one catalog.
+static PDF_TOOLS: LazyLock<Vec<pdfcraft_automation::ToolDef>> =
+    LazyLock::new(pdfcraft_automation::tools);
 
 /// Which engine handles a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +22,12 @@ pub enum Kind {
     /// Presentations: .pptx .ppt .odp
     Slides,
     Pdf,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Output {
+    Save,
+    Export,
 }
 
 impl Kind {
@@ -48,11 +59,89 @@ impl Kind {
         Some(match ext {
             "docx" | "docm" | "dotx" | "doc" | "odt" | "rtf" | "md" | "markdown" | "txt"
             | "text" | "html" | "htm" | "tex" | "json" => Kind::Word,
-            "xlsx" | "xlsm" | "xltx" | "xls" | "ods" | "csv" | "tsv" => Kind::Sheet,
-            "pptx" | "pptm" | "potx" | "ppt" | "odp" => Kind::Slides,
+            "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "ods" | "csv" | "tsv" => Kind::Sheet,
+            "pptx" | "pptm" | "potx" | "ppsx" | "deckcraft" | "ppt" | "odp" => Kind::Slides,
             "pdf" => Kind::Pdf,
             _ => return None,
         })
+    }
+
+    /// Some engines silently write their native format under an unknown extension.
+    /// Check the requested operation before touching an existing destination.
+    pub(crate) fn output_extension(self, path: &Path, mode: Output) -> Result<String, CliError> {
+        use gridcraft_engine::io::FileKind;
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let export = mode == Output::Export;
+        let supported = match self {
+            Kind::Word => {
+                wordcraft_engine::io::SAVE_EXTS.contains(&ext.as_str())
+                    || matches!(
+                        ext.as_str(),
+                        "text" | "markdown" | "htm" | "xhtml" | "latex" | "ltx"
+                    )
+            }
+            Kind::Sheet => {
+                ext == "pdf"
+                    || matches!(
+                        FileKind::from_path(&path.to_string_lossy()),
+                        Some(
+                            FileKind::Xlsx
+                                | FileKind::Csv
+                                | FileKind::Tsv
+                                | FileKind::Json
+                                | FileKind::Html
+                        )
+                    )
+            }
+            Kind::Slides => {
+                match deckcraft_engine::cmd::file::writable_format_for_path(&path.to_string_lossy())
+                {
+                    Some("png" | "jpeg") => export,
+                    Some(_) => true,
+                    None => false,
+                }
+            }
+            Kind::Pdf => {
+                ext == "pdf"
+                    || export
+                        && matches!(
+                            ext.as_str(),
+                            "png"
+                                | "txt"
+                                | "text"
+                                | "docx"
+                                | "pptx"
+                                | "rtf"
+                                | "html"
+                                | "htm"
+                                | "md"
+                                | "markdown"
+                        )
+            }
+        };
+        if supported {
+            return Ok(ext);
+        }
+        Err(CliError::new(
+            "unsupported_format",
+            format!(
+                "{}: unsupported {} output format",
+                path.display(),
+                self.name()
+            ),
+        )
+        .suggest(match self {
+            Kind::Word => "save as .docx, .odt, .rtf, .md, .txt, .html or .pdf",
+            Kind::Sheet => "save as .xlsx, .csv, .tsv, .json, .html or .pdf",
+            Kind::Slides => "save as .pptx or .pdf, or use export for .png and .jpg",
+            Kind::Pdf => {
+                "save as .pdf, or use export for .png, .txt, .docx, .pptx, .rtf, .html or .md"
+            }
+        }))
     }
 
     /// A kind named on the command line: `word`, `docx`, `excel`, `ppt`, …
@@ -106,6 +195,42 @@ pub enum Doc {
 
 fn engine(e: impl std::fmt::Display) -> CliError {
     CliError::new("engine", e.to_string())
+}
+
+/// Plain paragraphs already hold the exact text we need. Don't build a
+/// second rich document, clone each run, and then strip the formatting.
+/// Fall back as a unit so lists, fields, tables, symbols, hidden text and
+/// tracked deletions always go through the normal Word exporter.
+fn unformatted_text(doc: &wordcraft_doc::Document) -> Option<String> {
+    use wordcraft_doc::para::{COLUMN_BREAK, LINE_BREAK, OBJ, PAGE_BREAK};
+
+    if !doc.numbering.nums.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(doc.body.len());
+    for block in &doc.body {
+        let p = block.as_para()?;
+        match p.runs.as_slice() {
+            [] if p.text.is_empty() => {}
+            [run] if run.len == p.text.len() && run.props.is_empty() => {}
+            _ => return None,
+        }
+        if !p.objects.is_empty() || p.text.contains([LINE_BREAK, PAGE_BREAK, COLUMN_BREAK, OBJ]) {
+            return None;
+        }
+        lines.push(p.text.as_str());
+    }
+    Some(lines.join("\r\n"))
+}
+
+/// Retain Word's UTF-8 / CRLF buffer until the caller knows which line
+/// endings it needs.
+pub(crate) fn word_text(s: &wordcraft_engine::Session) -> Result<String, CliError> {
+    if let Some(text) = unformatted_text(&s.doc) {
+        return Ok(text);
+    }
+    let bytes = wordcraft_engine::io::save_bytes("out.txt", &s.doc).map_err(engine)?;
+    String::from_utf8(bytes).map_err(engine)
 }
 
 /// Text from the command line goes in as given: AutoCorrect off for this session, so Enter
@@ -174,6 +299,14 @@ impl Doc {
     }
 
     pub fn open(path: &Path, password: Option<&str>) -> Result<Doc, CliError> {
+        Self::open_with_options(path, password, false)
+    }
+
+    pub(crate) fn open_with_options(
+        path: &Path,
+        password: Option<&str>,
+        csv_as_text: bool,
+    ) -> Result<Doc, CliError> {
         if !path.is_file() {
             return Err(
                 CliError::new("not_found", format!("{}: no such file", path.display()))
@@ -198,7 +331,7 @@ impl Doc {
             }
             Kind::Sheet => {
                 let mut s = gridcraft_engine::Session::new();
-                let mut params = json!({"path": text});
+                let mut params = json!({"path": text, "csvAsText": csv_as_text});
                 if let Some(p) = password {
                     params["password"] = json!(p);
                 }
@@ -250,9 +383,15 @@ impl Doc {
             return Err(unknown_command(self.kind(), id));
         }
         match self {
-            Doc::Word(s) => s
-                .run(id, &params)
-                .map_err(|e| params_or_engine(id, e.to_string())),
+            Doc::Word(s) => {
+                if id == "text.insert"
+                    && let Some(text) = params.get("text").and_then(Value::as_str)
+                {
+                    crate::save::plain::check_insert(s.path.as_deref(), text)?;
+                }
+                s.run(id, &params)
+                    .map_err(|e| params_or_engine(id, e.to_string()))
+            }
             Doc::Sheet(s) => s
                 .execute_headless(id, params)
                 .map_err(|e| params_or_engine(id, e.to_string())),
@@ -282,7 +421,23 @@ impl Doc {
             }
             Doc::Sheet(_) => gridcraft_engine::find_command(id).is_some(),
             Doc::Slides(s) => s.commands().iter().any(|c| c.id == id),
-            Doc::Pdf { .. } => pdfcraft_automation::tools().iter().any(|t| t.name == id),
+            Doc::Pdf { .. } => PDF_TOOLS.iter().any(|t| t.name == id),
+        }
+    }
+
+    /// This identifies the document, not its selection, revision, path or
+    /// active sheet. A "new" command may replace even a one-document session.
+    pub(crate) fn document_id(&self) -> Option<u64> {
+        match self {
+            Doc::Word(s) => Some(s.document_id()),
+            Doc::Sheet(s) => s.active().map(|d| d.uid),
+            Doc::Slides(s) => s.active().map(|d| d.uid),
+            Doc::Pdf { automation, id } => automation
+                .session()
+                .docs()
+                .iter()
+                .find(|d| d.id.0 == *id)
+                .map(|d| d.id.0),
         }
     }
 
@@ -293,22 +448,17 @@ impl Doc {
             Doc::Sheet(s) => s.active().is_some_and(|d| d.is_dirty()),
             Doc::Slides(s) => s.active().is_some_and(|d| d.is_dirty()),
             Doc::Pdf { automation, id } => automation
-                .call("doc_list", &json!({}))
-                .ok()
-                .map(pdf_value)
-                .and_then(|v| v.get("documents").and_then(Value::as_array).cloned())
-                .is_some_and(|docs| {
-                    docs.iter().any(|d| {
-                        d.get("doc").and_then(Value::as_u64) == Some(*id)
-                            && d.get("dirty") == Some(&json!(true))
-                    })
-                }),
+                .session()
+                .docs()
+                .iter()
+                .any(|d| d.id.0 == *id && d.dirty),
         }
     }
 
     /// Write the document to `path`, in the format its extension names. The caller makes the
     /// write atomic (`crate::save`).
     pub fn write(&mut self, path: &Path) -> Result<(), CliError> {
+        self.kind().output_extension(path, Output::Save)?;
         let text = path.to_string_lossy().into_owned();
         match self {
             Doc::Word(s) => s
@@ -333,13 +483,17 @@ impl Doc {
     /// Export to another format (PDF, PNG, CSV, HTML, Markdown …). `page` picks the page or
     /// slide of a picture export.
     pub fn export(&mut self, path: &Path, page: Option<u64>) -> Result<Value, CliError> {
+        crate::save::target(path, true)?.export(self, page)
+    }
+
+    /// The caller owns the staging directory and publishes the result atomically.
+    pub(crate) fn write_export(
+        &mut self,
+        path: &Path,
+        page: Option<u64>,
+    ) -> Result<Value, CliError> {
         let text = path.to_string_lossy().into_owned();
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
-        let picture = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "svg");
+        let ext = self.kind().output_extension(path, Output::Export)?;
         match self {
             Doc::Word(s) if ext == "png" => s
                 .run(
@@ -348,18 +502,13 @@ impl Doc {
                 )
                 .map_err(engine),
             Doc::Word(s) => s.run("file.save", &json!({"path": text})).map_err(engine),
-            Doc::Sheet(s) => {
-                let id = match ext.as_str() {
-                    "pdf" => "file.exportPdf",
-                    "csv" => "file.exportCsv",
-                    "html" | "htm" => "file.exportHtml",
-                    _ => "file.save",
-                };
-                s.execute_headless(id, json!({"path": text}))
-                    .map_err(engine)
-            }
+            // Spreadsheet encoders other than PDF use Target::publish_workbook.
+            Doc::Sheet(s) => s
+                .execute_headless("file.exportPdf", json!({"path": text}))
+                .map_err(engine),
             Doc::Slides(s) => {
                 let mut params = json!({"path": text});
+                let picture = matches!(ext.as_str(), "png" | "jpg" | "jpeg");
                 if picture {
                     params["slide"] = json!(page.unwrap_or(1).saturating_sub(1));
                 }
@@ -378,24 +527,22 @@ impl Doc {
                         )
                         .map_err(pdf_error)?;
                     let png = out
-                        .iter()
+                        .into_iter()
                         .find_map(|c| match c {
-                            pdfcraft_automation::Content::Png { data, .. } => Some(data.clone()),
+                            pdfcraft_automation::Content::Png { data, .. } => Some(data),
                             pdfcraft_automation::Content::Json(_) => None,
                         })
                         .ok_or_else(|| engine("the page did not render"))?;
-                    crate::save::write_bytes_atomic(path, &png)?;
+                    std::fs::write(path, png)?;
                     Ok(json!({"path": text, "page": page.unwrap_or(1)}))
                 } else if matches!(ext.as_str(), "txt" | "text") {
-                    let v = pdf_value(
-                        automation
-                            .call("text_extract", &json!({"doc": *id}))
-                            .map_err(pdf_error)?,
-                    );
-                    let body = pdf_text(&v);
-                    crate::save::write_bytes_atomic(path, body.as_bytes())?;
+                    use std::io::{BufWriter, Write};
+                    let source = self.pdf_text()?;
+                    let mut file = BufWriter::new(std::fs::File::create(path)?);
+                    source.write_text(&mut file)?;
+                    file.flush()?;
                     Ok(json!({"path": text}))
-                } else if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "rtf") {
+                } else if ext != "pdf" {
                     let v = automation
                         .call("doc_export_office", &json!({"doc": *id, "path": text}))
                         .map_err(pdf_error)?;
@@ -410,22 +557,29 @@ impl Doc {
         }
     }
 
+    pub(crate) fn pdf_document(&self) -> Result<&pdfcraft_engine::Document, CliError> {
+        if let Doc::Pdf { automation, id } = self
+            && let Some(file) = automation.session().docs().iter().find(|d| d.id.0 == *id)
+        {
+            return Ok(file);
+        }
+        Err(engine("no PDF document"))
+    }
+
+    pub(crate) fn pdf_text(&self) -> Result<crate::content::PdfText, CliError> {
+        crate::content::PdfText::new(self.pdf_document()?).map_err(engine)
+    }
+
     /// The document's text: paragraphs (documents), tab-separated cells (spreadsheets), slide
     /// text (presentations) or page text (PDF).
     pub fn text(&mut self) -> Result<String, CliError> {
         match self {
-            Doc::Word(s) => {
-                let bytes = wordcraft_engine::io::save_bytes("out.txt", &s.doc).map_err(engine)?;
-                Ok(String::from_utf8_lossy(&bytes).replace("\r\n", "\n"))
-            }
+            Doc::Word(s) => Ok(word_text(s)?.replace("\r\n", "\n")),
             Doc::Sheet(_) | Doc::Slides(_) => crate::view::text(self),
-            Doc::Pdf { automation, id } => {
-                let v = pdf_value(
-                    automation
-                        .call("text_extract", &json!({"doc": *id}))
-                        .map_err(pdf_error)?,
-                );
-                Ok(pdf_text(&v))
+            Doc::Pdf { .. } => {
+                let mut out = Vec::new();
+                self.pdf_text()?.write_text(&mut out)?;
+                String::from_utf8(out).map_err(engine)
             }
         }
     }
@@ -433,7 +587,21 @@ impl Doc {
     /// The engine's full structure dump.
     pub fn inspect(&mut self) -> Result<Value, CliError> {
         match self {
-            Doc::Word(s) => s.run("document.inspect", &json!({})).map_err(engine),
+            Doc::Word(s) => {
+                let mut tree = s.run("document.inspect", &json!({})).map_err(engine)?;
+                // Preserve layout and other metadata but complete the engine's bounded preview.
+                if let Some(blocks) = tree["blocks"].as_array_mut() {
+                    blocks.extend(
+                        s.doc
+                            .body
+                            .iter()
+                            .enumerate()
+                            .skip(blocks.len())
+                            .map(|(i, b)| crate::view::word::describe(i, b)),
+                    );
+                }
+                Ok(tree)
+            }
             Doc::Sheet(s) => s
                 .execute_headless("document.inspect", json!({}))
                 .map_err(engine),
@@ -526,8 +694,8 @@ pub fn commands(kind: Kind) -> Vec<CommandDesc> {
                 })
                 .collect()
         }
-        Kind::Pdf => pdfcraft_automation::tools()
-            .into_iter()
+        Kind::Pdf => PDF_TOOLS
+            .iter()
             .map(|t| CommandDesc {
                 id: t.name.into(),
                 label: t.title.into(),
@@ -617,11 +785,81 @@ fn pdf_error(e: pdfcraft_automation::ToolError) -> CliError {
 
 /// Whether a PDF tool's schema has a `doc` argument (filled in with the open document).
 fn pdf_takes_doc(tool: &str) -> bool {
-    pdfcraft_automation::tools()
+    PDF_TOOLS
         .iter()
         .find(|t| t.name == tool)
         .and_then(|t| t.input_schema.get("properties"))
         .is_some_and(|p| p.get("doc").is_some())
+}
+
+/// The CLI publishes deferred edits only after success. Engine commands
+/// that write independently would bypass --dry-run, --out and batch rollback.
+pub(crate) fn check_deferred_command(kind: Kind, id: &str, params: &Value) -> Result<(), CliError> {
+    let writes = match kind {
+        Kind::Pdf => match id {
+            "command_run" => pdf_step_writes(params),
+            "command_batch" => params["steps"]
+                .as_array()
+                .is_some_and(|steps| steps.iter().any(pdf_step_writes)),
+            _ => pdf_writes(id, params),
+        },
+        Kind::Sheet if matches!(id, "file.exportPdf" | "file.print") => params["path"].is_string(),
+        _ => {
+            matches!(
+                id,
+                "file.save"
+                    | "file.saveAs"
+                    | "file.saveTemplate"
+                    | "file.rename"
+                    | "file.print"
+                    | "file.printPdf"
+                    | "file.recovery.save"
+                    | "file.recovery.discard"
+            ) || id.starts_with("file.export")
+                || (id == "mailings.finish" && params["path"].is_string())
+        }
+    };
+    if writes {
+        return Err(CliError::new("invalid_params", format!("{id} writes outside the deferred save"))
+            .suggest("use --out for the final document, or run the export separately after the edits succeed"));
+    }
+    Ok(())
+}
+
+fn pdf_step_writes(step: &Value) -> bool {
+    step["id"]
+        .as_str()
+        .and_then(|id| PDF_TOOLS.iter().find(|tool| tool.command == Some(id)))
+        .is_some_and(|tool| pdf_writes(tool.name, &step["params"]))
+}
+
+fn pdf_writes(id: &str, params: &Value) -> bool {
+    id.starts_with("doc_export_")
+        || matches!(
+            id,
+            "doc_save"
+                | "doc_batch"
+                | "doc_split"
+                | "doc_print"
+                | "measure_export"
+                | "sign_id_create"
+                | "sign_document"
+                | "accessibility_report"
+                | "accessibility_review_record"
+                | "accessibility_review_save"
+                | "accessibility_review_html"
+                | "form_merge_data"
+                | "action_run"
+                | "doc_compare_report"
+                | "ocr_recognize_files"
+                | "doc_reduce"
+                | "image_save"
+                | "doc_optimize"
+        )
+        || (matches!(
+            id,
+            "doc_combine" | "doc_create_multiple" | "page_extract" | "comments_summarize"
+        ) && (params["out"].is_string() || params["out_dir"].is_string()))
 }
 
 /// A PDF tool's reply as one JSON value; pictures are summarised (use `export` for files).
@@ -642,23 +880,67 @@ fn pdf_value(content: Vec<pdfcraft_automation::Content>) -> Value {
     }
 }
 
-/// The text of a `text_extract` reply.
-fn pdf_text(v: &Value) -> String {
-    if let Some(pages) = v.get("pages").and_then(Value::as_array) {
-        return pages
-            .iter()
-            .map(|p| {
-                p.get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .trim_end()
-                    .to_string()
-            })
-            .collect::<Vec<_>>()
-            .join("\n\u{c}\n");
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wordcraft_doc::{Block, CharProps, Document, ListKind, Paragraph, Table, para_block};
+
+    #[test]
+    fn unformatted_paragraphs_match_the_word_exporter_byte_for_byte() {
+        for text in [
+            "",
+            "\n\n",
+            "中文🐦\tÄ\n\n \t \nfin\n",
+            "word\u{2028}line\n\nend",
+        ] {
+            let doc = Document::from_text(text);
+            let expected = wordcraft_engine::io::save_bytes("out.txt", &doc).unwrap();
+            assert_eq!(unformatted_text(&doc).unwrap().into_bytes(), expected);
+        }
     }
-    v.get("text")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
+
+    #[test]
+    fn unformatted_export_defers_non_literal_paragraphs_to_word() {
+        let check = |doc: Document| {
+            assert!(unformatted_text(&doc).is_none());
+            let expected = wordcraft_engine::io::save_bytes("out.txt", &doc).unwrap();
+            let session = wordcraft_engine::Session::new(doc);
+            assert_eq!(word_text(&session).unwrap().as_bytes(), expected);
+        };
+        for props in [
+            CharProps {
+                hidden: Some(true),
+                ..Default::default()
+            },
+            CharProps {
+                del: Some(0),
+                ..Default::default()
+            },
+            CharProps {
+                font: Some("Symbol".into()),
+                ..Default::default()
+            },
+        ] {
+            let mut doc = Document::from_text("unchanged");
+            doc.body
+                .push(para_block(Paragraph::with_text("abc", props)));
+            check(doc);
+        }
+        for separator in ['\n', '\u{000c}', '\u{000e}'] {
+            let mut doc = Document::new();
+            doc.body = vec![para_block(Paragraph::with_text(
+                &format!("one{separator}two"),
+                CharProps::default(),
+            ))];
+            check(doc);
+        }
+        let mut list = Document::from_text("list");
+        list.numbering.add_list(ListKind::Numbered);
+        check(list);
+        let mut table = Document::from_text("first");
+        table
+            .body
+            .insert(0, Block::Table(Table::new(1, 2, 256.)).into());
+        check(table);
+    }
 }

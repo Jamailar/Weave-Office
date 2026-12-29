@@ -16,6 +16,7 @@ VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "Weave Office"
 VIAddVersionKey "FileDescription" "Weave Office ${ARCH} installer"
 VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "LegalCopyright" "Copyright (c) Weave Office contributors. MIT License."
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "${ICON}"
@@ -44,9 +45,9 @@ FunctionEnd
 Section "Weave Office"
   SetShellVarContext current
   SetOutPath "$INSTDIR"
-  File "${STAGE}/weave-office.exe"
+  File "${STAGE}\weave-office.exe"
   SetOutPath "$INSTDIR\licenses"
-  File /r "${STAGE}/licenses/*"
+  File /r "${STAGE}\licenses\*"
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\Weave Office.lnk" "$INSTDIR\weave-office.exe" "" "$INSTDIR\weave-office.exe" 0
@@ -66,7 +67,8 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\Weave Office.lnk"
   Delete "$INSTDIR\weave-office.exe"
   Delete "$INSTDIR\Uninstall.exe"
-  RMDir /r "$INSTDIR\licenses"
+  ; Remove only files installed by this build and directories left empty.
+  !include "${STAGE}\uninstall-licenses.nsh"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "Software\WeaveOffice"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WeaveOffice"

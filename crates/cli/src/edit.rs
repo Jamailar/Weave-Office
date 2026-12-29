@@ -19,6 +19,31 @@ pub enum Position {
     Index(usize),
 }
 
+impl Position {
+    /// Zero-based insertion point among a fixed number of children. The anchor
+    /// resolver checks the complete path, including its kind, depth and bounds.
+    fn insertion_index(
+        &self,
+        count: usize,
+        resolve: impl FnOnce(&str) -> Result<usize, CliError>,
+    ) -> Result<usize, CliError> {
+        match self {
+            Self::End => Ok(count),
+            Self::Index(n) if (1..=count + 1).contains(n) => Ok(n - 1),
+            Self::Index(n) => Err(view::out_of_range("insertion position", *n, count + 1)),
+            Self::Before(path) => resolve(path),
+            Self::After(path) => resolve(path).map(|i| i + 1),
+        }
+    }
+
+    fn numbered_index(&self, count: usize, kind: &str) -> Result<usize, CliError> {
+        self.insertion_index(count, |path| {
+            let n = view::numbered(path, &view::parse_path(path)?, kind, count)?;
+            Ok(n - 1)
+        })
+    }
+}
+
 /// What a change did: the engine commands it ran, for the reply.
 struct Log<'a> {
     doc: &'a mut Doc,
@@ -39,9 +64,22 @@ impl<'a> Log<'a> {
 }
 
 fn unsupported(kind: &str, prop: &str, known: &[&str]) -> CliError {
+    if known.is_empty() {
+        return CliError::new(
+            "invalid_params",
+            format!("{kind} takes no properties (got `{prop}`)"),
+        );
+    }
     CliError::new("invalid_params", format!("{kind} has no property `{prop}`"))
         .suggest(format!("properties: {}", known.join(", ")))
         .with_candidates(crate::suggest::closest(prop, known.iter().copied(), 3))
+}
+
+fn check_props(kind: &str, props: &Map<String, Value>, known: &[&str]) -> Result<(), CliError> {
+    if let Some(k) = props.keys().find(|k| !known.contains(&k.as_str())) {
+        return Err(unsupported(kind, k, known));
+    }
+    Ok(())
 }
 
 fn as_text(v: &Value) -> String {
@@ -68,9 +106,31 @@ fn as_num(key: &str, v: &Value) -> Result<f64, CliError> {
     v.as_f64()
         .or_else(|| {
             v.as_str()
-                .and_then(|s| s.trim_end_matches("pt").parse().ok())
+                .and_then(|s| s.strip_suffix("pt").unwrap_or(s).parse().ok())
         })
-        .ok_or_else(|| CliError::new("invalid_params", format!("{key}: give a number")))
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| CliError::new("invalid_params", format!("{key}: give a finite number")))
+}
+
+/// The insert commands silently clamp out-of-range counts. Report the
+/// requested edit as invalid instead of creating a differently sized object.
+fn count_prop(
+    key: &str,
+    value: Option<&Value>,
+    default: usize,
+    max: usize,
+) -> Result<usize, CliError> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    let n = value.as_f64().or_else(|| value.as_str()?.parse().ok());
+    match n {
+        Some(n) if n.fract() == 0.0 && (1.0..=max as f64).contains(&n) => Ok(n as usize),
+        _ => Err(CliError::new(
+            "invalid_params",
+            format!("{key}: give a whole number from 1 to {max}"),
+        )),
+    }
 }
 
 /// `#RRGGBB` → `RRGGBB` (document engine) or the other way round.
@@ -85,10 +145,10 @@ fn hex(v: &Value, with_hash: bool) -> String {
     }
 }
 
-fn reply(path: &str, log: Log, extra: Value) -> Value {
+fn reply(path: &str, log: Log, node: Option<Value>) -> Value {
     let mut v = json!({"path": path, "commands": log.steps});
-    if let (Some(o), Value::Object(e)) = (v.as_object_mut(), extra) {
-        o.extend(e);
+    if let Some(node) = node {
+        v["node"] = node;
     }
     v
 }
@@ -100,6 +160,12 @@ pub fn set(doc: &mut Doc, path: &str, props: &Map<String, Value>) -> Result<Valu
         ));
     }
     let steps = view::parse_path(path)?;
+    if steps.is_empty() {
+        return Err(CliError::new(
+            "invalid_path",
+            "set needs a node, e.g. /Sheet1/A1",
+        ));
+    }
     match doc.kind() {
         Kind::Word => word::set(doc, path, &steps, props),
         Kind::Sheet => sheet::set(doc, path, &steps, props),
@@ -115,7 +181,19 @@ pub fn add(
     at: &Position,
     props: &Map<String, Value>,
 ) -> Result<Value, CliError> {
+    if matches!(at, Position::Index(0)) {
+        return Err(CliError::new("invalid_params", "positions start at 1"));
+    }
     let steps = view::parse_path(parent)?;
+    if !matches!(at, Position::End)
+        && !steps.is_empty()
+        && matches!(doc.kind(), Kind::Pdf | Kind::Slides)
+    {
+        return Err(CliError::new(
+            "invalid_params",
+            "position applies to pages or slides, use x and y for text",
+        ));
+    }
     match doc.kind() {
         Kind::Word => word::add(doc, parent, &steps, kind, at, props),
         Kind::Sheet => sheet::add(doc, parent, &steps, kind, at, props),
@@ -145,10 +223,13 @@ pub const PROPS_HELP: &str = "Properties for set/add (key=value; key:=JSON for l
 
 Documents     /body/p[N]       text style (Heading1, Normal, Title …) align (left|center|right|justify)
                                bold italic underline strike (true|false) font size color (RRGGBB) highlight
+              /body/table[N]/row[R]/cell[C]   same properties for a single-paragraph cell
+                               append /p[P] to choose one paragraph in a more complex cell
               add /body --type paragraph|heading|table|pagebreak
                                heading: level=1..9 · table: rows cols
-Spreadsheets  /Sheet1/A1       value (text, number or =formula)
+Spreadsheets  /Sheet1/A1       value (typed input or =formula) or text (literal, e.g. text=00123)
               /Sheet1/A1:C3    values:=[[…],[…]] (from the range's top-left cell)
+                               literal=true with values preserves every string, even =formulas
               cell or range    bold italic underline (true|false) color fill (#RRGGBB) font size
                                format (General|Number|Currency|Percentage|Short Date|… or a code like 0.00)
                                align (left|center|right) wrap (true|false) merge (true|false)
@@ -168,6 +249,7 @@ Position for add: --after PATH, --before PATH or --index N (1-based); default: a
 
 mod word {
     use super::*;
+    use wordcraft_doc::{Path, Pos, StoryRef};
 
     pub(super) const PROPS: &[&str] = &[
         "text",
@@ -188,51 +270,61 @@ mod word {
     }
 
     /// (engine block index, text length) of `/body/p[N]`, `/body/table[N]` or `/body/block[N]`.
-    fn block(doc: &mut Doc, path: &str, steps: &[Step]) -> Result<(u64, u64, bool), CliError> {
-        let node = view::get(doc, path)?;
-        if steps.len() != 2 {
-            return Err(CliError::new(
-                "invalid_path",
-                format!("`{path}`: name one block, e.g. /body/p[2]"),
-            ));
-        }
-        let index = node
-            .get("index")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| CliError::new("engine", "the block has no index"))?;
-        let len = node.get("len").and_then(Value::as_u64).unwrap_or(0);
-        let table = node.get("type").and_then(Value::as_str) == Some("table");
-        Ok((index, len, table))
+    fn block(doc: &Doc, path: &str, steps: &[Step]) -> Result<(u64, u64, bool), CliError> {
+        let target = view::word::resolve(doc, path, steps)?;
+        let para = target.block.as_para();
+        Ok((
+            target.index as u64,
+            para.map_or(0, |p| p.len() as u64),
+            para.is_none(),
+        ))
     }
 
-    fn select_all(log: &mut Log, i: u64, len: u64) -> Result<(), CliError> {
+    fn start(at: &Path) -> Pos {
+        Pos::new(StoryRef::Body, at.clone(), 0)
+    }
+
+    fn end(doc: &Doc, at: &Path) -> Result<Pos, CliError> {
+        let Doc::Word(s) = doc else {
+            return Err(CliError::new("engine", "no word processing document"));
+        };
+        let para = s
+            .doc
+            .para(StoryRef::Body, at)
+            .ok_or_else(|| CliError::new("engine", "no paragraph at the edit position"))?;
+        Ok(Pos::new(StoryRef::Body, at.clone(), para.len()))
+    }
+
+    fn select(log: &mut Log, at: &Path, through: &Pos) -> Result<(), CliError> {
         log.run(
             "select.range",
-            json!({"anchor": pos(i, 0), "focus": pos(i, len)}),
+            json!({"anchor": start(at), "focus": through}),
         )
         .map(drop)
     }
 
-    fn para_len(log: &mut Log, i: u64) -> Result<u64, CliError> {
-        let tree = log.doc.inspect()?;
-        Ok(tree["blocks"]
-            .as_array()
-            .and_then(|b| b.iter().find(|x| x["index"].as_u64() == Some(i)))
-            .and_then(|b| b["len"].as_u64())
-            .unwrap_or(0))
+    fn paragraph_style(log: &mut Log, props: &Map<String, Value>) -> Result<(), CliError> {
+        if let Some(s) = props.get("style") {
+            log.run("para.style", json!({"style": as_text(s)}))?;
+        }
+        if let Some(a) = props.get("align") {
+            log.run("para.align", json!({"value": as_text(a)}))?;
+        }
+        Ok(())
     }
 
-    /// Apply `props` to the paragraph at engine block `i`.
-    pub(super) fn apply(log: &mut Log, i: u64, props: &Map<String, Value>) -> Result<(), CliError> {
-        if let Some(p) = props.keys().find(|k| !PROPS.contains(&k.as_str())) {
-            return Err(unsupported("a paragraph", p, PROPS));
-        }
+    /// Use the selection left by text.insert to find the last paragraph.
+    /// A line break may be CRLF, CR, LF or U+2029. The engine also handles
+    /// lists and controls, so counting newlines can select unrelated text.
+    fn apply(log: &mut Log, at: &Path, props: &Map<String, Value>) -> Result<(), CliError> {
+        check_props("a paragraph", props, PROPS)?;
+        let mut last = at.clone();
         if let Some(t) = props.get("text") {
-            let len = para_len(log, i)?;
-            select_all(log, i, len)?;
+            let through = end(log.doc, at)?;
+            select(log, at, &through)?;
             let t = as_text(t);
             if t.is_empty() {
-                if len > 0 {
+                if through.off > 0 {
                     log.run("text.delete", json!({}))?;
                 }
             } else {
@@ -241,15 +333,37 @@ mod word {
                     "text.insert",
                     json!({"text": t, "paragraphs": true, "raw": true}),
                 )?;
+                if let Doc::Word(s) = &*log.doc {
+                    let focus = &s.sel.focus;
+                    if focus.story != StoryRef::Body
+                        || focus.path.parent() != at.parent()
+                        || focus.path.last() < at.last()
+                    {
+                        return Err(CliError::new(
+                            "engine",
+                            "insertion left the requested paragraph container",
+                        ));
+                    }
+                    last = focus.path.clone();
+                }
             }
         }
-        log.run("caret.set", json!({"pos": pos(i, 0)}))?;
-        if let Some(s) = props.get("style") {
-            log.run("para.style", json!({"style": as_text(s)}))?;
+        if props.len() == 1 && props.contains_key("text") {
+            return log.run("caret.set", json!({"pos": start(at)})).map(drop);
         }
-        if let Some(a) = props.get("align") {
-            log.run("para.align", json!({"value": as_text(a)}))?;
+        let through = end(log.doc, &last)?;
+        let multiline = *at != last;
+        if !multiline {
+            log.run("caret.set", json!({"pos": start(at)}))?;
+        } else {
+            if through.off == 0 {
+                // A range ending at offset zero excludes that paragraph.
+                log.run("caret.set", json!({"pos": through}))?;
+                paragraph_style(log, props)?;
+            }
+            select(log, at, &through)?;
         }
+        paragraph_style(log, props)?;
         let chars: Vec<(&str, Value)> = props
             .iter()
             .filter(|(k, _)| !matches!(k.as_str(), "text" | "style" | "align"))
@@ -267,11 +381,16 @@ mod word {
             })
             .collect::<Result<_, _>>()?;
         if !chars.is_empty() {
-            let len = para_len(log, i)?;
-            select_all(log, i, len)?;
+            if !multiline {
+                select(log, at, &through)?;
+            }
             for (id, p) in chars {
                 log.run(id, p)?;
             }
+        } else if multiline {
+            // A subsequent typing command should insert at the start as
+            // it does for a single paragraph, not replace the whole range.
+            log.run("caret.set", json!({"pos": start(at)}))?;
         }
         Ok(())
     }
@@ -282,18 +401,23 @@ mod word {
         steps: &[Step],
         props: &Map<String, Value>,
     ) -> Result<Value, CliError> {
-        let (i, _, table) = block(doc, path, steps)?;
-        if table {
-            return Err(CliError::new(
-                "invalid_path",
-                "tables are changed with `run` (table.* commands) for now",
-            )
-            .suggest("weave-office commands word table"));
-        }
+        let at = if steps.len() > 2 {
+            view::word::table::edit_path(doc, path, steps)?
+        } else {
+            let target = view::word::resolve(doc, path, steps)?;
+            if target.block.as_para().is_none() {
+                return Err(CliError::new(
+                    "invalid_path",
+                    "choose a table cell or use a table.* command to change the table structure",
+                )
+                .suggest(format!("{path}/row[1]/cell[1]")));
+            }
+            Path::top(target.index)
+        };
         let mut log = Log::new(doc);
-        apply(&mut log, i, props)?;
+        apply(&mut log, &at, props)?;
         let node = view::get(log.doc, path)?;
-        Ok(reply(path, log, json!({"node": node})))
+        Ok(reply(path, log, Some(node)))
     }
 
     pub(super) fn add(
@@ -304,7 +428,7 @@ mod word {
         at: &Position,
         props: &Map<String, Value>,
     ) -> Result<Value, CliError> {
-        if steps.len() != 1 || steps[0].name != "body" {
+        if steps.len() != 1 || !steps[0].is_literal("body") {
             return Err(CliError::new(
                 "invalid_path",
                 "documents add blocks to /body",
@@ -313,19 +437,17 @@ mod word {
         let mut props = props.clone();
         match kind {
             "paragraph" | "p" | "para" => {}
-            "heading" | "title" => {
-                let level = props
-                    .remove("level")
-                    .map(|l| as_num("level", &l))
-                    .transpose()?
-                    .unwrap_or(1.0) as u32;
-                props.entry("style").or_insert(json!(if kind == "title" {
-                    "Title".to_string()
-                } else {
-                    format!("Heading{}", level.clamp(1, 9))
-                }));
+            "heading" => {
+                let level = count_prop("level", props.remove("level").as_ref(), 1, 9)?;
+                props
+                    .entry("style")
+                    .or_insert_with(|| json!(format!("Heading{level}")));
             }
-            "table" | "pagebreak" | "break" => {}
+            "title" => {
+                props.entry("style").or_insert(json!("Title"));
+            }
+            "table" => check_props("a table", &props, &["rows", "cols"])?,
+            "pagebreak" | "break" => check_props("a page break", &props, &[])?,
             other => {
                 return Err(CliError::new(
                     "invalid_params",
@@ -334,12 +456,12 @@ mod word {
                 .suggest("types: paragraph, heading, table, pagebreak"));
             }
         }
-        let blocks = doc.inspect()?["blocks"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        // The block the new one goes after or before, as an engine index and length.
-        let find = |doc: &mut Doc, p: &str| -> Result<(u64, u64), CliError> {
+        if !matches!(kind, "table" | "pagebreak" | "break") {
+            check_props("a paragraph", &props, PROPS)?;
+        }
+        let blocks = view::word::blocks(doc)?;
+        // Resolve anchors before taking a mutable borrow for the edit.
+        let find = |p: &str| -> Result<(u64, u64), CliError> {
             let steps = view::parse_path(p)?;
             let (i, len, table) = block(doc, p, &steps)?;
             if table {
@@ -350,34 +472,35 @@ mod word {
             }
             Ok((i, len))
         };
-        let last = blocks.last().map_or((0, 0), |b| {
-            (
-                b["index"].as_u64().unwrap_or(0),
-                b["len"].as_u64().unwrap_or(0),
-            )
-        });
-        // An empty last paragraph (a blank document's only one, or the one a table leaves
-        // after itself) is filled rather than left above the new block.
-        let only_empty = last.1 == 0 && blocks.last().is_some_and(|b| b["type"] != "table");
-        let mut log = Log::new(doc);
+        let tail = blocks.last().and_then(|b| b.as_para());
+        let last = (
+            blocks.len().saturating_sub(1) as u64,
+            tail.map_or(0, |p| p.len() as u64),
+        );
+        // Reuse the blank paragraph left at the end of a new document or after a table.
+        let only_empty = tail.is_some() && last.1 == 0;
         let (target, before) = match at {
             Position::End => (last, false),
-            Position::After(p) => (find(log.doc, p)?, false),
-            Position::Before(p) => (find(log.doc, p)?, true),
+            Position::After(p) => (find(p)?, false),
+            Position::Before(p) => (find(p)?, true),
             Position::Index(n) => {
-                let paras: Vec<&Value> = blocks.iter().filter(|b| b["type"] != "table").collect();
-                match paras.get(n.saturating_sub(1)) {
-                    Some(b) => (
-                        (
-                            b["index"].as_u64().unwrap_or(0),
-                            b["len"].as_u64().unwrap_or(0),
-                        ),
-                        true,
-                    ),
-                    None => (last, false),
+                let mut paras = blocks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, b)| b.as_para().map(|p| (i as u64, p.len() as u64)));
+                match paras.nth(n - 1) {
+                    Some(para) => (para, true),
+                    None => {
+                        let end = blocks.iter().filter(|b| b.as_para().is_some()).count() + 1;
+                        if *n != end {
+                            return Err(view::out_of_range("paragraph position", *n, end));
+                        }
+                        (last, false)
+                    }
                 }
             }
         };
+        let mut log = Log::new(doc);
         let new_index = if only_empty && matches!(at, Position::End) {
             log.run("caret.set", json!({"pos": pos(last.0, 0)}))?;
             last.0
@@ -393,28 +516,18 @@ mod word {
         };
         match kind {
             "table" => {
-                let rows = props
-                    .get("rows")
-                    .map(|v| as_num("rows", v))
-                    .transpose()?
-                    .unwrap_or(2.0);
-                let cols = props
-                    .get("cols")
-                    .map(|v| as_num("cols", v))
-                    .transpose()?
-                    .unwrap_or(2.0);
+                let rows = count_prop("rows", props.get("rows"), 2, 1000)?;
+                let cols =
+                    count_prop("cols", props.get("cols"), 2, wordcraft_doc::table::MAX_COLS)?;
                 log.run("para.normal", json!({}))?;
-                log.run(
-                    "insert.table",
-                    json!({"rows": rows as u64, "cols": cols as u64}),
-                )?;
+                log.run("insert.table", json!({"rows": rows, "cols": cols}))?;
             }
             "pagebreak" | "break" => {
                 log.run("text.pageBreak", json!({}))?;
             }
             _ => {
                 props.entry("style").or_insert(json!("Normal"));
-                apply(&mut log, new_index, &props)?;
+                apply(&mut log, &Path::top(new_index as usize), &props)?;
             }
         }
         let path = new_path(log.doc, new_index)?;
@@ -422,48 +535,39 @@ mod word {
             Some(p) => view::get(log.doc, p)?,
             None => Value::Null,
         };
-        Ok(reply(
-            path.as_deref().unwrap_or("/body"),
-            log,
-            json!({"node": node}),
-        ))
+        Ok(reply(path.as_deref().unwrap_or("/body"), log, Some(node)))
     }
 
     /// The `/body/p[N]` or `/body/table[N]` path of engine block `index`.
-    fn new_path(doc: &mut Doc, index: u64) -> Result<Option<String>, CliError> {
-        let blocks = doc.inspect()?["blocks"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let (mut p, mut t) = (0, 0);
-        for b in &blocks {
-            let table = b["type"] == "table";
-            if table {
-                t += 1
-            } else {
-                p += 1
-            }
-            if b["index"].as_u64() == Some(index) {
-                return Ok(Some(if table {
-                    format!("/body/table[{t}]")
-                } else {
-                    format!("/body/p[{p}]")
-                }));
-            }
-        }
-        Ok(None)
+    fn new_path(doc: &Doc, index: u64) -> Result<Option<String>, CliError> {
+        let blocks = view::word::blocks(doc)?;
+        let Some(prefix) = blocks.get(..=index as usize) else {
+            return Ok(None);
+        };
+        let paras = prefix.iter().filter(|b| b.as_para().is_some()).count();
+        Ok(Some(if blocks[index as usize].as_para().is_some() {
+            format!("/body/p[{paras}]")
+        } else {
+            format!("/body/table[{}]", prefix.len() - paras)
+        }))
     }
 
     pub(super) fn remove(doc: &mut Doc, path: &str, steps: &[Step]) -> Result<Value, CliError> {
         let (i, len, table) = block(doc, path, steps)?;
-        let blocks = doc.inspect()?["blocks"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let at = blocks
-            .iter()
-            .position(|b| b["index"].as_u64() == Some(i))
-            .unwrap_or(0);
+        let blocks = view::word::blocks(doc)?;
+        let at = i as usize;
+        // The engine joins paragraphs like a keyboard Delete and keeps the
+        // first mark's formatting. Removing a whole block by path must retain
+        // the surviving neighbour's style, list, alignment and typing mark.
+        let count = blocks.len();
+        let next = blocks
+            .get(at + 1)
+            .and_then(|b| b.as_para())
+            .map(|p| (p.props.clone(), p.mark.clone()));
+        let prev_len = at
+            .checked_sub(1)
+            .and_then(|j| blocks[j].as_para())
+            .map(|p| p.len() as u64);
         let mut log = Log::new(doc);
         if table {
             log.run(
@@ -471,18 +575,29 @@ mod word {
                 json!({"pos": {"story": "body", "path": [i, 0, 0, 0], "off": 0}}),
             )?;
             log.run("table.deleteTable", json!({}))?;
-        } else if let Some(next) = blocks.get(at + 1).filter(|b| b["type"] != "table") {
-            log.run("select.range", json!({"anchor": pos(i, 0), "focus": pos(next["index"].as_u64().unwrap_or(i + 1), 0)}))?;
+        } else if let Some((props, mark)) = next {
+            log.run(
+                "select.range",
+                json!({"anchor": pos(i, 0), "focus": pos(i + 1, 0)}),
+            )?;
             log.run("text.delete", json!({}))?;
-        } else if let Some(prev) = at
-            .checked_sub(1)
-            .and_then(|p| blocks.get(p))
-            .filter(|b| b["type"] != "table")
-        {
-            let (pi, pl) = (
-                prev["index"].as_u64().unwrap_or(0),
-                prev["len"].as_u64().unwrap_or(0),
-            );
+            // Track Changes can retain the paragraph as a marked deletion.
+            if let Doc::Word(session) = &mut *log.doc
+                && session.doc.body.len() == count - 1
+            {
+                let survivor = session
+                    .doc
+                    .para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(at))
+                    .map_err(|e| CliError::new("engine", e.to_string()))?;
+                if survivor.props != props || survivor.mark != mark {
+                    survivor.props = props;
+                    survivor.mark = mark;
+                    survivor.touch();
+                    session.relayout();
+                }
+            }
+        } else if let Some(pl) = prev_len {
+            let pi = i - 1;
             log.run(
                 "select.range",
                 json!({"anchor": pos(pi, pl), "focus": pos(i, len)}),
@@ -496,7 +611,7 @@ mod word {
             )?;
             log.run("text.delete", json!({}))?;
         }
-        Ok(reply(path, log, json!({})))
+        Ok(reply(path, log, None))
     }
 }
 
@@ -504,10 +619,13 @@ mod word {
 
 mod sheet {
     use super::*;
+    use gridcraft_engine::core::{MAX_COLS, MAX_ROWS};
 
     const CELL_PROPS: &[&str] = &[
         "value",
+        "text",
         "values",
+        "literal",
         "bold",
         "italic",
         "underline",
@@ -522,13 +640,104 @@ mod sheet {
     ];
     const SHEET_PROPS: &[&str] = &["name", "tabColor"];
 
-    fn sheet_name(doc: &mut Doc, step: &Step) -> Result<String, CliError> {
-        let p = match step.index {
-            Some(n) => format!("/sheet[{n}]"),
-            None => format!("/{}", step.name),
+    fn scalar(value: &Value) -> bool {
+        !matches!(value, Value::Object(_) | Value::Array(_))
+    }
+
+    /// The engine takes only a starting cell. Check the user's explicit
+    /// rectangle as well as the sheet boundaries before dispatch.
+    fn check_values(address: &view::sheet::Address, values: &Value) -> Result<(), CliError> {
+        let bad = || {
+            CliError::new(
+                "invalid_params",
+                "values must be a nonempty list of nonempty rows of strings, numbers, booleans or null",
+            )
         };
-        let v = view::get(doc, &p)?;
-        Ok(v["sheet"]["name"].as_str().unwrap_or_default().to_string())
+        let range = address.bounds;
+        let (height, width) = if address.explicit {
+            (range.height(), range.width())
+        } else {
+            (MAX_ROWS - range.start.row, MAX_COLS - range.start.col)
+        };
+        let rows = values
+            .as_array()
+            .filter(|r| !r.is_empty())
+            .ok_or_else(bad)?;
+        let overflow = || {
+            CliError::new(
+                "invalid_params",
+                format!(
+                    "values exceed {} (at most {height} rows and {width} columns)",
+                    address.a1()
+                ),
+            )
+            .suggest("choose a larger range or a single starting cell with room for every value")
+        };
+        if rows.len() > height as usize {
+            return Err(overflow());
+        }
+        for row in rows {
+            let cells = row.as_array().filter(|r| !r.is_empty()).ok_or_else(bad)?;
+            if cells.len() > width as usize {
+                return Err(overflow());
+            }
+            if !cells.iter().all(scalar) {
+                return Err(bad());
+            }
+        }
+        Ok(())
+    }
+
+    fn write_cells(
+        log: &mut Log<'_>,
+        sheet: &str,
+        address: &view::sheet::Address,
+        props: &Map<String, Value>,
+    ) -> Result<(), CliError> {
+        let start = address.bounds.start.a1();
+        if props.contains_key("literal") && !props.contains_key("values") {
+            return Err(CliError::new(
+                "invalid_params",
+                "literal needs values:=[[…]]; use text= for one literal string",
+            ));
+        }
+        match (props.get("value"), props.get("text"), props.get("values")) {
+            (None, None, None) => {}
+            (Some(v), None, None) if !address.explicit && scalar(v) => {
+                log.run(
+                    "cell.set",
+                    json!({"sheet": sheet, "cell": start, "input": as_text(v)}),
+                )?;
+            }
+            (None, Some(Value::String(text)), None) if !address.explicit => {
+                log.run(
+                    "range.setValues",
+                    json!({
+                        "sheet": sheet, "range": start, "values": [[text]], "parse": "literal",
+                    }),
+                )?;
+            }
+            (None, None, Some(values)) => {
+                check_values(address, values)?;
+                let literal = props
+                    .get("literal")
+                    .map(|v| as_bool("literal", v))
+                    .transpose()?
+                    .unwrap_or(false);
+                let mut params = json!({"sheet": sheet, "range": start, "values": values});
+                if literal {
+                    params["parse"] = json!("literal");
+                }
+                log.run("range.setValues", params)?;
+            }
+            _ => {
+                return Err(CliError::new(
+                    "invalid_params",
+                    "choose exactly one: value= for one scalar, text= for one literal string, or values:=[[…]] for a range",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn set(
@@ -537,12 +746,10 @@ mod sheet {
         steps: &[Step],
         props: &Map<String, Value>,
     ) -> Result<Value, CliError> {
-        let name = sheet_name(doc, &steps[0])?;
+        let view::sheet::Target { name, address, .. } = view::sheet::resolve(doc, path, steps)?;
         let mut log = Log::new(doc);
-        if steps.len() == 1 {
-            if let Some(p) = props.keys().find(|k| !SHEET_PROPS.contains(&k.as_str())) {
-                return Err(unsupported("a sheet", p, SHEET_PROPS));
-            }
+        let Some(address) = address else {
+            check_props("a sheet", props, SHEET_PROPS)?;
             // The tab colour first: renaming changes the name the sheet is found by.
             if let Some(v) = props.get("tabColor") {
                 log.run(
@@ -553,46 +760,14 @@ mod sheet {
             if let Some(v) = props.get("name") {
                 log.run("sheet.rename", json!({"sheet": name, "name": as_text(v)}))?;
             }
-            return Ok(reply(path, log, json!({})));
-        }
-        if steps.len() != 2 {
-            return Err(CliError::new(
-                "invalid_path",
-                "spreadsheet paths are /Sheet, /Sheet/A1 or /Sheet/A1:C3",
-            ));
-        }
-        let range = steps[1].name.to_ascii_uppercase();
-        if let Some(p) = props.keys().find(|k| !CELL_PROPS.contains(&k.as_str())) {
-            return Err(unsupported("a cell", p, CELL_PROPS));
-        }
-        let start = range.split(':').next().unwrap_or(&range).to_string();
-        if let Some(v) = props.get("value") {
-            if range.contains(':') {
-                return Err(CliError::new(
-                    "invalid_params",
-                    "a range takes values:=[[…]]; value= is for one cell",
-                ));
-            }
-            log.run(
-                "cell.set",
-                json!({"sheet": name, "cell": start, "input": as_text(v)}),
-            )?;
-        }
-        if let Some(v) = props.get("values") {
-            if !v.is_array() {
-                return Err(CliError::new(
-                    "invalid_params",
-                    "values is a list of rows: values:='[[1,2],[3,4]]'",
-                ));
-            }
-            log.run(
-                "range.setValues",
-                json!({"sheet": name, "range": start, "values": v}),
-            )?;
-        }
+            return Ok(reply(path, log, None));
+        };
+        check_props("a cell", props, CELL_PROPS)?;
+        write_cells(&mut log, &name, &address, props)?;
+        let range = address.a1();
         let formats: Vec<(&String, &Value)> = props
             .iter()
-            .filter(|(k, _)| !matches!(k.as_str(), "value" | "values"))
+            .filter(|(k, _)| !matches!(k.as_str(), "value" | "text" | "values" | "literal"))
             .collect();
         if !formats.is_empty() {
             log.run("sheet.activate", json!({"sheet": name}))?;
@@ -651,12 +826,12 @@ mod sheet {
             }
         }
         let node = view::get(log.doc, &format!("/{name}/{range}"))?;
-        Ok(reply(path, log, json!({"node": node})))
+        Ok(reply(path, log, Some(node)))
     }
 
     pub(super) fn add(
         doc: &mut Doc,
-        parent: &str,
+        _parent: &str,
         steps: &[Step],
         kind: &str,
         at: &Position,
@@ -669,39 +844,42 @@ mod sheet {
             )
             .suggest("cells already exist: change them with set /Sheet1/A1 value=…"));
         }
+        check_props("a new sheet", props, &["name"])?;
         let mut p = json!({});
         if let Some(n) = props.get("name") {
             p["name"] = json!(as_text(n));
         }
-        if let Position::Index(n) = at {
-            p["before"] = json!(n.saturating_sub(1));
-        }
+        let count = view::sheet::workbook(doc)?.sheets.len();
+        let before = at.insertion_index(count, |path| {
+            let anchor = view::sheet::resolve(doc, path, &view::parse_path(path)?)?;
+            if anchor.address.is_some() {
+                return Err(CliError::new(
+                    "invalid_path",
+                    "anchor a sheet as /Sheet1 or /sheet[N]",
+                ));
+            }
+            Ok(anchor.index)
+        })?;
+        p["before"] = json!(before);
         let mut log = Log::new(doc);
-        log.run("home.insertSheet", p)?;
-        let _ = parent;
-        let tree = log.doc.inspect()?;
-        let active = tree["activeSheet"].as_u64().unwrap_or(0) as usize;
-        let name = tree["sheets"][active]["name"]
+        let result = log.run("home.insertSheet", p)?;
+        let name = result["name"]
             .as_str()
-            .unwrap_or_default()
-            .to_string();
-        Ok(reply(&format!("/{name}"), log, json!({})))
+            .ok_or_else(|| CliError::new("engine", "the new sheet has no name"))?;
+        Ok(reply(&format!("/{name}"), log, None))
     }
 
     pub(super) fn remove(doc: &mut Doc, path: &str, steps: &[Step]) -> Result<Value, CliError> {
-        let name = sheet_name(doc, &steps[0])?;
+        let view::sheet::Target { name, address, .. } = view::sheet::resolve(doc, path, steps)?;
         let mut log = Log::new(doc);
-        match steps.get(1) {
+        match address {
             None => log.run("home.deleteSheet", json!({"sheet": name}))?,
             Some(cells) => {
                 log.run("sheet.activate", json!({"sheet": name}))?;
-                log.run(
-                    "edit.clearContents",
-                    json!({"range": cells.name.to_ascii_uppercase()}),
-                )?
+                log.run("edit.clearContents", json!({"range": cells.a1()}))?
             }
         };
-        Ok(reply(path, log, json!({})))
+        Ok(reply(path, log, None))
     }
 }
 
@@ -729,17 +907,10 @@ mod slides {
     ];
 
     /// (0-based slide index, shape id) of `/slide[N]` or `/slide[N]/shape[M]`.
-    fn target(doc: &mut Doc, path: &str, steps: &[Step]) -> Result<(u64, Option<Value>), CliError> {
-        let node = view::get(doc, path)?;
-        let slide = steps[0].index.unwrap_or(1) as u64 - 1;
-        Ok((
-            slide,
-            if steps.len() > 1 {
-                node.get("id").cloned()
-            } else {
-                None
-            },
-        ))
+    fn target(doc: &Doc, path: &str, steps: &[Step]) -> Result<(usize, Option<Value>), CliError> {
+        let (slide, shape) = view::slides::resolve(doc, path, steps)?;
+        let deck = view::slides::deck(doc)?;
+        Ok((slide, shape.map(|j| json!(deck.slides[slide].shapes[j].id))))
     }
 
     /// Replace a shape's text: enter it, select everything, type, leave.
@@ -748,8 +919,7 @@ mod slides {
         let current = log.run("text.get", json!({"id": id}))?;
         let paras = current["paragraphs"]
             .as_array()
-            .cloned()
-            .unwrap_or_default();
+            .map_or(&[][..], Vec::as_slice);
         let last = paras.len().saturating_sub(1);
         let last_len = paras.last().map_or(0, |p| {
             p.get("text")
@@ -777,22 +947,17 @@ mod slides {
             set_text(log, id, &as_text(t))?;
         }
         let ids = json!([id]);
-        if ["x", "y", "w", "h"].iter().any(|k| props.contains_key(*k)) {
-            let full = log.run("shape.inspect", json!({"id": id}))?;
-            let b = full
-                .get("box")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let cur = |i: usize| b.get(i).and_then(Value::as_f64).unwrap_or(0.0);
-            let get = |k: &str, i: usize| {
-                props
-                    .get(k)
-                    .map(|v| as_num(k, v))
-                    .transpose()
-                    .map(|v| v.unwrap_or(cur(i)))
-            };
-            log.run("shape.setBounds", json!({"x": get("x", 0)?, "y": get("y", 1)?, "w": get("w", 2)?, "h": get("h", 3)?, "ids": ids}))?;
+        let mut bounds = json!({"ids":ids});
+        let mut moved = false;
+        for key in ["x", "y", "w", "h"] {
+            if let Some(value) = props.get(key) {
+                bounds[key] = json!(as_num(key, value)?);
+                moved = true;
+            }
+        }
+        // The engine preserves unspecified dimensions, including inherited placeholder geometry.
+        if moved {
+            log.run("shape.setBounds", bounds)?;
         }
         if let Some(n) = props.get("name") {
             log.run("shape.rename", json!({"name": as_text(n), "id": id}))?;
@@ -843,7 +1008,7 @@ mod slides {
         let (slide, shape) = target(doc, path, steps)?;
         let mut log = Log::new(doc);
         log.run("slide.go", json!({"index": slide}))?;
-        match shape {
+        let node = match shape {
             None => {
                 for (k, v) in props {
                     match k.as_str() {
@@ -861,11 +1026,15 @@ mod slides {
                         other => return Err(unsupported("a slide", other, SLIDE_PROPS)),
                     };
                 }
+                view::get(log.doc, path)?
             }
-            Some(id) => apply_shape(&mut log, &id, props)?,
-        }
-        let node = view::get(log.doc, path)?;
-        Ok(reply(path, log, json!({"node": node})))
+            Some(id) => {
+                apply_shape(&mut log, &id, props)?;
+                // A rename can invalidate the name used in the original selector.
+                view::get(log.doc, &format!("/slide[{}]/shape[@id={id}]", slide + 1))?
+            }
+        };
+        Ok(reply(path, log, Some(node)))
     }
 
     pub(super) fn add(
@@ -878,24 +1047,8 @@ mod slides {
     ) -> Result<Value, CliError> {
         match (kind, steps.len()) {
             ("slide", 0) => {
-                let count = view::get(doc, "/")?["slides"]
-                    .as_array()
-                    .map_or(0, Vec::len);
-                let at = match at {
-                    Position::End => count,
-                    Position::Index(n) => n.saturating_sub(1).min(count),
-                    Position::After(p) | Position::Before(p) => {
-                        let s = view::parse_path(p)?;
-                        let n = s.first().and_then(|s| s.index).ok_or_else(|| {
-                            CliError::new("invalid_path", "anchor a slide as /slide[N]")
-                        })?;
-                        if matches!(at, Position::After(_)) {
-                            n
-                        } else {
-                            n - 1
-                        }
-                    }
-                };
+                let count = view::slides::deck(doc)?.slides.len();
+                let at = at.numbered_index(count, "slide")?;
                 let mut p = json!({"at": at});
                 for (k, v) in props {
                     match k.as_str() {
@@ -911,14 +1064,11 @@ mod slides {
                 }
                 let mut log = Log::new(doc);
                 log.run("slide.new", p)?;
-                Ok(reply(&format!("/slide[{}]", at + 1), log, json!({})))
+                Ok(reply(&format!("/slide[{}]", at + 1), log, None))
             }
             ("textbox" | "text" | "shape", 1) if steps[0].name == "slide" => {
+                check_props("a text box", props, SHAPE_PROPS)?;
                 let (slide, _) = target(doc, parent, steps)?;
-                let before: Vec<Value> = view::get(doc, parent)?["shapes"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
                 let mut log = Log::new(doc);
                 log.run("slide.go", json!({"index": slide}))?;
                 let num = |k: &str, d: f64| {
@@ -935,27 +1085,25 @@ mod slides {
                     num("h", 60.0)?
                 ]);
                 let text = props.get("text").map(as_text).unwrap_or_default();
-                log.run("insert.textBox", json!({"rect": rect, "text": text}))?;
-                let after: Vec<Value> = view::get(log.doc, parent)?["shapes"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                let added = after
+                let result = log.run("insert.textBox", json!({"rect": rect, "text": text}))?;
+                let id = &result["id"];
+                let added = view::slides::deck(log.doc)?.slides[slide]
+                    .shapes
                     .iter()
-                    .position(|s| !before.iter().any(|b| b["id"] == s["id"]));
-                let path =
-                    added.map_or(parent.to_string(), |m| format!("{parent}/shape[{}]", m + 1));
-                if let Some(id) = added.and_then(|m| after[m].get("id").cloned()) {
-                    let rest: Map<String, Value> = props
-                        .iter()
-                        .filter(|(k, _)| !matches!(k.as_str(), "text" | "x" | "y" | "w" | "h"))
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    if !rest.is_empty() {
-                        apply_shape(&mut log, &id, &rest)?;
-                    }
+                    .position(|sh| *id == sh.id.0)
+                    .ok_or_else(|| {
+                        CliError::new("engine", "the new text box could not be located")
+                    })?;
+                let path = format!("{parent}/shape[{}]", added + 1);
+                let rest: Map<String, Value> = props
+                    .iter()
+                    .filter(|(k, _)| !matches!(k.as_str(), "text" | "x" | "y" | "w" | "h"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if !rest.is_empty() {
+                    apply_shape(&mut log, id, &rest)?;
                 }
-                Ok(reply(&path, log, json!({})))
+                Ok(reply(&path, log, None))
             }
             _ => Err(CliError::new(
                 "invalid_params",
@@ -975,7 +1123,7 @@ mod slides {
                 log.run("edit.delete", json!({"ids": [id]}))?
             }
         };
-        Ok(reply(path, log, json!({})))
+        Ok(reply(path, log, None))
     }
 }
 
@@ -984,9 +1132,8 @@ mod slides {
 mod pdf {
     use super::*;
 
-    fn page(doc: &mut Doc, path: &str, steps: &[Step]) -> Result<u64, CliError> {
-        view::get(doc, path)?;
-        Ok(steps[0].index.unwrap_or(1) as u64)
+    fn page(doc: &Doc, path: &str, steps: &[Step]) -> Result<usize, CliError> {
+        view::numbered(path, steps, "page", view::page_count(doc)?)
     }
 
     pub(super) fn set(
@@ -999,15 +1146,25 @@ mod pdf {
         let mut log = Log::new(doc);
         for (k, v) in props {
             match k.as_str() {
-                "rotate" | "rotation" => log.run(
-                    "page_rotate",
-                    json!({"pages": [n], "degrees": as_num(k, v)? as i64}),
-                )?,
+                "rotate" | "rotation" => {
+                    let degrees = as_num(k, v)?;
+                    if props.len() != 1 || degrees % 90.0 != 0.0 || degrees.abs() > i32::MAX as f64
+                    {
+                        return Err(CliError::new(
+                            "invalid_params",
+                            "give one rotation in multiples of 90 degrees",
+                        ));
+                    }
+                    log.run(
+                        "page_rotate",
+                        json!({"pages":[n], "degrees":degrees as i32}),
+                    )?
+                }
                 other => return Err(unsupported("a page", other, &["rotate"])),
             };
         }
         let node = view::get(log.doc, path)?;
-        Ok(reply(path, log, json!({"node": node})))
+        Ok(reply(path, log, Some(node)))
     }
 
     pub(super) fn add(
@@ -1020,20 +1177,7 @@ mod pdf {
     ) -> Result<Value, CliError> {
         match (kind, steps.len()) {
             ("page", 0) => {
-                let count = doc.inspect()?["pages"].as_array().map_or(0, Vec::len) as u64;
-                let anchor = |p: &str| -> Result<u64, CliError> {
-                    view::parse_path(p)?
-                        .first()
-                        .and_then(|s| s.index)
-                        .map(|n| n as u64)
-                        .ok_or_else(|| CliError::new("invalid_path", "anchor a page as /page[N]"))
-                };
-                let at = match at {
-                    Position::End => count + 1,
-                    Position::Index(n) => (*n as u64).min(count + 1),
-                    Position::After(p) => anchor(p)? + 1,
-                    Position::Before(p) => anchor(p)?,
-                };
+                let at = at.numbered_index(view::page_count(doc)?, "page")? + 1;
                 let mut p = json!({"at": at});
                 for (k, v) in props {
                     match k.as_str() {
@@ -1045,9 +1189,39 @@ mod pdf {
                 }
                 let mut log = Log::new(doc);
                 log.run("page_insert_blank", p)?;
-                Ok(reply(&format!("/page[{at}]"), log, json!({})))
+                Ok(reply(&format!("/page[{at}]"), log, None))
             }
             ("text", 1) if steps[0].name == "page" => {
+                check_props(
+                    "PDF text",
+                    props,
+                    &[
+                        "text",
+                        "x",
+                        "y",
+                        "at",
+                        "rect",
+                        "width",
+                        "size",
+                        "font",
+                        "bold",
+                        "italic",
+                        "color",
+                        "align",
+                        "aligns",
+                        "char_spacing",
+                    ],
+                )?;
+                let xy = props.contains_key("x") || props.contains_key("y");
+                let rect = props.contains_key("rect");
+                if (xy && props.contains_key("at"))
+                    || (rect && (xy || props.contains_key("at") || props.contains_key("width")))
+                {
+                    return Err(CliError::new(
+                        "invalid_params",
+                        "choose x/y, at or rect for PDF text placement",
+                    ));
+                }
                 let n = page(doc, parent, steps)?;
                 let mut p: Map<String, Value> = props
                     .iter()
@@ -1070,7 +1244,7 @@ mod pdf {
                 }
                 let mut log = Log::new(doc);
                 log.run("page_add_text", Value::Object(p))?;
-                Ok(reply(parent, log, json!({})))
+                Ok(reply(parent, log, None))
             }
             _ => Err(CliError::new(
                 "invalid_params",
@@ -1086,6 +1260,6 @@ mod pdf {
         let n = page(doc, path, steps)?;
         let mut log = Log::new(doc);
         log.run("page_delete", json!({"pages": [n]}))?;
-        Ok(reply(path, log, json!({})))
+        Ok(reply(path, log, None))
     }
 }

@@ -2,11 +2,16 @@
 //!
 //! Paths are 1-based and follow the document's own structure:
 //! - documents: `/body/p[N]` (N-th paragraph), `/body/table[N]`, `/body/block[N]` (any block)
+//! - table contents: `/body/table[N]/row[R]/cell[C]`, optionally followed by `/p[P]`
 //! - spreadsheets: `/Sheet1`, `/Sheet1/B2`, `/Sheet1/A1:C10` (a sheet may also be `sheet[N]`)
 //! - presentations: `/slide[N]`, `/slide[N]/shape[M]`, `/slide[N]/shape[@id=ID]`
 //! - PDF: `/page[N]`
 //!
 //! `/` is the whole document.
+
+pub(crate) mod sheet;
+pub(crate) mod slides;
+pub(crate) mod word;
 
 use serde_json::{Value, json};
 
@@ -21,12 +26,28 @@ pub struct Step {
     pub attr: Option<(String, String)>,
 }
 
+impl Step {
+    fn is_plain(&self) -> bool {
+        self.index.is_none() && self.attr.is_none()
+    }
+
+    pub(crate) fn is_literal(&self, name: &str) -> bool {
+        self.name == name && self.is_plain()
+    }
+}
+
 pub fn parse_path(path: &str) -> Result<Vec<Step>, CliError> {
     if !path.starts_with('/') {
         return Err(bad_path(path, "a path starts with `/`"));
     }
+    if path == "/" {
+        return Ok(Vec::new());
+    }
     let mut steps = Vec::new();
-    for part in path.split('/').filter(|p| !p.is_empty()) {
+    for part in path[1..].split('/') {
+        if part.is_empty() {
+            return Err(bad_path(path, "a path step cannot be empty"));
+        }
         let (name, rest) = match part.find('[') {
             Some(i) if part.ends_with(']') => (&part[..i], Some(&part[i + 1..part.len() - 1])),
             Some(_) => return Err(bad_path(path, "unclosed `[`")),
@@ -66,7 +87,7 @@ fn bad_path(path: &str, why: &str) -> CliError {
         .suggest("run `weave-office view <file> outline` to see the paths in a document")
 }
 
-fn out_of_range(what: &str, n: usize, count: usize) -> CliError {
+pub(crate) fn out_of_range(what: &str, n: usize, count: usize) -> CliError {
     let range = if count == 0 {
         format!("there are no {what}s")
     } else {
@@ -77,306 +98,107 @@ fn out_of_range(what: &str, n: usize, count: usize) -> CliError {
 
 /// The node at `path`.
 pub fn get(doc: &mut Doc, path: &str) -> Result<Value, CliError> {
+    get_with(doc, path, None)
+}
+
+pub(crate) fn get_with(
+    doc: &mut Doc,
+    path: &str,
+    lookup: Option<&mut word::Lookup>,
+) -> Result<Value, CliError> {
     let steps = parse_path(path)?;
     if steps.is_empty() {
         return doc.inspect();
     }
     match doc.kind() {
-        Kind::Word => word_get(doc, path, &steps),
-        Kind::Sheet => sheet_get(doc, path, &steps),
-        Kind::Slides => slides_get(doc, path, &steps),
+        Kind::Word => word::get(doc, path, &steps, lookup),
+        Kind::Sheet => sheet::get(doc, path, &steps),
+        Kind::Slides => slides::get(doc, path, &steps),
         Kind::Pdf => pdf_get(doc, path, &steps),
     }
 }
 
-// ------------------------------------------------------------------ documents
-
-fn word_blocks(doc: &mut Doc) -> Result<Vec<Value>, CliError> {
-    Ok(doc
-        .inspect()?
-        .get("blocks")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default())
-}
-
-fn is_table(b: &Value) -> bool {
-    b.get("type").and_then(Value::as_str) == Some("table")
-}
-
-fn word_get(doc: &mut Doc, path: &str, steps: &[Step]) -> Result<Value, CliError> {
-    let blocks = word_blocks(doc)?;
-    if steps[0].name != "body" {
-        return Err(bad_path(path, "document paths start with /body"));
-    }
-    let Some(step) = steps.get(1) else {
-        return Ok(json!({"path": "/body", "blocks": blocks}));
+/// Validate a single numbered child. Also used for insertion anchors so a
+/// misplaced page/slide selector cannot silently change the insertion point.
+pub(crate) fn numbered(
+    path: &str,
+    steps: &[Step],
+    what: &str,
+    count: usize,
+) -> Result<usize, CliError> {
+    let [s] = steps else {
+        return Err(bad_path(path, &format!("expected /{what}[N]")));
     };
-    if steps.len() > 2 {
-        return Err(bad_path(
-            path,
-            "document paths go one level below /body (p, table or block)",
-        ));
-    }
-    let n = step
+    let n = s
         .index
-        .ok_or_else(|| bad_path(path, "say which one, e.g. p[1]"))?;
-    let (what, list): (&str, Vec<&Value>) = match step.name.as_str() {
-        "p" | "paragraph" => (
-            "paragraph",
-            blocks.iter().filter(|b| !is_table(b)).collect(),
-        ),
-        "table" | "tbl" => ("table", blocks.iter().filter(|b| is_table(b)).collect()),
-        "block" => ("block", blocks.iter().collect()),
-        other => {
-            return Err(bad_path(
-                path,
-                &format!("unknown element `{other}` (use p, table or block)"),
-            ));
-        }
-    };
-    let node = list
-        .get(n - 1)
-        .ok_or_else(|| out_of_range(what, n, list.len()))?;
-    let mut node = (*node).clone();
-    node["path"] = json!(format!(
-        "/body/{}[{n}]",
-        if what == "paragraph" { "p" } else { what }
-    ));
-    Ok(node)
-}
-
-// ------------------------------------------------------------------ spreadsheets
-
-fn sheet_names(doc: &mut Doc) -> Result<Vec<String>, CliError> {
-    Ok(doc
-        .inspect()?
-        .get("sheets")
-        .and_then(Value::as_array)
-        .map(|s| {
-            s.iter()
-                .filter_map(|x| x.get("name").and_then(Value::as_str).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default())
-}
-
-/// The sheet a step names: `Sheet1` or `sheet[2]`.
-fn sheet_of(doc: &mut Doc, step: &Step) -> Result<(String, Value), CliError> {
-    let tree = doc.inspect()?;
-    let sheets = tree
-        .get("sheets")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let found = match (step.name.as_str(), step.index) {
-        ("sheet", Some(n)) => sheets
-            .get(n - 1)
-            .cloned()
-            .ok_or_else(|| out_of_range("sheet", n, sheets.len()))?,
-        (name, None) => sheets
-            .iter()
-            .find(|s| {
-                s.get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|x| x.eq_ignore_ascii_case(name))
-            })
-            .cloned()
-            .ok_or_else(|| {
-                let names: Vec<String> = sheets
-                    .iter()
-                    .filter_map(|s| s.get("name").and_then(Value::as_str).map(str::to_string))
-                    .collect();
-                CliError::new("not_found", format!("no sheet named `{name}`"))
-                    .suggest(format!("sheets: {}", names.join(", ")))
-                    .with_candidates(names)
-            })?,
-        _ => {
-            return Err(CliError::new(
-                "invalid_path",
-                "name a sheet as /Sheet1 or /sheet[1]",
-            ));
-        }
-    };
-    let name = found
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    Ok((name, found))
-}
-
-fn sheet_get(doc: &mut Doc, path: &str, steps: &[Step]) -> Result<Value, CliError> {
-    let (name, summary) = sheet_of(doc, &steps[0])?;
-    match steps.get(1) {
-        None => {
-            let values = doc.execute("sheet.read", json!({"sheet": name}))?;
-            Ok(
-                json!({"path": format!("/{name}"), "sheet": summary, "values": values.get("values").cloned().unwrap_or_default(), "range": values.get("range").cloned().unwrap_or_default()}),
-            )
-        }
-        Some(cell) if steps.len() == 2 => {
-            let a1 = cell.name.to_ascii_uppercase();
-            if a1.contains(':') {
-                let mut v = doc.execute("sheet.read", json!({"sheet": name, "range": a1}))?;
-                v["path"] = json!(format!("/{name}/{a1}"));
-                Ok(v)
-            } else {
-                let mut v = doc.execute("cell.get", json!({"sheet": name, "cell": a1}))?;
-                v["path"] = json!(format!("/{name}/{a1}"));
-                Ok(v)
-            }
-        }
-        _ => Err(bad_path(
-            path,
-            "spreadsheet paths are /Sheet, /Sheet/A1 or /Sheet/A1:C3",
-        )),
-    }
-}
-
-// ------------------------------------------------------------------ presentations
-
-fn slide_count(doc: &mut Doc) -> Result<usize, CliError> {
-    Ok(doc
-        .inspect()?
-        .get("slides")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len))
-}
-
-fn slides_get(doc: &mut Doc, path: &str, steps: &[Step]) -> Result<Value, CliError> {
-    if steps[0].name != "slide" {
-        return Err(bad_path(path, "presentation paths start with /slide[N]"));
-    }
-    let n = steps[0]
-        .index
-        .ok_or_else(|| bad_path(path, "say which slide, e.g. /slide[1]"))?;
-    let count = slide_count(doc)?;
+        .filter(|_| s.name == what)
+        .ok_or_else(|| bad_path(path, &format!("expected /{what}[N]")))?;
     if n > count {
-        return Err(out_of_range("slide", n, count));
+        return Err(out_of_range(what, n, count));
     }
-    let mut slide = doc.execute("slide.inspect", json!({"index": n - 1}))?;
-    let Some(step) = steps.get(1) else {
-        slide["path"] = json!(format!("/slide[{n}]"));
-        return Ok(slide);
-    };
-    if step.name != "shape" || steps.len() > 2 {
-        return Err(bad_path(
-            path,
-            "below a slide, address shape[M] or shape[@id=ID]",
-        ));
-    }
-    let shapes = slide
-        .get("shapes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let (m, summary) = match (&step.attr, step.index) {
-        (Some((k, v)), _) if k == "id" || k == "name" => shapes
-            .iter()
-            .enumerate()
-            .find(|(_, s)| {
-                s.get(k.as_str())
-                    .is_some_and(|x| x.as_str().map_or_else(|| x.to_string(), str::to_string) == *v)
-            })
-            .map(|(i, s)| (i + 1, s.clone()))
-            .ok_or_else(|| {
-                CliError::new("not_found", format!("no shape with {k}={v} on slide {n}"))
-            })?,
-        (_, Some(m)) => (
-            m,
-            shapes
-                .get(m - 1)
-                .cloned()
-                .ok_or_else(|| out_of_range("shape", m, shapes.len()))?,
-        ),
-        _ => {
-            return Err(bad_path(
-                path,
-                "say which shape: shape[1] or shape[@id=258]",
-            ));
-        }
-    };
-    let id = summary.get("id").cloned().unwrap_or_default();
-    // The slide's summary (id, kind, name, text, box) first, the engine's full shape after.
-    let mut full = summary.clone();
-    if let Ok(detail) = doc.execute("shape.inspect", json!({"id": id})) {
-        full["detail"] = detail.get("shape").cloned().unwrap_or(detail);
-    }
-    full["path"] = json!(format!("/slide[{n}]/shape[{m}]"));
-    Ok(full)
+    Ok(n)
 }
 
 // ------------------------------------------------------------------ PDF
 
+pub(crate) fn page_count(doc: &Doc) -> Result<usize, CliError> {
+    Ok(doc.pdf_document()?.info.pages.len())
+}
+
 fn pdf_get(doc: &mut Doc, path: &str, steps: &[Step]) -> Result<Value, CliError> {
-    if steps[0].name != "page" || steps.len() > 1 {
-        return Err(bad_path(path, "PDF paths are /page[N]"));
-    }
-    let n = steps[0]
-        .index
-        .ok_or_else(|| bad_path(path, "say which page, e.g. /page[1]"))?;
-    let tree = doc.inspect()?;
-    let pages = tree
-        .get("pages")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut page = pages
+    let n = numbered(path, steps, "page", page_count(doc)?)?;
+    let p = doc
+        .pdf_document()?
+        .info
+        .pages
         .get(n - 1)
-        .cloned()
-        .ok_or_else(|| out_of_range("page", n, pages.len()))?;
-    let text = doc.execute("text_extract", json!({"pages": [n]}))?;
+        .ok_or_else(|| CliError::new("engine", "no PDF page"))?;
+    let mut page = json!({"page":n, "label":p.label, "width":p.width, "height":p.height,
+                          "rotation":p.rotation, "path":format!("/page[{n}]")});
+    let mut text = doc.execute("text_extract", json!({"pages":[n]}))?;
     page["text"] = text
-        .get("pages")
-        .and_then(|p| p.get(0))
-        .and_then(|p| p.get("text"))
-        .cloned()
+        .get_mut("pages")
+        .and_then(|p| p.get_mut(0))
+        .and_then(|p| p.get_mut("text"))
+        .map(Value::take)
         .unwrap_or_default();
-    page["path"] = json!(format!("/page[{n}]"));
     Ok(page)
 }
 
 // ------------------------------------------------------------------ text and outline
 
 fn clip(s: &str, n: usize) -> String {
-    let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one_line.chars().count() > n {
-        format!("{}…", one_line.chars().take(n).collect::<String>())
-    } else {
-        one_line
+    let mut out = String::new();
+    let mut remaining = n;
+    let mut space = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            space = !out.is_empty();
+            continue;
+        }
+        if space && remaining > 0 {
+            out.push(' ');
+            remaining -= 1;
+            space = false;
+        }
+        if remaining == 0 {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+        remaining -= 1;
     }
+    out
 }
 
 /// Plain text for spreadsheets (tab-separated, one section per sheet) and presentations (one
 /// section per slide).
 pub fn text(doc: &mut Doc) -> Result<String, CliError> {
     match doc.kind() {
-        Kind::Sheet => {
-            let mut out = Vec::new();
-            for name in sheet_names(doc)? {
-                let v = doc.execute("sheet.read", json!({"sheet": name, "formatted": true}))?;
-                out.push(format!("## {name}"));
-                for row in v
-                    .get("values")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    let cells: Vec<String> = row
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(cell_text)
-                        .collect();
-                    out.push(cells.join("\t"));
-                }
-            }
-            Ok(out.join("\n"))
-        }
+        Kind::Sheet => sheet::text(doc),
         Kind::Slides => {
             let mut out = Vec::new();
-            for i in 0..slide_count(doc)? {
+            for i in 0..slides::deck(doc)?.slides.len() {
                 let s = doc.execute("slide.inspect", json!({"index": i}))?;
                 out.push(format!("## Slide {}", i + 1));
                 collect_shape_text(s.get("shapes"), &mut out);
@@ -407,55 +229,43 @@ fn collect_shape_text(shapes: Option<&Value>, out: &mut Vec<String>) {
     }
 }
 
-fn cell_text(v: &Value) -> String {
-    match v {
-        Value::Null => String::new(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
 /// One line per addressable node, each starting with its path.
 pub fn outline(doc: &mut Doc) -> Result<Vec<String>, CliError> {
     let mut lines = Vec::new();
     match doc.kind() {
         Kind::Word => {
             let (mut p, mut t) = (0, 0);
-            for b in word_blocks(doc)? {
-                if is_table(&b) {
-                    t += 1;
-                    let size = match (b.get("rows"), b.get("cols")) {
-                        (Some(r), Some(c)) => format!(" {}x{}", r, c),
-                        _ => String::new(),
-                    };
-                    lines.push(format!("/body/table[{t}]{size}"));
-                } else {
-                    p += 1;
-                    let style = b.get("style").and_then(Value::as_str).unwrap_or("");
-                    let text = b.get("text").and_then(Value::as_str).unwrap_or("");
-                    lines.push(format!("/body/p[{p}] ({style}) \"{}\"", clip(text, 80)));
+            for b in word::blocks(doc)? {
+                match b.as_ref() {
+                    wordcraft_doc::Block::Para(para) => {
+                        p += 1;
+                        let style = para.props.style.as_deref().unwrap_or("Normal");
+                        lines.push(format!(
+                            "/body/p[{p}] ({style}) \"{}\"",
+                            clip(&para.plain_text(), 80)
+                        ));
+                    }
+                    wordcraft_doc::Block::Table(table) => {
+                        t += 1;
+                        lines.push(format!(
+                            "/body/table[{t}] {}x{}",
+                            table.rows.len(),
+                            table.cols()
+                        ));
+                    }
                 }
             }
         }
         Kind::Sheet => {
-            let tree = doc.inspect()?;
-            for s in tree
-                .get("sheets")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                let name = s.get("name").and_then(Value::as_str).unwrap_or("");
+            for s in &sheet::workbook(doc)?.sheets {
                 let used = s
-                    .get("usedRange")
-                    .and_then(Value::as_str)
-                    .unwrap_or("empty");
-                let cells = s.get("cells").cloned().unwrap_or(json!(0));
-                lines.push(format!("/{name} used={used} cells={cells}"));
+                    .used_range()
+                    .map_or_else(|| "empty".to_string(), |r| r.a1());
+                lines.push(format!("/{} used={used} cells={}", s.name, s.cells.len()));
             }
         }
         Kind::Slides => {
-            for i in 0..slide_count(doc)? {
+            for i in 0..slides::deck(doc)?.slides.len() {
                 let s = doc.execute("slide.inspect", json!({"index": i}))?;
                 let layout = s.get("layout").and_then(Value::as_str).unwrap_or("");
                 let title = s.get("title").and_then(Value::as_str).unwrap_or("");
@@ -488,35 +298,16 @@ pub fn outline(doc: &mut Doc) -> Result<Vec<String>, CliError> {
             }
         }
         Kind::Pdf => {
-            let tree = doc.inspect()?;
-            let texts = doc.execute("text_extract", json!({}))?;
-            let texts = texts
-                .get("pages")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            for (i, p) in tree
-                .get("pages")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .enumerate()
-            {
-                let (w, h) = (
-                    p.get("width").and_then(Value::as_f64).unwrap_or(0.0),
-                    p.get("height").and_then(Value::as_f64).unwrap_or(0.0),
-                );
-                let first = texts
-                    .get(i)
-                    .and_then(|t| t.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+            let pages = &doc.pdf_document()?.info.pages;
+            doc.pdf_text()?.for_each_page(|i, text| {
+                let (w, h) = (pages[i].width, pages[i].height);
                 lines.push(format!(
                     "/page[{}] {w:.0}x{h:.0}pt \"{}\"",
                     i + 1,
-                    clip(first, 60)
+                    clip(text, 60)
                 ));
-            }
+                Ok(())
+            })?;
         }
     }
     Ok(lines)

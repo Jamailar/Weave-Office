@@ -3,6 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
+mod disk;
+mod names;
+pub use disk::{CheckedTarget, DiskVersion, FileStamp, PublishError, StagedFile};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocumentKind {
     Text,
@@ -35,7 +39,11 @@ const TEXT_EXTENSIONS: &[&str] = &[
 impl DocumentKind {
     pub fn from_path(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-        match ext.as_str() {
+        Self::from_extension(&ext)
+    }
+
+    fn from_extension(ext: &str) -> Option<Self> {
+        match ext {
             "docx" | "docm" | "doc" | "odt" | "rtf" => Some(Self::Text),
             "xlsx" | "xlsm" | "xls" | "ods" | "csv" => Some(Self::Spreadsheet),
             "pptx" | "pptm" | "ppt" | "odp" => Some(Self::Presentation),
@@ -60,15 +68,21 @@ impl DocumentKind {
         }
     }
 
-    /// Whether this kind of document can be saved to `path`. Office documents and PDFs keep
-    /// their own format; a text file can be saved under any name, Markdown as Markdown.
+    /// A different extension does not convert bytes. Keep custom names for code and
+    /// data files while protecting formats that require an Office or PDF encoder.
     pub fn can_save_to(self, path: &Path) -> bool {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase);
         match self {
-            Self::PlainText => true,
+            Self::PlainText => {
+                ext.as_deref() == Some("csv")
+                    || !matches!(
+                        ext.as_deref().and_then(Self::from_extension),
+                        Some(Self::Text | Self::Spreadsheet | Self::Presentation | Self::Pdf)
+                    )
+            }
             Self::RichText => matches!(ext.as_deref(), Some("html" | "htm" | "xhtml" | "shtml")),
             Self::Markdown => matches!(
                 ext.as_deref(),
@@ -101,6 +115,14 @@ impl Tab {
     pub fn is_dirty(&self) -> bool {
         self.revision != self.saved_revision
     }
+
+    fn sync_dirty(&mut self, dirty: bool) {
+        if dirty && !self.is_dirty() {
+            self.revision = self.revision.saturating_add(1);
+        } else if !dirty {
+            self.saved_revision = self.revision;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +137,7 @@ pub struct Workspace {
     tabs: Vec<Tab>,
     active: Option<TabId>,
     next_id: u64,
+    name_hints: std::sync::OnceLock<names::Hints>,
 }
 impl Workspace {
     pub fn tabs(&self) -> &[Tab] {
@@ -126,33 +149,50 @@ impl Workspace {
     pub fn tab(&self, id: TabId) -> Option<&Tab> {
         self.tabs.iter().find(|tab| tab.id == id)
     }
+    /// A short discriminator for duplicate titles. Never change the
+    /// document's own title or the suggested filename when saving it.
+    pub fn name_hint(&self, id: TabId) -> Option<&str> {
+        self.name_hints
+            .get_or_init(|| names::hints(&self.tabs))
+            .get(&id)
+            .map(String::as_str)
+    }
     /// The editor owns dirty state; this is the workspace's display projection.
     pub fn sync_dirty(&mut self, id: TabId, dirty: bool) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-            if dirty && !tab.is_dirty() {
-                tab.revision = tab.revision.saturating_add(1);
-            } else if !dirty {
-                tab.saved_revision = tab.revision;
-            }
+            tab.sync_dirty(dirty);
+        }
+    }
+
+    /// Refresh the entire tab bar in one pass. Look up editors by stable ID,
+    /// so reordering tabs cannot apply an edit to a different document.
+    pub fn sync_all_dirty(&mut self, mut dirty: impl FnMut(TabId) -> bool) {
+        for tab in &mut self.tabs {
+            tab.sync_dirty(dirty(tab.id));
         }
     }
     pub fn reorder(&mut self, id: TabId, before: TabId) -> bool {
-        if id == before {
+        self.move_next_to(id, before, false)
+    }
+    pub fn reorder_after(&mut self, id: TabId, after: TabId) -> bool {
+        self.move_next_to(id, after, true)
+    }
+    fn move_next_to(&mut self, id: TabId, anchor: TabId, after: bool) -> bool {
+        if id == anchor {
             return false;
         }
         let Some(from) = self.tabs.iter().position(|tab| tab.id == id) else {
             return false;
         };
-        if !self.tabs.iter().any(|tab| tab.id == before) {
+        let Some(to) = self.tabs.iter().position(|tab| tab.id == anchor) else {
             return false;
+        };
+        let dest = to + usize::from(after) - usize::from(from < to);
+        if dest > from {
+            self.tabs[from..=dest].rotate_left(1);
+        } else if dest < from {
+            self.tabs[dest..=from].rotate_right(1);
         }
-        let tab = self.tabs.remove(from);
-        let to = self
-            .tabs
-            .iter()
-            .position(|tab| tab.id == before)
-            .unwrap_or(self.tabs.len());
-        self.tabs.insert(to, tab);
         true
     }
     /// Call only after an editor has successfully opened or created its document.
@@ -164,6 +204,7 @@ impl Workspace {
     ) -> Option<TabId> {
         self.next_id = self.next_id.checked_add(1)?;
         let id = TabId(self.next_id);
+        self.name_hints.take();
         self.tabs.push(Tab {
             id,
             kind,
@@ -184,6 +225,7 @@ impl Workspace {
             tab.title = name.to_string_lossy().into_owned();
         }
         tab.path = Some(path);
+        self.name_hints.take();
         true
     }
     pub fn activate(&mut self, id: TabId) -> bool {
@@ -225,6 +267,7 @@ impl Workspace {
             return CloseResult::NeedsSave;
         }
         self.tabs.remove(index);
+        self.name_hints.take();
         if self.active == Some(id) {
             self.active = self
                 .tabs
@@ -239,6 +282,59 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn moving_before_and_after_works_at_every_position_without_changing_focus_or_dirty_state() {
+        for from in 0..6 {
+            for anchor in 0..6 {
+                for after in [false, true] {
+                    let mut w = Workspace::default();
+                    let mut expected: Vec<_> = (0..6)
+                        .map(|i| w.add(DocumentKind::PlainText, i.to_string(), None).unwrap())
+                        .collect();
+                    let active = expected[2];
+                    w.activate(active);
+                    let moved = expected[from];
+                    let target = expected[anchor];
+                    w.sync_dirty(moved, true);
+                    if from == anchor {
+                        assert!(!w.move_next_to(moved, target, after));
+                    } else {
+                        expected.remove(from);
+                        let dest = expected.iter().position(|id| *id == target).unwrap()
+                            + usize::from(after);
+                        expected.insert(dest, moved);
+                        assert!(w.move_next_to(moved, target, after));
+                    }
+                    assert_eq!(w.active(), Some(active));
+                    assert_eq!(
+                        w.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(),
+                        expected
+                    );
+                    assert!(w.tab(moved).unwrap().is_dirty());
+                    assert!(!w.reorder_after(moved, TabId(u64::MAX)));
+                }
+            }
+        }
+    }
+    #[test]
+    fn bulk_dirty_projection_tracks_ids_and_preserves_revision_semantics() {
+        let mut w = Workspace::default();
+        let a = w.add(DocumentKind::Text, "A", None).unwrap();
+        let b = w.add(DocumentKind::Pdf, "B", None).unwrap();
+        let old = w.save_revision(a).unwrap();
+        w.reorder(b, a);
+        w.sync_all_dirty(|id| id == a);
+        assert!(!w.tabs()[0].is_dirty());
+        assert!(w.tabs()[1].is_dirty());
+        assert!(!w.saved(a, old));
+        let current = w.save_revision(a).unwrap();
+        w.sync_all_dirty(|id| id == a);
+        assert_eq!(w.save_revision(a), Some(current));
+        w.sync_all_dirty(|id| id == b);
+        assert!(w.tabs()[0].is_dirty());
+        assert!(!w.tabs()[1].is_dirty());
+    }
+
     #[test]
     fn closing_dirty_tab_requires_explicit_discard() {
         let mut w = Workspace::default();
@@ -307,6 +403,29 @@ mod tests {
         assert!(!DocumentKind::Markdown.can_save_to(Path::new("a.docx")));
         assert!(DocumentKind::PlainText.can_save_to(Path::new("Makefile")));
         assert!(DocumentKind::PlainText.can_save_to(Path::new("a.json")));
+        for name in [
+            ".env",
+            "new.mydialect",
+            "data.CSV",
+            "rows.tsv",
+            "page.html",
+            "note.MD",
+        ] {
+            assert!(
+                DocumentKind::PlainText.can_save_to(Path::new(name)),
+                "{name}"
+            );
+        }
+        for ext in [
+            "docx", "DOCM", "doc", "odt", "rtf", "XLSX", "xlsm", "xls", "ods", "pptx", "PPTM",
+            "ppt", "odp", "PdF",
+        ] {
+            let name = format!("report.txt.{ext}");
+            assert!(
+                !DocumentKind::PlainText.can_save_to(Path::new(&name)),
+                "{name}"
+            );
+        }
         assert!(DocumentKind::RichText.can_save_to(Path::new("page.HTM")));
         assert!(!DocumentKind::RichText.can_save_to(Path::new("page.md")));
     }

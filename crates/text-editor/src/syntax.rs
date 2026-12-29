@@ -6,6 +6,9 @@
 
 use std::ops::Range;
 
+mod highlighting;
+pub(super) use highlighting::Highlighting;
+
 /// What a highlighted run of text is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Token {
@@ -407,7 +410,14 @@ pub fn highlight(
 ) {
     match language.family {
         Family::Plain => {}
-        Family::Code | Family::Json => code(language, text, offset, out),
+        Family::Code | Family::Json => code(
+            language,
+            text,
+            offset,
+            out,
+            &mut Cursor::default(),
+            text.len(),
+        ),
         Family::Config => config(language, text, offset, out),
         Family::Markup => markup(text, offset, out),
         Family::Css => css(language, text, offset, out),
@@ -467,12 +477,27 @@ fn string_end(text: &str, start: usize, quote: &str, multiline: bool, escapes: b
     text.len()
 }
 
-fn code(language: &Language, text: &str, offset: usize, out: &mut Vec<(Range<usize>, Token)>) {
+/// Resume only between tokens. Read the full input for lookahead and for
+/// constructs like multiline comments even when only one row is requested.
+#[derive(Default)]
+struct Cursor {
+    byte: usize,
+    mid_line: bool,
+}
+
+fn code(
+    language: &Language,
+    text: &str,
+    offset: usize,
+    out: &mut Vec<(Range<usize>, Token)>,
+    cursor: &mut Cursor,
+    through: usize,
+) {
     let json = language.family == Family::Json;
     let bytes = text.as_bytes();
-    let mut i = 0;
-    let mut line_start = true;
-    while i < text.len() {
+    let mut i = cursor.byte;
+    let mut line_start = !cursor.mid_line;
+    while i < through {
         let rest = &text[i..];
         let c = rest.chars().next().unwrap_or(' ');
         if c == '\n' {
@@ -652,6 +677,8 @@ fn code(language: &Language, text: &str, offset: usize, out: &mut Vec<(Range<usi
         }
         i += c.len_utf8();
     }
+    cursor.byte = i;
+    cursor.mid_line = !line_start;
 }
 
 fn config(language: &Language, text: &str, offset: usize, out: &mut Vec<(Range<usize>, Token)>) {

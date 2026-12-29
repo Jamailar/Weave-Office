@@ -110,7 +110,17 @@ impl RichApp {
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
-        Ok(Self::with_source(TextApp::open(TextKind::PlainText, path)?))
+        Self::open_with_bytes(path).map(|(editor, _)| editor)
+    }
+
+    pub fn open_recovery(path: &Path, limit: usize) -> Result<Self, String> {
+        TextApp::open_recovery(TextKind::PlainText, path, limit).map(Self::with_source)
+    }
+
+    /// Return the source bytes before decoding or normalizing line endings.
+    pub fn open_with_bytes(path: &Path) -> Result<(Self, Vec<u8>), String> {
+        let (source, bytes) = TextApp::open_with_bytes(TextKind::PlainText, path)?;
+        Ok((Self::with_source(source), bytes))
     }
 
     fn update_base(&mut self) {
@@ -119,7 +129,11 @@ impl RichApp {
             .path()
             .and_then(Path::parent)
             .map(Path::to_path_buf);
-        self.images.set_base(base);
+        if self.images.base() != base.as_deref() {
+            self.images.set_base(base);
+            // The same relative source can have different dimensions after Save As.
+            self.cache.invalidate_page();
+        }
     }
 
     /// Reach the host's clipboard for rich copy and paste.
@@ -129,6 +143,32 @@ impl RichApp {
 
     pub fn text(&self) -> &str {
         self.source.text()
+    }
+
+    pub fn saved_text(&self) -> &str {
+        self.source.saved_text()
+    }
+
+    /// Start in source view so the full merged markup is available to inspect.
+    pub fn merged_copy(&self, plan: &weave_text_editor::file::merge::Plan) -> Option<Self> {
+        let mut copy = Self::with_source(self.source.merged_copy(plan)?);
+        copy.view = View::Source;
+        copy.zh = self.zh;
+        copy.canvas = self.canvas;
+        Some(copy)
+    }
+
+    /// A workspace search returns offsets in the original HTML, including
+    /// markup that may have no visible counterpart in the design view.
+    pub fn reveal_source_match(&mut self, range: std::ops::Range<usize>) {
+        self.view = View::Source;
+        self.ribbon_tab = Some("home".into());
+        self.source.reveal_match(range);
+    }
+
+    /// Current text encoding and line-ending settings for source comparisons.
+    pub fn source_format(&self) -> weave_text_editor::Format {
+        self.source.format()
     }
 
     /// Change the HTML text (one undoable step).
@@ -170,8 +210,21 @@ impl RichApp {
         self.source.bytes()
     }
 
+    pub fn recovery_snapshot(&self) -> Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send> {
+        self.source.recovery_snapshot()
+    }
+
     pub fn save(&mut self, path: &Path) -> Result<(), String> {
-        self.source.save(path)?;
+        self.save_with(path, weave_text_editor::file::write_atomically)
+    }
+
+    /// Rebase relative resources only after the checked publication succeeds.
+    pub fn save_with(
+        &mut self,
+        path: &Path,
+        write: impl FnOnce(&Path, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.source.save_with(path, write)?;
         self.update_base();
         Ok(())
     }

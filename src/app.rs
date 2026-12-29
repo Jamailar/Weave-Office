@@ -1,3 +1,20 @@
+mod close;
+mod closed_tabs;
+mod compare;
+mod external;
+mod pdf_files;
+mod preferences;
+mod recent;
+mod restore;
+mod save;
+mod save_all;
+mod shortcuts;
+mod storage;
+#[cfg(test)]
+mod tab_bar_perf;
+mod tab_search;
+mod tabs;
+
 use crate::language::{self, UiLanguage, tr};
 use crate::{
     commands::{self, HostRequest, ScaleRequest, SettingsPane, ThemeRequest},
@@ -5,6 +22,7 @@ use crate::{
     file_dialog::{FileDialog, FileDialogMode, FileDialogOptions, FileDialogResult},
     host::{Host, extension},
 };
+use close::{ClosePlan, WindowClose};
 use eframe::egui::{self, Color32, Key, RichText};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -21,25 +39,30 @@ enum Action {
     NewText(&'static str),
     OpenDialog,
     Open(PathBuf),
+    ReopenClosed,
     /// Finder/file-drop input waits for the active editor's modal, without blocking its
     /// confirmed save/export requests behind the deferred open.
     OpenExternal(PathBuf),
     Activate(TabId),
+    CompareTabs([TabId; 2], Option<egui::Id>),
+    External(Box<external::Request>),
+    RevealLine(TabId, usize),
+    RevealMatch(TabId, Box<weave_cli::content::Hit>),
+    SaveAll,
     Save(TabId, bool),
     SaveTo(TabId, PathBuf),
     ExportPdf(TabId, Option<PathBuf>),
     Close(Vec<TabId>, bool),
     Command(&'static str),
-    Reorder(TabId, TabId),
+    Reorder {
+        from: TabId,
+        target: TabId,
+        after: bool,
+    },
     /// 拆分指定窗格；窗格缺省时拆分当前窗格。新窗格显示给出的文档，没有则显示另一份已打开的文档。
     Split(crate::panes::SplitAxis, Option<TabId>, Option<u64>),
     ShowInPane(u64, TabId),
     ClosePane(u64),
-}
-struct ClosePlan {
-    ids: Vec<TabId>,
-    index: usize,
-    quit: bool,
 }
 #[derive(Clone, Copy)]
 enum FilePurpose {
@@ -57,14 +80,35 @@ struct PendingFileDialog {
 #[serde(default)]
 struct Settings {
     recent: Vec<PathBuf>,
+    pinned: Vec<PathBuf>,
+    remember_recent: bool,
+    history_revision: u64,
     scale: f32,
     theme: String,
     language: UiLanguage,
 }
+impl Settings {
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let parent = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("missing settings folder"))?;
+        std::fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(&serde_json::to_vec_pretty(self)?)?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(())
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             recent: Vec::new(),
+            pinned: Vec::new(),
+            remember_recent: true,
+            history_revision: 0,
             scale: 1.0,
             theme: "light".into(),
             language: UiLanguage::default(),
@@ -74,19 +118,28 @@ impl Default for Settings {
 
 pub struct WeaveApp {
     _native_menu: crate::native_file_panel::AppMenu,
+    sent_title: String,
     pub host: Host,
     mounted: Option<TabId>,
     panes: crate::panes::Panes,
     actions: VecDeque<Action>,
+    close_after_input: Option<WindowClose>,
     close_plan: Option<ClosePlan>,
     close_prompt: Option<TabId>,
+    save_conflict: Option<crate::host::SaveConflict>,
+    conflict_preview: Option<compare::DiskPreview>,
+    save_all: Option<save_all::Batch>,
     /// Automatic recovery, when this run keeps copies of unsaved documents.
     recovery: Option<crate::recovery::Recovery>,
+    /// A requested recovery directory failed to initialize. Tests and
+    /// startup checks can also run without recovery, without this warning.
+    recovery_unavailable: Option<String>,
     /// Asking whether to reopen what a crashed run left.
-    restore_prompt: bool,
+    restore_prompt: Option<restore::Prompt>,
     /// The last keyboard or pointer press: copies wait until the person pauses.
     last_input: std::time::Instant,
     close_focus: Option<TabId>,
+    dialog_focus: Option<(TabId, Option<egui::Id>)>,
     error: Option<String>,
     new_picker: bool,
     new_anchor: Option<crate::new_document::Anchor>,
@@ -97,10 +150,17 @@ pub struct WeaveApp {
     file_dialogs: VecDeque<PendingFileDialog>,
     allow_exit: bool,
     settings: Settings,
+    profile: Option<recent::Profile>,
     ui_font: Option<crate::ui_fonts::UiFonts>,
     /// One font set for all open editors; see [`crate::font_set`].
     fonts: crate::font_set::FontSet,
     tab_scroll: f32,
+    tab_view_width: f32,
+    tab_search: Option<tab_search::Search>,
+    open_comparison: Option<compare::OpenComparison>,
+    external: external::Watch,
+    closed_tabs: closed_tabs::ClosedTabs,
+    pdf_image_notices: std::collections::HashSet<TabId>,
     reveal_tab: Option<TabId>,
     control_click: bool,
     #[cfg(target_os = "macos")]
@@ -113,7 +173,12 @@ impl WeaveApp {
         self.new_picker || self.blocking_dialog_open()
     }
     fn blocking_dialog_open(&self) -> bool {
-        self.restore_prompt
+        self.tab_search.is_some()
+            || self.open_comparison.is_some()
+            || self.external.reviewing()
+            || self.restore_prompt.is_some()
+            || self.save_conflict.is_some()
+            || self.save_all.is_some()
             || self.close_plan.is_some()
             || self.preferences
             || self.error.is_some()
@@ -121,16 +186,47 @@ impl WeaveApp {
             || self.print_dialog.is_some()
             || !self.file_dialogs.is_empty()
     }
+    // Disabled widgets lose keyboard focus. Remember it once per dialog
+    // sequence, including a close prompt followed by a save conflict.
+    // Tab search already handles its own focus before changing documents.
+    fn remember_dialog_focus(&mut self, ctx: &egui::Context) {
+        if self.dialog_focus.is_none()
+            && self.tab_search.is_none()
+            && self.blocking_dialog_open()
+            && self.live_editor()
+        {
+            self.dialog_focus = self.mounted.map(|tab| (tab, ctx.memory(|m| m.focused())));
+        }
+    }
+
+    fn restore_dialog_focus(&mut self, ctx: &egui::Context, was_blocked: bool) {
+        if self.host_dialog_open() {
+            return;
+        }
+        let Some((tab, focus)) = self.dialog_focus.take() else {
+            return;
+        };
+        if self.mounted != Some(tab) || !self.live_editor() {
+            return;
+        }
+        if was_blocked {
+            // A modal shown in this pass can still block widgets in the
+            // next pass. Render the unblocked editor before accepting input.
+            self.dialog_focus = Some((tab, focus));
+            ctx.request_discard("dismissed host dialog");
+        } else if let Some(widget) = focus {
+            ctx.memory_mut(|m| m.request_focus(widget));
+        }
+        ctx.request_repaint();
+    }
+
     fn editor_blocks_host_navigation(&self) -> bool {
         self.host
             .active()
             .is_some_and(|document| document.editor.blocks_host_navigation())
     }
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
-        let settings = std::fs::read(settings_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Settings>(&b).ok())
-            .unwrap_or_default();
+        let (profile, settings) = recent::Profile::open(storage::current());
         language::set_current(settings.language);
         // One scan of the installed fonts serves every editor's font lists and lookups.
         weave_system_fonts::start_scan();
@@ -141,20 +237,30 @@ impl WeaveApp {
         if let Some(font) = &ui_font {
             font.apply(&mut shell_fonts);
         }
+        // Include Markdown, code and HTML font chains before any document
+        // gets laid out. Adding them later would force an atlas rebuild.
+        weave_text_editor::prepare_fonts(&mut shell_fonts);
         let fonts = crate::font_set::FontSet::new(shell_fonts.clone());
         cc.egui_ctx.set_fonts(shell_fonts);
         Self {
             _native_menu: crate::native_file_panel::install_app_menu(&cc.egui_ctx),
+            sent_title: String::new(),
             host: Host::default(),
             mounted: None,
             panes: crate::panes::Panes::default(),
             actions: files.into_iter().map(Action::Open).collect(),
+            close_after_input: None,
             close_plan: None,
             close_prompt: None,
+            save_conflict: None,
+            conflict_preview: None,
+            save_all: None,
             recovery: None,
-            restore_prompt: false,
+            recovery_unavailable: None,
+            restore_prompt: None,
             last_input: std::time::Instant::now(),
             close_focus: None,
+            dialog_focus: None,
             error: None,
             new_picker: false,
             new_anchor: None,
@@ -165,9 +271,16 @@ impl WeaveApp {
             file_dialogs: VecDeque::new(),
             allow_exit: false,
             settings,
+            profile: Some(profile),
             ui_font,
             fonts,
             tab_scroll: 0.0,
+            tab_view_width: 0.0,
+            tab_search: None,
+            open_comparison: None,
+            external: Default::default(),
+            closed_tabs: Default::default(),
+            pdf_image_notices: Default::default(),
             reveal_tab: None,
             control_click: false,
             #[cfg(target_os = "macos")]
@@ -178,95 +291,62 @@ impl WeaveApp {
     /// Keep copies of unsaved documents for after a crash, and offer the copies a crashed run
     /// left. Off unless the application turns it on (tests construct the app without it).
     pub fn enable_recovery(&mut self) {
-        self.enable_recovery_in(&crate::recovery::default_root(&settings_path()));
+        let explicit = std::env::var_os("WEAVE_RECOVERY_DIR").map(PathBuf::from);
+        self.install_recovery(storage::current().open_recovery(explicit));
     }
     pub fn enable_recovery_in(&mut self, root: &Path) {
-        match crate::recovery::Recovery::open(root) {
+        self.install_recovery(crate::recovery::Recovery::open(root));
+    }
+    fn install_recovery(&mut self, result: std::io::Result<crate::recovery::Recovery>) {
+        match result {
             Ok(recovery) => {
-                self.restore_prompt = !recovery.found().is_empty();
+                self.recovery_unavailable = None;
+                self.restore_prompt = restore::Prompt::new(recovery.found().len());
                 self.recovery = Some(recovery);
             }
-            Err(error) => eprintln!("automatic recovery is off: {error}"),
-        }
-    }
-    /// Reopen every copy a crashed run left as an unsaved document, then delete that run's
-    /// folder once this run holds its own copies of them.
-    pub fn restore_recovered(&mut self) {
-        let Some(recovery) = self.recovery.as_mut() else {
-            return;
-        };
-        let mut errors = Vec::new();
-        for found in recovery.found().to_vec() {
-            let Some(kind) = found.manifest.document_kind() else {
-                continue;
-            };
-            match self.host.restore(
-                kind,
-                &found.manifest.title,
-                &found.file,
-                found.manifest.origin.as_deref(),
-            ) {
-                Ok(id) => {
-                    if let Ok(snapshot) = self.host.documents[&id].editor.snapshot() {
-                        recovery.copy(
-                            id,
-                            kind,
-                            &found.manifest.title,
-                            found.manifest.origin.as_deref(),
-                            snapshot,
-                            std::time::Instant::now(),
-                        );
-                    }
+            Err(error) => {
+                eprintln!("automatic recovery: {error}");
+                if self.recovery.is_none() {
+                    self.recovery_unavailable = Some(error.to_string());
                 }
-                Err(error) => errors.push(
-                    tr("无法恢复 {title}：{error}")
-                        .replace("{title}", &found.manifest.title)
-                        .replace("{error}", &error),
-                ),
             }
         }
-        recovery.flush();
-        if errors.is_empty() {
-            recovery.clear_found();
-        } else {
-            self.error = Some(errors.join("\n"));
-        }
-        self.restore_prompt = false;
     }
-    /// Copy each unsaved document the person has changed since its last copy, once they pause.
+    /// Copy unsaved changes on a pause or after a full interval of continuous input.
     fn autosave(&mut self, ctx: &egui::Context) {
         let Some(recovery) = self.recovery.as_mut() else {
             return;
         };
         let now = std::time::Instant::now();
-        let ids: Vec<TabId> = self
-            .host
-            .workspace
-            .tabs()
-            .iter()
-            .map(|tab| tab.id)
-            .collect();
-        recovery.retain(&ids);
-        let mut wake: Option<std::time::Duration> = None;
-        for id in ids {
-            match recovery.due(id, self.host.dirty(id), now, self.last_input) {
-                Ok(()) => {
-                    let (Some(tab), Some(document)) =
-                        (self.host.workspace.tab(id), self.host.documents.get(&id))
-                    else {
-                        continue;
-                    };
-                    if let Ok(snapshot) = document.editor.snapshot() {
-                        let origin = tab.path.as_deref().or(document.origin.as_deref());
-                        recovery.copy(id, tab.kind, &tab.title, origin, snapshot, now);
-                    }
-                }
-                Err(Some(wait)) => wake = Some(wake.map_or(wait, |w| w.min(wait))),
-                Err(None) => {}
-            }
+        let failures = recovery.failures().count();
+        recovery.retain_open(|id| self.host.documents.contains_key(&id));
+        let tabs = self.host.workspace.tabs().iter().map(|tab| {
+            let interval = self
+                .host
+                .documents
+                .get(&tab.id)
+                .and_then(|doc| doc.recovery_interval());
+            (tab.id, interval)
+        });
+        let (ready, wake) = recovery.schedule(tabs, now, self.last_input);
+        for id in ready {
+            let (Some(tab), Some(document)) =
+                (self.host.workspace.tab(id), self.host.documents.get(&id))
+            else {
+                continue;
+            };
+            let snapshot = document
+                .editor
+                .snapshot()
+                .unwrap_or_else(|error| Box::new(move || Err(error)));
+            let origin = tab.path.as_deref().or(document.origin.as_deref());
+            recovery.copy(id, tab.kind, &tab.title, origin, snapshot, now);
         }
         for error in recovery.take_errors() {
             eprintln!("automatic recovery: {error}");
+        }
+        if recovery.failures().count() != failures {
+            ctx.request_repaint();
         }
         if let Some(wait) = wake {
             ctx.request_repaint_after(wait);
@@ -286,7 +366,12 @@ impl WeaveApp {
         }
     }
     fn apply_weave_style(&self, ctx: &egui::Context) {
-        crate::chrome::set_host_navigation_blocked(ctx, self.editor_blocks_host_navigation());
+        crate::chrome::set_host_navigation(
+            ctx,
+            self.editor_blocks_host_navigation(),
+            self.closed_tabs.available(),
+            self.host.workspace.tabs().iter().any(|tab| tab.is_dirty()),
+        );
         let style = crate::theme::style(ctx);
         if ctx.global_style().as_ref() != &style {
             ctx.set_global_style(style);
@@ -300,17 +385,17 @@ impl WeaveApp {
         }
         // A change the leaving editor applied this pass is still its own.
         self.capture_fonts(ctx);
-        if let Some(old) = self.mounted {
-            if let Some(doc) = self.host.documents.get_mut(&old) {
-                if let Err(error) = doc.editor.deactivate(ctx) {
-                    self.host.workspace.activate(old);
-                    self.close_plan = None;
-                    self.close_prompt = None;
-                    return Err(error);
-                }
-                // A font change it queued stays in its Memory and lands when it is back.
-                doc.memory = ctx.memory(|m| m.clone());
+        if let Some(old) = self.mounted
+            && let Some(doc) = self.host.documents.get_mut(&old)
+        {
+            if let Err(error) = doc.editor.deactivate(ctx) {
+                self.host.workspace.activate(old);
+                self.close_plan = None;
+                self.close_prompt = None;
+                return Err(error);
             }
+            // A font change it queued stays in its Memory and lands when it is back.
+            doc.memory = ctx.memory(|m| m.clone());
         }
         let options = ctx.options(|options| options.clone());
         if let Some(id) = next {
@@ -331,11 +416,6 @@ impl WeaveApp {
         self.reveal_tab = next;
         ctx.request_repaint();
         Ok(())
-    }
-    fn remember(&mut self, path: PathBuf) {
-        self.settings.recent.retain(|p| p != &path);
-        self.settings.recent.insert(0, path);
-        self.settings.recent.truncate(16);
     }
     fn file_directory(&self) -> Option<PathBuf> {
         self.settings
@@ -539,12 +619,7 @@ impl WeaveApp {
                 .get(&tab)
                 .ok_or_else(|| "文件已关闭，选择结果未应用".to_string())
                 .and_then(|document| document.file_services.complete(request, paths)),
-            FilePurpose::Pdf { tab, request } => {
-                match self.host.documents.get_mut(&tab).map(|doc| &mut doc.editor) {
-                    Some(crate::editor::Editor::Pdf(app)) => app.hosted_file_result(request, paths),
-                    _ => Err("文件已关闭，选择结果未应用".into()),
-                }
-            }
+            FilePurpose::Pdf { tab, request } => self.complete_pdf_file(tab, request, paths),
             FilePurpose::Open => {
                 if let Some(paths) = paths {
                     self.actions.extend(paths.into_iter().map(Action::Open));
@@ -553,19 +628,9 @@ impl WeaveApp {
             }
             FilePurpose::Save(id) => {
                 if let Some(path) = paths.and_then(|paths| paths.into_iter().next()) {
-                    self.host.save_as(id, &path).map(|_| {
-                        self.reveal_tab = Some(id);
-                        if let Some(path) = self.host.path(id).map(Path::to_path_buf) {
-                            self.remember(path);
-                        }
-                        if self.close_prompt == Some(id) {
-                            self.close_prompt = None;
-                            if let Some(plan) = &mut self.close_plan {
-                                plan.index += 1;
-                            }
-                        }
-                    })
+                    self.save_to(id, &path, None).map(drop)
                 } else {
+                    self.save_all = None;
                     Ok(())
                 }
             }
@@ -596,58 +661,6 @@ impl WeaveApp {
             ));
         }
     }
-    fn save(&mut self, id: TabId, save_as: bool) -> Result<bool, String> {
-        if !self.receive_sheet_transfers() {
-            return Err(self.error.clone().unwrap_or_default());
-        }
-        let tab = self.host.workspace.tab(id).ok_or("标签不存在")?;
-        // A text file keeps its own extension; other kinds save in their own format.
-        let own_extension = Path::new(&tab.title)
-            .extension()
-            .and_then(|e| e.to_str())
-            .filter(|_| tab.kind == DocumentKind::PlainText)
-            .map(str::to_owned);
-        let ext = own_extension
-            .as_deref()
-            .unwrap_or(extension(tab.kind))
-            .to_owned();
-        let ext = ext.as_str();
-        let path = if !save_as {
-            tab.path.clone().filter(|p| tab.kind.can_save_to(p))
-        } else {
-            None
-        };
-        let Some(path) = path else {
-            let options = FileDialogOptions {
-                title: tr("保存文件").into(),
-                file_name: format!(
-                    "{}.{}",
-                    Path::new(&tab.title)
-                        .file_stem()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or(&tab.title),
-                    ext
-                ),
-                directory: tab
-                    .path
-                    .as_deref()
-                    .or(self.host.origin(id))
-                    .and_then(|path| path.parent().map(Path::to_path_buf)),
-                filters: if tab.kind == DocumentKind::PlainText {
-                    Vec::new()
-                } else {
-                    vec![(ext.to_uppercase(), vec![ext.into()])]
-                },
-            };
-            self.choose_file(FileDialogMode::Save, options, FilePurpose::Save(id));
-            return Ok(false);
-        };
-        self.host.save_as(id, &path)?;
-        if let Some(path) = self.host.path(id).map(Path::to_path_buf) {
-            self.remember(path);
-        }
-        Ok(true)
-    }
     fn receive_sheet_transfers(&mut self) -> bool {
         let pending = self.host.has_sheet_transfers();
         let errors = self.host.receive_sheet_transfers();
@@ -661,6 +674,7 @@ impl WeaveApp {
         }
         if pending || !errors.is_empty() {
             // Any old save/discard choices predate this two-document transaction.
+            self.save_all = None;
             self.close_plan = None;
             self.close_prompt = None;
             self.close_focus = None;
@@ -679,17 +693,44 @@ impl WeaveApp {
         }
         let mut deferred_opens = VecDeque::new();
         let mut processed_action = false;
-        while self.close_plan.is_none() && self.file_dialogs.is_empty() && self.error.is_none() {
+        let started = std::time::Instant::now();
+        let mut opened = 0;
+        while self.close_plan.is_none()
+            && self.save_all.is_none()
+            && self.tab_search.is_none()
+            && self.open_comparison.is_none()
+            && !self.external.reviewing()
+            && self.file_dialogs.is_empty()
+            && self.error.is_none()
+            && self.save_conflict.is_none()
+        {
             let Some(action) = self.actions.pop_front() else {
                 break;
             };
-            if matches!(action, Action::OpenExternal(_))
+            if self.dialog_focus.is_some()
+                && matches!(
+                    action,
+                    Action::Activate(_)
+                        | Action::Open(_)
+                        | Action::RevealMatch(..)
+                        | Action::RevealLine(..)
+                )
+            {
+                // Let the originating editor render once without the modal
+                // before parking its widget memory. Otherwise the stale layer
+                // consumes focus on return, or collapses a same-tab selection.
+                self.actions.push_front(action);
+                ctx.request_repaint();
+                break;
+            }
+            if matches!(action, Action::OpenExternal(_) | Action::ReopenClosed)
                 && (self.blocking_dialog_open() || self.editor_blocks_host_navigation())
             {
                 deferred_opens.push_back(action);
                 continue;
             }
             processed_action = true;
+            let opening = matches!(action, Action::Open(_) | Action::OpenExternal(_));
             let result: Result<(), String> = match action {
                 Action::New(kind) => {
                     let created = self.host.new_document(kind).map(|_| ());
@@ -719,43 +760,45 @@ impl WeaveApp {
                     );
                     Ok(())
                 }
-                Action::Open(path) | Action::OpenExternal(path) => match self.host.open(&path) {
-                    Ok(id) => {
-                        self.reveal_tab = Some(id);
-                        if let Some(path) = self.host.path(id).map(Path::to_path_buf) {
-                            self.remember(path);
-                        }
-                        self.panes.present(Some(id));
-                        Ok(())
-                    }
-                    Err(error) => Err(format!(
-                        "{} “{}”\n{error}",
-                        tr("无法打开文件"),
-                        path.display()
-                    )),
-                },
+                Action::Open(path) | Action::OpenExternal(path) => self.open_path(&path).map(drop),
+                Action::ReopenClosed => self.reopen_closed_tab(),
                 Action::Activate(id) => {
                     self.host.workspace.activate(id);
                     self.reveal_tab = Some(id);
                     self.panes.present(Some(id));
                     Ok(())
                 }
-                Action::Save(id, save_as) => self.save(id, save_as).map(|_| ()),
-                Action::SaveTo(id, path) => self.host.save_as(id, &path).map(|_| {
-                    self.reveal_tab = Some(id);
-                    if let Some(path) = self.host.path(id).map(Path::to_path_buf) {
-                        self.remember(path);
+                Action::CompareTabs(ids, focus) => self.start_comparison(ids, focus),
+                Action::External(request) => self.review_external(ctx, *request),
+                Action::RevealLine(id, line) => {
+                    if self.mounted == Some(id)
+                        && self.host.workspace.active() == Some(id)
+                        && let Some(doc) = self.host.documents.get_mut(&id)
+                    {
+                        compare::reveal_line(&mut doc.editor, line);
                     }
-                }),
+                    Ok(())
+                }
+                Action::RevealMatch(id, hit) => {
+                    // Activation may have failed because the previous tab
+                    // rejected an edit. Never select text in its place.
+                    if self.mounted == Some(id)
+                        && self.host.workspace.active() == Some(id)
+                        && let Some(doc) = self.host.documents.get_mut(&id)
+                    {
+                        tab_search::reveal(&mut doc.editor, &hit)
+                    } else {
+                        Ok(())
+                    }
+                }
+                Action::SaveAll => self.begin_save_all(),
+                Action::Save(id, save_as) => self.save(id, save_as).map(|_| ()),
+                Action::SaveTo(id, path) => self.save_to(id, &path, None).map(drop),
                 Action::ExportPdf(id, path) => self.export_pdf(id, path),
                 Action::Close(ids, quit) => {
                     self.host.prepare_close(&ids);
                     if !self.stop_close_for_background(&ids) {
-                        self.close_plan = Some(ClosePlan {
-                            ids,
-                            index: 0,
-                            quit,
-                        });
+                        self.close_plan = Some(ClosePlan::new(ids, quit));
                     }
                     Ok(())
                 }
@@ -764,8 +807,19 @@ impl WeaveApp {
                     .active_mut()
                     .ok_or_else(|| "请先打开文件".to_string())
                     .and_then(|d| d.editor.command(command, json!({})).map(|_| ())),
-                Action::Reorder(from, to) => {
-                    self.host.workspace.reorder(from, to);
+                Action::Reorder {
+                    from,
+                    target,
+                    after,
+                } => {
+                    let moved = if after {
+                        self.host.workspace.reorder_after(from, target)
+                    } else {
+                        self.host.workspace.reorder(from, target)
+                    };
+                    if moved {
+                        self.reveal_tab = Some(from);
+                    }
                     Ok(())
                 }
                 Action::Split(axis, tab, pane) => {
@@ -788,6 +842,31 @@ impl WeaveApp {
                 deferred_opens.clear();
                 break;
             }
+            if opening {
+                opened += 1;
+                // A large drop or startup list should not schedule a complete
+                // render and focus handoff for every intermediate text file.
+                // Bound each group by both wall time and document count.
+                if opened >= 24 || started.elapsed() >= std::time::Duration::from_millis(6) {
+                    break;
+                }
+                if !self.panes.is_split()
+                    && let Some(Action::Open(path) | Action::OpenExternal(path)) =
+                        self.actions.front()
+                    && matches!(
+                        DocumentKind::from_path(path),
+                        Some(DocumentKind::PlainText | DocumentKind::Markdown)
+                    )
+                    && self
+                        .host
+                        .active()
+                        .is_some_and(|doc| matches!(doc.editor, crate::editor::Editor::TextFile(_)))
+                    && !self.host_dialog_open()
+                    && !self.editor_blocks_host_navigation()
+                {
+                    continue;
+                }
+            }
             // Switching is completed before input reaches a different editor on the next pass.
             if self.host.workspace.active() != self.mounted {
                 break;
@@ -797,174 +876,6 @@ impl WeaveApp {
         self.actions = deferred_opens;
         self.host.sync_dirty();
         if processed_action {
-            ctx.request_repaint();
-        }
-    }
-    fn begin_close(&mut self, id: Option<TabId>, quit: bool) {
-        if !self.receive_sheet_transfers() {
-            return;
-        }
-        if self
-            .print_dialog
-            .as_ref()
-            .is_some_and(|dialog| !dialog.can_close())
-        {
-            return;
-        }
-        self.print_dialog = None;
-        self.cancel_file_dialogs();
-        self.receive_generated();
-        let ids: Vec<_> = id.map(|id| vec![id]).unwrap_or_else(|| {
-            self.host
-                .workspace
-                .tabs()
-                .iter()
-                .map(|tab| tab.id)
-                .collect()
-        });
-        self.host.prepare_close(&ids);
-        if self.stop_close_for_background(&ids) {
-            return;
-        }
-        if let Some(plan) = &mut self.close_plan {
-            if quit && !plan.quit {
-                plan.ids = self
-                    .host
-                    .workspace
-                    .tabs()
-                    .iter()
-                    .map(|tab| tab.id)
-                    .collect();
-                plan.index = 0;
-                plan.quit = true;
-                self.close_prompt = None;
-                self.close_focus = None;
-            }
-            return;
-        }
-        self.new_picker = false;
-        self.preferences = false;
-        self.about = false;
-        self.close_plan = Some(ClosePlan {
-            ids,
-            index: 0,
-            quit,
-        });
-    }
-    fn stop_close_for_background(&mut self, ids: &[TabId]) -> bool {
-        let Some(id) = self.host.pending_background(ids) else {
-            return false;
-        };
-        let title = self
-            .host
-            .workspace
-            .tab(id)
-            .map(|tab| tab.title.as_str())
-            .unwrap_or(tr("文档"));
-        self.error = Some(format!(
-            "“{title}”仍有后台任务或待处理的结果。请等待完成，或回到该标签完成处理后再关闭。"
-        ));
-        self.close_plan = None;
-        self.close_prompt = None;
-        self.close_focus = None;
-        true
-    }
-    fn request_quit(&mut self, ctx: &egui::Context) {
-        crate::native_file_panel::reveal_app();
-        self.begin_close(None, true);
-        // Native menu and Dock quit also arrive while eframe suspends UI for hidden windows.
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        ctx.request_repaint();
-    }
-    fn receive_generated(&mut self) {
-        let before = self.host.workspace.tabs().len();
-        let errors = self.host.receive_generated_pdfs();
-        if self.host.workspace.tabs().len() != before || !errors.is_empty() {
-            // Previous save/discard choices covered an older set of files and source content.
-            // Keep the entire workspace when a derived document arrives during a close scan.
-            self.close_plan = None;
-            self.close_prompt = None;
-            self.close_focus = None;
-        }
-        if let Some(error) = errors.into_iter().next_back() {
-            self.error = Some(error);
-        }
-    }
-    fn advance_close(&mut self, ctx: &egui::Context) {
-        if !self.receive_sheet_transfers() {
-            return;
-        }
-        if !self.file_dialogs.is_empty() {
-            return;
-        }
-        self.receive_generated();
-        if let Some(ids) = self.close_plan.as_ref().map(|plan| plan.ids.clone())
-            && self.stop_close_for_background(&ids)
-        {
-            return;
-        }
-        if self.close_prompt.is_some() {
-            return;
-        }
-        let Some(plan) = &self.close_plan else {
-            return;
-        };
-        if plan.index >= plan.ids.len() {
-            if let Some(plan) = self.close_plan.take() {
-                for id in &plan.ids {
-                    self.host.close(*id, true);
-                    self.panes.forget(*id);
-                }
-                self.collapse_panes_after_close();
-                if plan.quit {
-                    self.allow_exit = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
-            return;
-        }
-        let Some(id) = plan.ids.get(plan.index).copied() else {
-            return;
-        };
-        if !self.host.documents.contains_key(&id) {
-            if let Some(p) = self.close_plan.as_mut() {
-                p.index += 1;
-            }
-            ctx.request_repaint();
-            return;
-        }
-        if self.host.workspace.active() != Some(id) {
-            self.host.workspace.activate(id);
-            ctx.request_repaint();
-            return;
-        }
-        if self.mounted != Some(id) {
-            ctx.request_repaint();
-            return;
-        }
-        // Ask before committing drafts. Discard must remain available even when a draft
-        // cannot be saved until the editor's own Post/Cancel action has been chosen.
-        if self.host.dirty(id) {
-            self.close_prompt = Some(id);
-            return;
-        }
-        let result = self
-            .host
-            .documents
-            .get_mut(&id)
-            .map(|d| d.editor.flush())
-            .unwrap_or(Ok(()));
-        if let Err(error) = result {
-            self.error = Some(error);
-            self.close_plan = None;
-            return;
-        }
-        if self.host.dirty(id) {
-            self.close_prompt = Some(id);
-        } else if let Some(p) = self.close_plan.as_mut() {
-            p.index += 1;
             ctx.request_repaint();
         }
     }
@@ -1040,6 +951,9 @@ impl WeaveApp {
                     self.actions.push_back(Action::Open(path))
                 }
                 HostRequest::Open { path: None } => self.actions.push_back(Action::OpenDialog),
+                HostRequest::ReopenClosed => self.actions.push_back(Action::ReopenClosed),
+                HostRequest::ShowRecent => self.start_recent_search(ctx),
+                HostRequest::SaveAll => self.actions.push_back(Action::SaveAll),
                 HostRequest::Save { path, save_as } => {
                     if let Some(tab) = current {
                         self.actions.push_back(match path {
@@ -1106,115 +1020,56 @@ impl WeaveApp {
             }
         }
     }
-    fn shortcuts(&mut self, ctx: &egui::Context) {
-        // Windows 和 Linux 上 Alt+F4 退出。macOS 的退出键是 ⌘Q，Option+F4 不退出。
-        let alt_f4_quits = !ctx.os().is_mac();
-        let quit = ctx.input_mut(|input| {
-            let alt_f4 =
-                alt_f4_quits && consume_exact_shortcut(input, egui::Modifiers::ALT, Key::F4);
-            let command_q = consume_exact_shortcut(input, egui::Modifiers::COMMAND, Key::Q);
-            alt_f4 || command_q
-        });
-        if quit {
-            self.request_quit(ctx);
+    // Hosted PDF disables its standalone shortcut registry. Give its document the same
+    // history commands as the toolbar, leaving keyboard input to fields and overlays.
+    fn pdf_history_shortcuts(&mut self, ctx: &egui::Context) {
+        if !self.live_editor() {
             return;
         }
-        let blocked = self.host_dialog_open()
-            || self.editor_blocks_host_navigation()
-            || ctx.memory(|memory| memory.top_modal_layer().is_some());
-        let mut pressed = Vec::new();
-        ctx.input_mut(|i| {
-            // Office 风格文件快捷键：F12 另存为，Shift+F12 保存，Ctrl/⌘+F4 关闭当前文档。
-            for (modifiers, key, action) in [
-                (egui::Modifiers::COMMAND, Key::O, 0),
-                (egui::Modifiers::COMMAND, Key::N, 1),
-                (egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::S, 3),
-                (egui::Modifiers::COMMAND, Key::S, 2),
-                (egui::Modifiers::NONE, Key::F12, 3),
-                (egui::Modifiers::SHIFT, Key::F12, 2),
-                (egui::Modifiers::COMMAND, Key::W, 4),
-                (egui::Modifiers::COMMAND, Key::F4, 4),
-                (egui::Modifiers::COMMAND, Key::Comma, 6),
-                (egui::Modifiers::COMMAND, Key::P, 9),
-            ] {
-                if consume_exact_shortcut(i, modifiers, key) {
-                    pressed.push(action);
-                }
-            }
-            if consume_exact_shortcut(i, egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::Tab) {
-                pressed.push(8);
-            }
-            if consume_exact_shortcut(i, egui::Modifiers::CTRL, Key::Tab) {
-                pressed.push(7);
-            }
-        });
-        // Consume owned chords even while blocked: leaving them in the stream would let an
-        // editor forward the same file command back through its hosted request channel.
-        if blocked {
+        let Some(crate::editor::Editor::Pdf(pdf)) = self.host.active_mut().map(|d| &mut d.editor)
+        else {
+            return;
+        };
+        if !ctx.input(|i| i.focused && (i.key_pressed(Key::Z) || i.key_pressed(Key::Y)))
+            || pdf.palette_open
+            || ctx.text_edit_focused()
+            || egui::Popup::is_any_open(ctx)
+            || pdf
+                .active_ids()
+                .is_some_and(|(i, _)| pdf.views[i].forms.focus.is_some())
+        {
             return;
         }
-        let close_pane = self.panes.is_split();
-        let split = ctx.input_mut(|input| {
-            let right = consume_exact_shortcut(
-                input,
-                egui::Modifiers::COMMAND | egui::Modifiers::ALT,
-                Key::ArrowRight,
-            );
-            let down = consume_exact_shortcut(
-                input,
-                egui::Modifiers::COMMAND | egui::Modifiers::ALT,
-                Key::ArrowDown,
-            );
-            let close = close_pane
-                && consume_exact_shortcut(
-                    input,
-                    egui::Modifiers::COMMAND | egui::Modifiers::ALT,
-                    Key::W,
-                );
-            (right, down, close)
-        });
-        if split.0 {
-            self.actions.push_back(Action::Split(
-                crate::panes::SplitAxis::LeftRight,
-                None,
-                None,
-            ));
-        }
-        if split.1 {
-            self.actions.push_back(Action::Split(
-                crate::panes::SplitAxis::TopBottom,
-                None,
-                None,
-            ));
-        }
-        if split.2 {
-            self.actions
-                .push_back(Action::ClosePane(self.panes.focused_id()));
-        }
-        for action in pressed {
-            match action {
-                0 => self.actions.push_back(Action::OpenDialog),
-                1 => {
-                    let kind = self
-                        .host
-                        .workspace
-                        .active()
-                        .and_then(|id| self.host.workspace.tab(id))
-                        .map(|t| t.kind)
-                        .unwrap_or(DocumentKind::Text);
-                    self.actions.push_back(Action::New(kind));
-                }
-                2 | 3 => {
-                    if let Some(id) = self.host.workspace.active() {
-                        self.actions.push_back(Action::Save(id, action == 3));
+        let ctrl_y = !ctx.os().is_mac();
+        let mut commands = Vec::new();
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                let command = egui::Modifiers::COMMAND;
+                match key {
+                    Key::Z if modifiers.matches_exact(command) => commands.push("edit.undo"),
+                    Key::Z if modifiers.matches_exact(command | egui::Modifiers::SHIFT) => {
+                        commands.push("edit.redo")
                     }
+                    Key::Y if ctrl_y && modifiers.matches_exact(command) => {
+                        commands.push("edit.redo")
+                    }
+                    _ => return true,
                 }
-                4 => self.begin_close(self.host.workspace.active(), false),
-                6 => self.preferences = true,
-                7 | 8 => self.next_tab(action == 8),
-                9 => self.begin_print(ctx),
-                _ => {}
-            }
+                false
+            });
+        });
+        // PDF commands can access egui. Dispatch in key order after releasing the input lock.
+        for command in commands {
+            pdf.execute(command);
         }
     }
     fn sync_single_pane(&mut self) {
@@ -1341,7 +1196,7 @@ impl WeaveApp {
     }
     fn pane_title(&self, tab: Option<TabId>) -> String {
         tab.and_then(|id| self.host.workspace.tab(id))
-            .map(|tab| short_title(&tab.title))
+            .map(|tab| short_title(&tabs::pane_caption(&self.host.workspace, tab)))
             .unwrap_or_else(|| tr("选择文档").to_string())
     }
     fn open_tab_list(&self) -> Vec<(TabId, String)> {
@@ -1349,7 +1204,7 @@ impl WeaveApp {
             .workspace
             .tabs()
             .iter()
-            .map(|tab| (tab.id, tab.title.clone()))
+            .map(|tab| (tab.id, tabs::pane_caption(&self.host.workspace, tab)))
             .collect()
     }
     fn show_split(&mut self, ui: &mut egui::Ui, blocked: bool) -> Vec<crate::chrome::Command> {
@@ -1476,12 +1331,16 @@ impl WeaveApp {
             egui::Sense::hover(),
         );
         title_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &title));
-        ui.painter().text(
+        ui.painter().with_clip_rect(title_rect).text(
             title_rect.left_center(),
             egui::Align2::LEFT_CENTER,
             &title,
             egui::FontId::proportional(13.0),
-            ui.visuals().text_color(),
+            if focused {
+                ui.visuals().selection.stroke.color
+            } else {
+                ui.visuals().text_color()
+            },
         );
         ui.scope_builder(
             egui::UiBuilder::new()
@@ -1655,214 +1514,20 @@ impl WeaveApp {
                 let blocked = self.blocking_dialog_open() || self.editor_blocks_host_navigation();
                 let (_, close, bar) = crate::theme::window_bar(ui, |ui| {
                     ui.add_enabled_ui(!blocked, |ui| {
-                        let tabs: Vec<_> = self
-                            .host
-                            .workspace
-                            .tabs()
-                            .iter()
-                            .map(|t| (t.id, t.kind, t.title.clone(), t.is_dirty()))
-                            .collect();
-                        if tabs.is_empty() {
-                            ui.label(RichText::new("Weave Office").size(13.0));
-                            ui.add_space(12.0);
-                        } else {
-                            let width = (ui.available_width() - 50.0).max(60.0);
-                            let area = egui::ScrollArea::horizontal()
-                                .id_salt("file-tabs")
-                                .max_width(width)
-                                .scroll_bar_visibility(
-                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                                )
-                                .animated(false)
-                                .horizontal_scroll_offset(self.tab_scroll)
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        for (id, kind, title, dirty) in tabs {
-                                            let selected = self.host.workspace.active() == Some(id);
-                                            let (rect, _) = ui.allocate_exact_size(
-                                                egui::vec2(198.0, 28.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            let body = egui::Rect::from_min_max(
-                                                rect.min,
-                                                rect.max - egui::vec2(28.0, 0.0),
-                                            );
-                                            let caption = format!(
-                                                "{}{}",
-                                                short_title(&title),
-                                                if dirty { " •" } else { "" }
-                                            );
-                                            let response = ui.interact(
-                                                body,
-                                                ui.scope_id().with(("file-tab", id)),
-                                                egui::Sense::click_and_drag(),
-                                            );
-                                            response.widget_info(|| {
-                                                egui::WidgetInfo::labeled(
-                                                    egui::Role::Button,
-                                                    ui.is_enabled(),
-                                                    &caption,
-                                                )
-                                            });
-                                            let fill = if selected {
-                                                ui.visuals().window_fill()
-                                            } else if response.hovered() {
-                                                ui.visuals().widgets.hovered.weak_bg_fill
-                                            } else {
-                                                Color32::TRANSPARENT
-                                            };
-                                            ui.painter().rect_filled(
-                                                rect,
-                                                egui::CornerRadius {
-                                                    nw: 5,
-                                                    ne: 5,
-                                                    sw: 0,
-                                                    se: 0,
-                                                },
-                                                fill,
-                                            );
-                                            if !selected {
-                                                ui.painter().vline(
-                                                    rect.right(),
-                                                    rect.y_range().shrink(6.0),
-                                                    ui.visuals().widgets.noninteractive.bg_stroke,
-                                                );
-                                            }
-                                            let icon_rect = egui::Rect::from_center_size(
-                                                egui::pos2(rect.left() + 17.0, rect.center().y),
-                                                egui::vec2(20.0, 20.0),
-                                            );
-                                            crate::icons::document(ui.painter(), icon_rect, kind);
-                                            let icon_response = ui.interact(
-                                                icon_rect,
-                                                ui.scope_id().with(("file-icon", id)),
-                                                egui::Sense::hover(),
-                                            );
-                                            icon_response.widget_info(|| {
-                                                egui::WidgetInfo::labeled(
-                                                    egui::Role::Image,
-                                                    true,
-                                                    tr("{kind}图标")
-                                                        .replace("{kind}", kind_name(kind)),
-                                                )
-                                            });
-                                            let mut job = egui::text::LayoutJob::simple(
-                                                caption,
-                                                egui::FontId::proportional(13.0),
-                                                ui.visuals().text_color(),
-                                                body.width() - 38.0,
-                                            );
-                                            job.wrap.max_rows = 1;
-                                            job.wrap.break_anywhere = true;
-                                            let galley = ui.painter().layout_job(job);
-                                            ui.painter().galley(
-                                                egui::pos2(
-                                                    rect.left() + 32.0,
-                                                    rect.center().y - galley.size().y / 2.0,
-                                                ),
-                                                galley,
-                                                ui.visuals().text_color(),
-                                            );
-                                            if response.clicked() {
-                                                self.actions.push_back(Action::Activate(id));
-                                            }
-                                            response.dnd_set_drag_payload(id);
-                                            if let Some(from) =
-                                                response.dnd_release_payload::<TabId>()
-                                            {
-                                                self.actions.push_back(Action::Reorder(*from, id));
-                                            }
-                                            response.context_menu(|ui| {
-                                                if ui.button(tr("关闭")).clicked() {
-                                                    self.actions
-                                                        .push_back(Action::Close(vec![id], false));
-                                                    ui.close();
-                                                }
-                                                if ui.button(tr("关闭其他标签")).clicked() {
-                                                    let ids = self
-                                                        .host
-                                                        .workspace
-                                                        .tabs()
-                                                        .iter()
-                                                        .filter(|t| t.id != id)
-                                                        .map(|t| t.id)
-                                                        .collect();
-                                                    self.actions
-                                                        .push_back(Action::Close(ids, false));
-                                                    ui.close();
-                                                }
-                                                if ui.button(tr("在右侧打开")).clicked() {
-                                                    self.actions.push_back(Action::Split(
-                                                        crate::panes::SplitAxis::LeftRight,
-                                                        Some(id),
-                                                        None,
-                                                    ));
-                                                    ui.close();
-                                                }
-                                                if ui.button(tr("在下方打开")).clicked() {
-                                                    self.actions.push_back(Action::Split(
-                                                        crate::panes::SplitAxis::TopBottom,
-                                                        Some(id),
-                                                        None,
-                                                    ));
-                                                    ui.close();
-                                                }
-                                            });
-                                            response.on_hover_text(&title);
-                                            let close_rect = egui::Rect::from_min_max(
-                                                egui::pos2(rect.right() - 28.0, rect.top()),
-                                                rect.max,
-                                            );
-                                            let close = ui.interact(
-                                                close_rect,
-                                                ui.scope_id().with(("file-close", id)),
-                                                egui::Sense::click(),
-                                            );
-                                            close.widget_info(|| {
-                                                egui::WidgetInfo::labeled(
-                                                    egui::Role::Button,
-                                                    ui.is_enabled(),
-                                                    tr("关闭 {title}").replace("{title}", &title),
-                                                )
-                                            });
-                                            if close.hovered() {
-                                                ui.painter().rect_filled(
-                                                    close_rect.shrink(4.0),
-                                                    3,
-                                                    ui.visuals().widgets.hovered.weak_bg_fill,
-                                                );
-                                            }
-                                            crate::icons::paint(
-                                                ui.painter(),
-                                                egui::Rect::from_center_size(
-                                                    close_rect.center(),
-                                                    egui::vec2(13.0, 13.0),
-                                                ),
-                                                crate::icons::Icon::Close,
-                                                ui.visuals().weak_text_color(),
-                                            );
-                                            if close.on_hover_text(tr("关闭标签")).clicked() {
-                                                self.actions
-                                                    .push_back(Action::Close(vec![id], false));
-                                            }
-                                            if self.reveal_tab == Some(id) {
-                                                ui.scroll_to_rect(rect, Some(egui::Align::Center));
-                                            }
-                                        }
-                                    });
-                                });
-                            self.tab_scroll = area.state.clamped_offset().x;
-                            self.reveal_tab = None;
-                        }
+                        self.file_tabs(ui);
                         let new_file = crate::new_document::button(ui, self.new_picker);
                         self.new_anchor = Some((new_file.rect, ui.layer_id(), new_file.id));
                         if new_file.clicked() {
                             self.new_picker = !self.new_picker;
                         }
+                        self.tab_search_button(ui);
                         ui.add_enabled_ui(!self.host.workspace.tabs().is_empty(), |ui| {
                             ui.menu_button(tr("分屏"), |ui| {
-                                if ui.button(tr("左右分屏")).on_hover_text("⌥⌘→").clicked()
+                                let mac = ui.ctx().os().is_mac();
+                                if ui
+                                    .button(tr("左右分屏"))
+                                    .on_hover_text(if mac { "⌥⌘→" } else { "Ctrl+Alt+→" })
+                                    .clicked()
                                 {
                                     self.actions.push_back(Action::Split(
                                         crate::panes::SplitAxis::LeftRight,
@@ -1871,7 +1536,10 @@ impl WeaveApp {
                                     ));
                                     ui.close();
                                 }
-                                if ui.button(tr("上下分屏")).on_hover_text("⌥⌘↓").clicked()
+                                if ui
+                                    .button(tr("上下分屏"))
+                                    .on_hover_text(if mac { "⌥⌘↓" } else { "Ctrl+Alt+↓" })
+                                    .clicked()
                                 {
                                     self.actions.push_back(Action::Split(
                                         crate::panes::SplitAxis::TopBottom,
@@ -1880,7 +1548,11 @@ impl WeaveApp {
                                     ));
                                     ui.close();
                                 }
-                                if self.panes.is_split() && ui.button(tr("关闭窗格")).clicked()
+                                if self.panes.is_split()
+                                    && ui
+                                        .button(tr("关闭窗格"))
+                                        .on_hover_text(if mac { "⌥⌘W" } else { "Ctrl+Alt+W" })
+                                        .clicked()
                                 {
                                     self.actions
                                         .push_back(Action::ClosePane(self.panes.focused_id()));
@@ -1971,75 +1643,33 @@ impl WeaveApp {
                                 }
                             });
                             ui.add_space(36.0);
-                            ui.label(RichText::new(tr("最近文件")).size(16.0).strong());
-                            ui.add_space(12.0);
-                            if self.settings.recent.is_empty() {
-                                ui.label(
-                                    RichText::new(tr("打开或新建文件，开始办公"))
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                            }
-                            for path in self.settings.recent.clone() {
-                                let name = path
-                                    .file_name()
-                                    .map(|s| s.to_string_lossy())
-                                    .unwrap_or_default();
-                                let (rect, response) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), 52.0),
-                                    egui::Sense::click(),
-                                );
-                                response.widget_info(|| {
-                                    egui::WidgetInfo::labeled(
-                                        egui::Role::Button,
-                                        true,
-                                        name.as_ref(),
-                                    )
-                                });
-                                if response.hovered() {
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        3,
-                                        ui.visuals().widgets.hovered.weak_bg_fill,
-                                    );
-                                }
-                                if let Some(kind) = DocumentKind::from_path(&path) {
-                                    crate::icons::document(
-                                        ui.painter(),
-                                        egui::Rect::from_center_size(
-                                            egui::pos2(rect.left() + 18.0, rect.center().y),
-                                            egui::vec2(30.0, 30.0),
-                                        ),
-                                        kind,
-                                    );
-                                }
-                                ui.painter().text(
-                                    egui::pos2(rect.left() + 44.0, rect.top() + 15.0),
-                                    egui::Align2::LEFT_CENTER,
-                                    name,
-                                    egui::FontId::proportional(13.0),
-                                    ui.visuals().text_color(),
-                                );
-                                ui.painter().text(
-                                    egui::pos2(rect.left() + 44.0, rect.top() + 35.0),
-                                    egui::Align2::LEFT_CENTER,
-                                    path.parent()
-                                        .map(|p| p.display().to_string())
-                                        .unwrap_or_default(),
-                                    egui::FontId::proportional(11.0),
-                                    ui.visuals().weak_text_color(),
-                                );
-                                if response.on_hover_text(path.display().to_string()).clicked() {
-                                    self.actions.push_back(Action::Open(path));
-                                }
-                            }
+                            self.home_history(ui);
                         });
                     });
                 });
             });
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.error.is_some() {
+            self.save_all = None;
+        }
+        if self.show_tab_search(ctx) || self.show_comparison(ctx) || self.external_dialog(ctx) {
+            return;
+        }
+        if self.error.is_none() && self.save_conflict.is_some() {
+            self.conflict_dialog(ctx);
+            return;
+        }
         if self.error.is_none() && !self.file_dialogs.is_empty() {
             self.file_dialog(ctx);
+            return;
+        }
+        if self.error.is_none() && self.restore_prompt.is_some() {
+            self.show_recovery(ctx);
+            return;
+        }
+        if self.save_all.is_some() {
+            self.advance_save_all(ctx);
             return;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
@@ -2060,108 +1690,22 @@ impl WeaveApp {
                 }
             }
         }
-        if let Some(dialog) = &mut self.print_dialog {
-            if dialog.show(ctx, &mut self.host) {
-                self.print_dialog = None;
-            }
+        if let Some(dialog) = &mut self.print_dialog
+            && dialog.show(ctx, &mut self.host)
+        {
+            self.print_dialog = None;
         }
-        if self.new_picker {
-            if let Some(anchor) = self.new_anchor {
-                if let Some(choice) = crate::new_document::show(ctx, anchor, &mut self.new_picker) {
-                    self.actions.push_back(match choice.extension {
-                        Some(extension) => Action::NewText(extension),
-                        None => Action::New(choice.kind),
-                    });
-                }
-            }
+        if self.new_picker
+            && let Some(anchor) = self.new_anchor
+            && let Some(choice) = crate::new_document::show(ctx, anchor, &mut self.new_picker)
+        {
+            self.actions.push_back(match choice.extension {
+                Some(extension) => Action::NewText(extension),
+                None => Action::New(choice.kind),
+            });
         }
         if self.preferences {
-            let mut open = self.preferences;
-            let mut selected_language = self.settings.language;
-            egui::Window::new(tr("设置"))
-                .frame(crate::theme::surface_frame(ctx))
-                .id(egui::Id::unique("weave-settings"))
-                .open(&mut open)
-                .collapsible(false)
-                .default_width(380.0)
-                .show(ctx, |ui| {
-                    ui.set_style(crate::theme::style(ctx));
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(
-                            &mut self.preferences_pane,
-                            SettingsPane::General,
-                            tr("常规"),
-                        );
-                        ui.selectable_value(
-                            &mut self.preferences_pane,
-                            SettingsPane::Language,
-                            tr("语言"),
-                        );
-                    });
-                    ui.separator();
-                    match self.preferences_pane {
-                        SettingsPane::General => {
-                            ui.horizontal(|ui| {
-                                ui.label(tr("外观"));
-                                for (value, label) in
-                                    [("light", "浅色"), ("dark", "深色"), ("system", "跟随系统")]
-                                {
-                                    if ui
-                                        .selectable_label(self.settings.theme == value, tr(label))
-                                        .clicked()
-                                    {
-                                        self.settings.theme = value.into();
-                                        ctx.set_theme(theme_preference(value));
-                                    }
-                                }
-                            });
-                            ui.label(tr("界面缩放"));
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut self.settings.scale, 0.75..=2.0)
-                                        .suffix("×"),
-                                )
-                                .changed()
-                            {
-                                ctx.set_zoom_factor(self.settings.scale);
-                            }
-                        }
-                        SettingsPane::Language => {
-                            ui.horizontal(|ui| {
-                                ui.label(tr("界面语言"));
-                                egui::ComboBox::from_id_salt("weave-interface-language")
-                                    .selected_text(selected_language.name())
-                                    .show_ui(ui, |ui| {
-                                        for language in UiLanguage::ALL {
-                                            ui.selectable_value(
-                                                &mut selected_language,
-                                                language,
-                                                language.name(),
-                                            );
-                                        }
-                                    });
-                            });
-                            ui.label(
-                                RichText::new(tr("应用于所有文档窗口，不改变文档校对语言。"))
-                                    .small()
-                                    .weak(),
-                            );
-                            if let Some(status) = self
-                                .host
-                                .active()
-                                .and_then(|doc| doc.editor.proofing_status())
-                            {
-                                ui.add_space(8.0);
-                                ui.label(tr("校对语言"));
-                                ui.label(RichText::new(status).small().weak());
-                            }
-                        }
-                    }
-                });
-            self.preferences = open;
-            if selected_language != self.settings.language {
-                self.apply_interface_language(ctx, selected_language);
-            }
+            self.show_preferences(ctx);
         }
         if self.about {
             egui::Window::new(tr("关于 Weave Office"))
@@ -2178,65 +1722,15 @@ impl WeaveApp {
                     ));
                 });
         }
-        if self.restore_prompt && self.error.is_none() {
-            let titles: Vec<String> = self
-                .recovery
-                .as_ref()
-                .map(|recovery| {
-                    recovery
-                        .found()
-                        .iter()
-                        .map(|found| found.manifest.title.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut choice = None;
-            egui::Modal::new(egui::Id::unique("weave-restore"))
-                .frame(dialog::frame(ctx))
-                .show(ctx, |ui| {
-                    dialog::prepare(ui);
-                    dialog::header(ui, tr("恢复未保存的文档？"));
-                    dialog::body(
-                        ui,
-                        tr("Weave Office 上次没有正常退出。以下文档有自动保存的副本："),
-                    );
-                    for title in &titles {
-                        ui.label(format!("• {title}"));
-                    }
-                    let (discard, restore) = dialog::split_footer(
-                        ui,
-                        |ui| dialog::button(ui, tr("不恢复"), ButtonKind::Destructive),
-                        |ui| dialog::button(ui, tr("恢复"), ButtonKind::Primary),
-                    );
-                    if ui.memory(|memory| memory.focused().is_none()) {
-                        restore.request_focus();
-                    }
-                    choice = if restore.clicked() {
-                        Some(true)
-                    } else if discard.clicked() {
-                        Some(false)
-                    } else {
-                        None
-                    };
-                });
-            match choice {
-                Some(true) => self.restore_recovered(),
-                Some(false) => {
-                    if let Some(recovery) = self.recovery.as_mut() {
-                        recovery.clear_found();
-                    }
-                    self.restore_prompt = false;
-                }
-                None => {}
-            }
-        }
         if let Some(error) = self.error.clone() {
             egui::Modal::new(egui::Id::unique("weave-error"))
                 .frame(dialog::frame(ctx))
                 .show(ctx, |ui| {
                     dialog::prepare(ui);
                     dialog::header(ui, tr("操作未完成"));
-                    dialog::body(ui, &error);
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.content_rect().height() - 220.0).max(60.0))
+                        .show(ui, |ui| dialog::body(ui, &error));
                     dialog::footer(ui, |ui| {
                         if dialog::button(ui, tr("确定"), ButtonKind::Primary).clicked() {
                             self.error = None;
@@ -2249,7 +1743,7 @@ impl WeaveApp {
                 .host
                 .workspace
                 .tab(id)
-                .map(|t| t.title.clone())
+                .map(|t| tabs::caption(&self.host.workspace, t).into_owned())
                 .unwrap_or_default();
             let mut choice = None;
             let focus_save = self.close_focus != Some(id);
@@ -2285,6 +1779,11 @@ impl WeaveApp {
                         None
                     };
                 });
+            if choice.is_some() {
+                // A save may open a file picker, raise a conflict, or continue
+                // closing tabs. Each needs a frame after this modal.
+                ctx.request_repaint();
+            }
             match choice {
                 Some(0) => {
                     self.close_prompt = None;
@@ -2293,19 +1792,14 @@ impl WeaveApp {
                 Some(1) => {
                     self.close_prompt = None;
                     if let Some(p) = self.close_plan.as_mut() {
-                        p.index += 1;
+                        p.discard(id);
                     }
                 }
-                Some(2) => match self.save(id, false) {
-                    Ok(true) => {
-                        self.close_prompt = None;
-                        if let Some(p) = self.close_plan.as_mut() {
-                            p.index += 1;
-                        }
+                Some(2) => {
+                    if let Err(error) = self.save(id, false) {
+                        self.error = Some(error);
                     }
-                    Ok(false) => {}
-                    Err(error) => self.error = Some(error),
-                },
+                }
                 _ => {}
             }
         } else {
@@ -2322,10 +1816,8 @@ impl eframe::App for WeaveApp {
         self.sync_interface_language();
         self.sync_single_pane();
         // Restore the next document's focus and IME memory before egui consumes its events.
-        if self.mounted != self.host.workspace.active() {
-            if let Err(error) = self.mount_active(ctx) {
-                self.error = Some(error);
-            }
+        if let Err(error) = self.mount_active(ctx) {
+            self.error = Some(error);
         }
         if cfg!(target_os = "macos") {
             normalize_control_click(&mut raw.events, &mut self.control_click);
@@ -2345,10 +1837,11 @@ impl eframe::App for WeaveApp {
                 recovery.touch(id);
             }
         }
-        if !self.host_dialog_open() && self.live_editor() {
-            if let Some(doc) = self.host.active_mut() {
-                doc.editor.raw_input(ctx, raw);
-            }
+        if !self.host_dialog_open()
+            && self.live_editor()
+            && let Some(doc) = self.host.active_mut()
+        {
+            doc.editor.raw_input(ctx, raw);
         }
     }
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
@@ -2379,10 +1872,11 @@ impl eframe::App for WeaveApp {
             self.request_quit(ctx);
         }
         self.shortcuts(ctx);
-        if !self.host_dialog_open() && self.live_editor() {
-            if let Some(doc) = self.host.active_mut() {
-                doc.editor.logic(ctx);
-            }
+        if !self.host_dialog_open()
+            && self.live_editor()
+            && let Some(doc) = self.host.active_mut()
+        {
+            doc.editor.logic(ctx);
         }
         self.receive_sheet_transfers();
         self.apply_weave_style(ctx);
@@ -2422,9 +1916,36 @@ impl eframe::App for WeaveApp {
         frame.set_traffic_lights_position(&ctx, bar.y_range(), bar.left() + 12.0);
         #[cfg(not(target_os = "macos"))]
         let _ = (frame, bar);
+        self.show_recovery_warning(ui);
+        self.show_pdf_image_notice(ui);
+        self.show_external_notice(ui);
         let blocked = self.host_dialog_open();
+        self.remember_dialog_focus(&ctx);
         let mut row_commands = Vec::new();
-        ui.add_enabled_ui(!self.blocking_dialog_open(), |ui| {
+        editor_surface(ui, self.blocking_dialog_open(), |ui| {
+            // Changing the child UI leaves the user's theme, dialogs and the
+            // next keystroke untouched. A steady text caret stops requesting
+            // frames. Word draws its own blinking bar, so skip only the
+            // intermediate fade frames when there is no interaction.
+            if !blocked
+                && self.last_input.elapsed() >= std::time::Duration::from_secs(10)
+                && !ui.input(|i| i.pointer.any_down())
+            {
+                use crate::editor::Editor;
+                match self.host.active().map(|doc| &doc.editor) {
+                    Some(Editor::TextFile(_) | Editor::Rich(_)) => {
+                        ui.visuals_mut().text_cursor.blink = false;
+                    }
+                    Some(Editor::Word(_))
+                        if ui.input(|i| {
+                            i.raw.events.is_empty() && i.smooth_scroll_delta == egui::Vec2::ZERO
+                        }) =>
+                    {
+                        ui.style_mut().animation_time = 0.0;
+                    }
+                    _ => {}
+                }
+            }
             if self.panes.is_split() {
                 row_commands = self.show_split(ui, blocked);
             } else if self.mounted != self.host.workspace.active() {
@@ -2455,7 +1976,10 @@ impl eframe::App for WeaveApp {
         self.receive_generated();
         self.host.sync_dirty();
         self.autosave(&ctx);
+        self.remember_dialog_focus(&ctx);
+        let was_blocked = self.blocking_dialog_open();
         self.dialogs(&ctx);
+        self.restore_dialog_focus(&ctx, was_blocked);
         let title = self
             .host
             .workspace
@@ -2464,16 +1988,29 @@ impl eframe::App for WeaveApp {
             .map(|t| {
                 format!(
                     "{}{} — Weave Office",
-                    t.title,
+                    tabs::caption(&self.host.workspace, t),
                     if t.is_dirty() { " •" } else { "" }
                 )
             })
             .unwrap_or_else(|| "Weave Office".into());
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        // Even a no-op viewport command asks egui to draw another frame.
+        // Compare what we sent, since some window systems cannot read titles back.
+        if self.sent_title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.sent_title = title;
+        }
         if !self.allow_exit && !self.actions.is_empty() {
             self.process_actions(&ctx);
         }
-        if self.close_plan.is_some() {
+        // A dialog or error raised while applying the edits takes precedence.
+        // Do not keep an old close request around for a later document.
+        if let Some(request) = self.close_after_input.take()
+            && !self.allow_exit
+            && !self.host_dialog_open()
+        {
+            self.start_window_close(request);
+        }
+        if self.close_plan.is_some() && self.close_prompt.is_none() {
             ctx.request_repaint();
         }
         if let Some(frames) = &mut self.startup_frames {
@@ -2486,19 +2023,10 @@ impl eframe::App for WeaveApp {
         }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(parent) = settings_path().parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(data) = serde_json::to_vec_pretty(&self.settings) {
-            let path = settings_path();
-            if let Some(parent) = path.parent() {
-                if let Ok(mut file) = tempfile::NamedTempFile::new_in(parent) {
-                    use std::io::Write;
-                    if file.write_all(&data).is_ok() {
-                        let _ = file.persist(path);
-                    }
-                }
-            }
+        if let Some(profile) = &mut self.profile
+            && let Err(error) = profile.update(&mut self.settings, None)
+        {
+            eprintln!("cannot save settings: {error}");
         }
     }
 }
@@ -2567,6 +2095,21 @@ fn quiet_editor_input(ctx: &egui::Context, draw: impl FnOnce()) {
     draw();
     ctx.input_mut(|input| *input = original);
 }
+
+// The dialog already dims the entire window with a single backdrop. Keep
+// widgets disabled, but avoid applying an additional alpha to every shape.
+// In particular, tinting a shared text galley clones and recolors *all* of
+// its rows, including those well outside the document viewport.
+fn editor_surface(ui: &mut egui::Ui, blocked: bool, draw: impl FnOnce(&mut egui::Ui)) {
+    let opacity = ui.opacity();
+    ui.add_enabled_ui(!blocked, |ui| {
+        if blocked {
+            ui.set_opacity(opacity);
+        }
+        draw(ui);
+    });
+}
+
 fn frozen_editor_input(ctx: &egui::Context, draw: impl FnOnce()) {
     let options = ctx.options(|o| o.input_options);
     let original = ctx.input_mut(|input| {
@@ -2584,12 +2127,6 @@ fn frozen_editor_input(ctx: &egui::Context, draw: impl FnOnce()) {
     });
     draw();
     ctx.input_mut(|input| *input = original);
-}
-fn settings_path() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Library/Application Support/Weave Office/settings.json")
 }
 fn kinds() -> [DocumentKind; 7] {
     [
@@ -2621,25 +2158,6 @@ fn short_title(title: &str) -> String {
     } else {
         text
     }
-}
-
-/// Host shortcuts must leave modified editor commands (e.g. ⇧⌘P) in the event stream.
-/// egui's consume_key deliberately ignores additional Shift/Alt modifiers.
-fn consume_exact_shortcut(
-    input: &mut egui::InputState,
-    modifiers: egui::Modifiers,
-    key: Key,
-) -> bool {
-    let mut consumed = false;
-    input.events.retain(|event| {
-        let matches = matches!(event,
-            egui::Event::Key { key: actual, modifiers: actual_modifiers, pressed: true, .. }
-                if *actual == key && actual_modifiers.matches_exact(modifiers)
-        );
-        consumed |= matches;
-        !matches
-    });
-    consumed
 }
 
 #[cfg(test)]
@@ -2745,6 +2263,20 @@ mod tests {
         );
         ctx.end_pass().textures_delta.clear();
 
+        // Each chord is an independent press. A held F4 is a repeat even
+        // when the modifiers change, and must not close another document.
+        let release_f4 = |ctx: &egui::Context| {
+            let mut release = shortcut_event(Key::F4, egui::Modifiers::NONE);
+            if let egui::Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            ctx.begin_pass(egui::RawInput {
+                events: vec![release],
+                ..Default::default()
+            });
+            ctx.end_pass().textures_delta.clear();
+        };
+        release_f4(&ctx);
         ctx.set_os(egui::os::OperatingSystem::Mac);
         ctx.begin_pass(egui::RawInput {
             events: vec![shortcut_event(Key::F4, egui::Modifiers::ALT)],
@@ -2754,6 +2286,7 @@ mod tests {
         assert!(app.close_plan.is_none(), "Option+F4 does not quit on macOS");
         assert_eq!(ctx.input(|input| input.events.len()), 1);
         ctx.end_pass().textures_delta.clear();
+        release_f4(&ctx);
 
         ctx.begin_pass(egui::RawInput {
             events: vec![shortcut_event(Key::F4, egui::Modifiers::COMMAND)],
@@ -2782,6 +2315,7 @@ mod tests {
         assert!(app.close_plan.is_none());
         assert_eq!(ctx.input(|input| input.events.len()), 1);
         ctx.end_pass().textures_delta.clear();
+        release_f4(&ctx);
 
         ctx.begin_pass(egui::RawInput {
             events: vec![shortcut_event(Key::F4, egui::Modifiers::ALT)],
@@ -2818,6 +2352,117 @@ mod tests {
             repeat: false,
             modifiers,
         }
+    }
+
+    #[test]
+    fn pdf_history_shortcuts_restore_deleted_pages_and_preserve_event_order() {
+        let mut host = Host::default();
+        host.new_document(DocumentKind::Pdf).unwrap();
+        let editor = &mut host.active_mut().unwrap().editor;
+        editor.command("page.insert_blank", json!({})).unwrap();
+        editor.command("page.delete", json!({})).unwrap();
+        let mut app = test_app(host);
+        app.sync_single_pane();
+        let pages = |app: &WeaveApp| {
+            let crate::editor::Editor::Pdf(pdf) = &app.host.active().unwrap().editor else {
+                panic!("expected PDF");
+            };
+            let (_, id) = pdf.active_ids().unwrap();
+            pdf.session.get(id).unwrap().info.pages.len()
+        };
+        let ctx = egui::Context::default();
+        let send = |app: &mut WeaveApp, events| {
+            ctx.begin_pass(egui::RawInput {
+                events,
+                ..Default::default()
+            });
+            app.shortcuts(&ctx);
+            let remaining = ctx.input(|i| i.events.clone());
+            ctx.end_pass().textures_delta.clear();
+            remaining
+        };
+        let undo = shortcut_event(Key::Z, egui::Modifiers::COMMAND);
+        let redo = shortcut_event(Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+        let other = shortcut_event(Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::ALT);
+        assert_eq!(pages(&app), 1);
+        assert!(send(&mut app, vec![undo.clone()]).is_empty());
+        assert_eq!(pages(&app), 2);
+        let remaining = send(&mut app, vec![redo.clone(), other, undo]);
+        assert!(
+            matches!(remaining.as_slice(), [egui::Event::Key { key: Key::Z, modifiers, .. }] if modifiers.alt)
+        );
+        assert_eq!(pages(&app), 2);
+        assert!(send(&mut app, vec![redo]).is_empty());
+        assert_eq!(pages(&app), 1);
+        ctx.set_os(egui::os::OperatingSystem::Windows);
+        let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        assert!(send(&mut app, vec![shortcut_event(Key::Z, ctrl)]).is_empty());
+        assert_eq!(pages(&app), 2);
+        assert!(send(&mut app, vec![shortcut_event(Key::Y, ctrl)]).is_empty());
+        assert_eq!(pages(&app), 1);
+        ctx.set_os(egui::os::OperatingSystem::Mac);
+        let cmd = egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND;
+        assert!(send(&mut app, vec![shortcut_event(Key::Z, cmd)]).is_empty());
+        assert_eq!(pages(&app), 2);
+        assert_eq!(send(&mut app, vec![shortcut_event(Key::Y, cmd)]).len(), 1);
+        assert_eq!(pages(&app), 2);
+        assert!(
+            send(
+                &mut app,
+                vec![shortcut_event(Key::Z, cmd | egui::Modifiers::SHIFT)]
+            )
+            .is_empty()
+        );
+        assert_eq!(pages(&app), 1);
+    }
+
+    #[test]
+    fn pdf_history_shortcuts_leave_focused_text_dialogs_and_other_editors_alone() {
+        let ctx = egui::Context::default();
+        let undo = shortcut_event(Key::Z, egui::Modifiers::COMMAND);
+        let check = |app: &mut WeaveApp| {
+            ctx.begin_pass(egui::RawInput {
+                events: vec![undo.clone()],
+                ..Default::default()
+            });
+            let before = ctx.input(|i| i.events.clone());
+            app.shortcuts(&ctx);
+            assert_eq!(ctx.input(|i| i.events.clone()), before);
+            assert!(app.actions.is_empty());
+            ctx.end_pass().textures_delta.clear();
+        };
+        let mut host = Host::default();
+        host.new_document(DocumentKind::PlainText).unwrap();
+        let mut app = test_app(host);
+        app.sync_single_pane();
+        check(&mut app);
+
+        let mut host = Host::default();
+        host.new_document(DocumentKind::Pdf).unwrap();
+        host.active_mut()
+            .unwrap()
+            .editor
+            .command("page.rotate", json!({}))
+            .unwrap();
+        let mut app = test_app(host);
+        app.sync_single_pane();
+        app.preferences = true;
+        check(&mut app);
+        app.preferences = false;
+        let mut text = String::from("draft");
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.text_edit_singleline(&mut text).request_focus();
+        });
+        output.textures_delta.clear();
+        assert!(ctx.text_edit_focused());
+        check(&mut app);
+        ctx.memory_mut(|m| m.stop_text_input());
+        open_editor_modal(&mut app.host.active_mut().unwrap().editor);
+        check(&mut app);
+        assert_eq!(
+            app.host.active().unwrap().editor.history_available(),
+            (true, false)
+        );
     }
 
     #[test]
@@ -2974,7 +2619,11 @@ mod tests {
             "missing {second_title} in {labels:?}"
         );
         assert_eq!(
-            count("撤销 (⌘Z)"),
+            count(if ctx.os().is_mac() {
+                "撤销 (⌘Z)"
+            } else {
+                "撤销 (Ctrl+Z)"
+            }),
             2,
             "both editors must paint, labels={labels:?}"
         );
@@ -3193,6 +2842,71 @@ mod tests {
     }
 
     #[test]
+    fn text_open_groups_yield_in_order_and_mount_before_a_following_command() {
+        let temp = tempfile::tempdir().unwrap();
+        let files: Vec<_> = (0..73)
+            .map(|i| {
+                let ext = if i % 2 == 0 { "md" } else { "txt" };
+                let name = format!("收支 {i}.{ext}");
+                let path = temp.path().join(name);
+                std::fs::write(&path, format!("file {i}")).unwrap();
+                path.canonicalize().unwrap()
+            })
+            .collect();
+        let mut app = test_app(Host::default());
+        let ctx = egui::Context::default();
+        app.actions
+            .extend(files.iter().cloned().map(Action::OpenExternal));
+        app.actions.push_back(Action::NewText("rs"));
+        let mut seen = 0;
+        while seen < files.len() {
+            app.process_actions(&ctx);
+            assert!(app.error.is_none());
+            let tabs = app.host.workspace.tabs();
+            assert!((1..=24).contains(&(tabs.len() - seen)));
+            seen = tabs.len();
+            assert_eq!(tabs.last().unwrap().path.as_ref(), Some(&files[seen - 1]));
+            assert_eq!(app.host.workspace.active(), Some(tabs.last().unwrap().id));
+            assert_eq!(app.panes.focused_tab(), app.host.workspace.active());
+            assert_eq!(app.settings.recent[0], files[seen - 1]);
+            app.mount_active(&ctx).unwrap();
+        }
+        assert_eq!(app.actions.len(), 1, "the next command waits for mounting");
+        for (tab, file) in app.host.workspace.tabs().iter().zip(&files) {
+            assert_eq!(tab.path.as_ref(), Some(file));
+            assert!(!tab.is_dirty());
+        }
+        assert_eq!(app.settings.recent.len(), 16);
+        app.process_actions(&ctx);
+        assert_eq!(app.host.documents.len(), files.len() + 1);
+        assert!(app.actions.is_empty());
+    }
+
+    #[test]
+    fn one_missing_text_file_pauses_a_group_without_losing_the_rest() {
+        let temp = tempfile::tempdir().unwrap();
+        let [first, missing, last] = ["a.txt", "gone.txt", "z.md"].map(|n| temp.path().join(n));
+        std::fs::write(&first, "first").unwrap();
+        std::fs::write(&last, "last").unwrap();
+        let mut app = test_app(Host::default());
+        let ctx = egui::Context::default();
+        app.actions
+            .extend([first.clone(), missing, last.clone()].map(Action::Open));
+        for _ in 0..3 {
+            app.process_actions(&ctx);
+            app.mount_active(&ctx).unwrap();
+        }
+        assert!(app.error.take().unwrap().contains("gone.txt"));
+        assert_eq!(app.host.documents.len(), 1);
+        assert_eq!(app.settings.recent, [first.canonicalize().unwrap()]);
+        assert!(matches!(app.actions.front(), Some(Action::Open(path)) if path == &last));
+        app.process_actions(&ctx);
+        assert_eq!(app.host.documents.len(), 2);
+        assert_eq!(app.settings.recent[0], last.canonicalize().unwrap());
+        assert!(app.actions.is_empty());
+    }
+
+    #[test]
     fn host_dialogs_keep_external_opens_in_order_until_dismissed() {
         let directory = tempfile::tempdir().unwrap();
         let mut source = Host::default();
@@ -3407,7 +3121,11 @@ mod tests {
         replay.draw_chrome = true;
         replay.frame(Vec::new());
         replay.frame(Vec::new());
-        let open = replay.widget_rect("打开 (⌘O)");
+        let open = replay.widget_rect(if replay.ctx.os().is_mac() {
+            "打开 (⌘O)"
+        } else {
+            "打开 (Ctrl+O)"
+        });
         replay.click(open.center());
         assert!(replay.app.file_dialogs.is_empty());
         assert_eq!(replay.app.host.workspace.active(), Some(id));
@@ -3425,6 +3143,7 @@ mod tests {
             "新建",
             "打开",
             "保存",
+            "全部保存",
             "另存为",
             "打印",
             "关闭",
@@ -3509,9 +3228,14 @@ mod tests {
             language: UiLanguage::En,
             ..Settings::default()
         };
-        let restored: Settings =
-            serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config/settings.json");
+        legacy.save(&path).unwrap();
+        saved.save(&path).unwrap();
+        let restored: Settings = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(restored.language, UiLanguage::En);
+        assert!(saved.save(&path.join("invalid.json")).is_err());
+        assert_eq!(path.parent().unwrap().read_dir().unwrap().count(), 1);
     }
 
     #[test]
@@ -3888,7 +3612,7 @@ mod tests {
             .collect();
         let mut app = test_app(host);
         app.enable_recovery_in(root.path());
-        assert!(!app.restore_prompt);
+        assert!(app.restore_prompt.is_none());
         // The person paused: both unsaved documents are copied.
         app.last_input = std::time::Instant::now() - crate::recovery::IDLE;
         app.autosave(&egui::Context::default());
@@ -3899,10 +3623,10 @@ mod tests {
 
         let mut next = test_app(Host::default());
         next.enable_recovery_in(root.path());
-        assert!(next.restore_prompt);
+        assert!(next.restore_prompt.is_some());
         next.restore_recovered();
         assert!(next.error.is_none(), "{:?}", next.error);
-        assert!(!next.restore_prompt);
+        assert!(next.restore_prompt.is_none());
         let mut restored: Vec<(String, bool)> = next
             .host
             .workspace
@@ -3965,6 +3689,85 @@ mod tests {
     }
 
     #[test]
+    fn recovery_keeps_the_previous_draft_if_this_run_cannot_store_it() {
+        let root = tempfile::tempdir().unwrap();
+        let mut first = test_app(Host::default());
+        let tab = first.host.new_document(DocumentKind::PlainText).unwrap();
+        first.enable_recovery_in(root.path());
+        let mut recovery = first.recovery.take().unwrap();
+        recovery.copy(
+            tab,
+            DocumentKind::PlainText,
+            "draft.txt",
+            None,
+            Box::new(|| Ok(b"only surviving copy".to_vec())),
+            std::time::Instant::now(),
+        );
+        recovery.crash();
+        let mut app = test_app(Host::default());
+        app.enable_recovery_in(root.path());
+        let run = app.recovery.as_ref().unwrap();
+        let old = run.found()[0].file.clone();
+        // Block publication of the new manifest after the document itself was copied.
+        std::fs::create_dir(run.dir().join("1.json")).unwrap();
+        app.restore_recovered();
+        assert!(app.error.is_some());
+        assert_eq!(std::fs::read(&old).unwrap(), b"only surviving copy");
+        assert_eq!(app.host.workspace.tabs().len(), 1);
+        drop(app);
+        let mut retry = test_app(Host::default());
+        retry.enable_recovery_in(root.path());
+        assert!(retry.restore_prompt.is_some());
+        retry.restore_recovered();
+        assert!(retry.error.is_none());
+        assert_eq!(retry.host.workspace.tabs().len(), 1);
+        retry.recovery.take().unwrap().crash();
+        let last = crate::recovery::Recovery::open(root.path()).unwrap();
+        assert_eq!(last.found().len(), 1);
+        assert_eq!(
+            std::fs::read(&last.found()[0].file).unwrap(),
+            b"only surviving copy"
+        );
+    }
+
+    #[test]
+    fn a_utf16_draft_that_outgrew_the_open_limit_is_still_recoverable() {
+        use std::io::Write;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("1.md");
+        let mut file = std::fs::File::create(&path).unwrap();
+        // 32 MiB of ASCII becomes just over 64 MiB including the UTF-16 BOM.
+        file.write_all(b"\xff\xfe").unwrap();
+        let block = b"a\0".repeat(32 * 1024);
+        let limit = weave_text_editor::file::MAX_BYTES;
+        for _ in 0..limit / block.len() {
+            file.write_all(&block).unwrap();
+        }
+        drop(file);
+        let mut host = Host::default();
+        let kind = DocumentKind::Markdown;
+        assert!(
+            weave_text_editor::TextApp::open(weave_text_editor::Kind::Markdown, &path).is_err()
+        );
+        let restored = host.restore(kind, "recovered", &path, None).unwrap();
+        assert!(host.dirty(restored));
+        assert!(host.path(restored).is_none());
+        let crate::editor::Editor::TextFile(app) = &host.documents[&restored].editor else {
+            panic!("expected a text draft");
+        };
+        assert_eq!(app.text().len(), limit / 2);
+        assert!(app.text().bytes().all(|b| b == b'a'));
+        // Never read past the budget of the recovery writer.
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(crate::recovery::MAX_COPY as u64 + 1)
+            .unwrap();
+        assert!(host.restore(kind, "too large", &path, None).is_err());
+    }
+
+    #[test]
     fn every_editor_s_recovery_copy_reopens() {
         let directory = tempfile::tempdir().unwrap();
         for kind in kinds() {
@@ -3986,16 +3789,23 @@ mod tests {
         let mounted = host.workspace.active();
         WeaveApp {
             _native_menu: crate::native_file_panel::AppMenu::default(),
+            sent_title: String::new(),
             host,
             mounted,
             panes: crate::panes::Panes::default(),
             actions: VecDeque::new(),
+            close_after_input: None,
             close_plan: None,
             close_prompt: None,
+            save_conflict: None,
+            conflict_preview: None,
+            save_all: None,
             recovery: None,
-            restore_prompt: false,
+            recovery_unavailable: None,
+            restore_prompt: None,
             last_input: std::time::Instant::now(),
             close_focus: None,
+            dialog_focus: None,
             error: None,
             new_picker: false,
             new_anchor: None,
@@ -4006,9 +3816,16 @@ mod tests {
             file_dialogs: VecDeque::new(),
             allow_exit: false,
             settings: Settings::default(),
+            profile: None,
             ui_font: None,
             fonts: crate::font_set::FontSet::new(egui::FontDefinitions::default()),
             tab_scroll: 0.0,
+            tab_view_width: 0.0,
+            tab_search: None,
+            open_comparison: None,
+            external: Default::default(),
+            closed_tabs: Default::default(),
+            pdf_image_notices: Default::default(),
             reveal_tab: None,
             control_click: false,
             #[cfg(target_os = "macos")]
@@ -4049,6 +3866,7 @@ mod tests {
             ids: vec![source, target],
             index: 2,
             quit: true,
+            ..Default::default()
         });
         app.advance_close(&egui::Context::default());
         assert!(app.close_plan.is_none());
@@ -4074,6 +3892,7 @@ mod tests {
             ids: vec![source, target],
             index: 2,
             quit: true,
+            ..Default::default()
         });
         app.actions.push_back(Action::Command("edit.undo"));
         app.advance_close(&egui::Context::default());
@@ -4191,6 +4010,35 @@ mod tests {
             2,
             "no tab was discarded during the rejected quit"
         );
+    }
+
+    #[test]
+    fn save_all_stops_at_invalid_grid_input_and_keeps_other_drafts_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stock.xlsx");
+        let mut host = Host::default();
+        let grid = host.new_document(DocumentKind::Spreadsheet).unwrap();
+        host.save_as(grid, &path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        grid_stop_validation_draft(&mut host, grid);
+        let word = host.new_document(DocumentKind::Text).unwrap();
+        host.active_mut()
+            .unwrap()
+            .editor
+            .command("text.insert", json!({"text":"still here"}))
+            .unwrap();
+        let mut app = test_app(host);
+        let ctx = egui::Context::default();
+        app.begin_save_all().unwrap();
+        ctx.run_ui(Default::default(), |_| app.advance_save_all(&ctx))
+            .textures_delta
+            .clear();
+        assert!(app.save_all.is_none() && app.file_dialogs.is_empty());
+        assert!(app.error.as_ref().is_some_and(|e| e.contains("stock.xlsx")));
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert!(app.host.dirty(word));
+        assert_grid_stop_draft(&app.host, grid);
+        assert_eq!(app.host.workspace.active(), Some(word));
     }
 
     fn grid_stop_validation_draft(host: &mut Host, id: TabId) {
@@ -4502,6 +4350,11 @@ mod tests {
         let mut host = Host::default();
         let grid = host.new_document(DocumentKind::Spreadsheet).unwrap();
         let word = host.new_document(DocumentKind::Text).unwrap();
+        host.active_mut()
+            .unwrap()
+            .editor
+            .command("text.insert", json!({"text":"Draft"}))
+            .unwrap();
         grid_stop_validation_draft(&mut host, grid);
         host.workspace.activate(grid);
         let mut app = test_app(host);
@@ -4515,7 +4368,7 @@ mod tests {
 
         // The shared prompt's Don't Save choice approves the draft without flushing it.
         app.close_prompt = None;
-        app.close_plan.as_mut().unwrap().index += 1;
+        app.close_plan.as_mut().unwrap().discard(grid);
         app.advance_close(&ctx);
         assert_eq!(app.host.workspace.active(), Some(word));
         assert_eq!(app.mounted, Some(grid));
@@ -4526,6 +4379,8 @@ mod tests {
         );
         assert_grid_stop_draft(&app.host, grid);
         app.advance_close(&ctx);
+        assert_eq!(app.close_prompt.take(), Some(word));
+        app.close_plan.as_mut().unwrap().discard(word);
         assert_eq!(app.close_plan.as_ref().unwrap().index, 2);
         app.advance_close(&ctx);
         assert!(app.allow_exit);
@@ -4547,10 +4402,9 @@ mod tests {
         mount_test_frame(&mut app, &ctx, false);
         app.begin_close(None, true);
         app.advance_close(&ctx);
-        assert_eq!(app.host.workspace.active(), Some(word));
+        // Checking the first, clean file must not unmount a rejected draft.
+        assert_eq!(app.host.workspace.active(), Some(grid));
         assert_eq!(app.mounted, Some(grid));
-        mount_test_frame(&mut app, &ctx, false);
-        app.advance_close(&ctx);
         assert_eq!(app.close_plan.as_ref().unwrap().index, 1);
         app.advance_close(&ctx);
         assert_eq!(app.host.workspace.active(), Some(grid));
@@ -4624,6 +4478,8 @@ mod tests {
         output: egui::FullOutput,
         commands: Vec<egui::ViewportCommand>,
         shell_payloads: Vec<(Option<TabId>, Option<TabId>)>,
+        screen_width: f32,
+        screen_height: f32,
         time: f64,
         maximized: bool,
         draw_chrome: bool,
@@ -4639,6 +4495,8 @@ mod tests {
                 output: egui::FullOutput::default(),
                 commands: Vec::new(),
                 shell_payloads: Vec::new(),
+                screen_width: 1200.0,
+                screen_height: 800.0,
                 time: 0.0,
                 maximized: false,
                 draw_chrome: false,
@@ -4654,7 +4512,7 @@ mod tests {
             let mut input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(1200.0, 800.0),
+                    egui::vec2(self.screen_width, self.screen_height),
                 )),
                 time: Some(self.time),
                 focused: true,
@@ -4731,11 +4589,15 @@ mod tests {
         }
 
         fn button(&mut self, pos: egui::Pos2, pressed: bool) {
+            self.pointer_button(pos, egui::PointerButton::Primary, pressed);
+        }
+
+        fn pointer_button(&mut self, pos: egui::Pos2, button: egui::PointerButton, pressed: bool) {
             self.frame(vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
                     pos,
-                    button: egui::PointerButton::Primary,
+                    button,
                     pressed,
                     modifiers: egui::Modifiers::NONE,
                 },
@@ -4753,6 +4615,63 @@ mod tests {
                 "content interaction must not drag the native window: {:?}",
                 self.commands,
             );
+        }
+    }
+
+    #[test]
+    fn small_file_menu_scrolls_to_the_last_action_with_arrows_and_the_wheel() {
+        language::set_current(UiLanguage::ZhHans);
+        for keyboard in [true, false] {
+            let mut host = Host::default();
+            host.new_text_file("txt").unwrap();
+            let mut replay = ShellPointerReplay::new(host);
+            replay.screen_height = 292.0;
+            replay.screen_width = 490.0;
+            replay.draw_chrome = true;
+            replay.frame(vec![]);
+            replay.frame(vec![]);
+            let file = replay.widget_rect("文件");
+            replay.click(file.center());
+            replay.frame(vec![]);
+            replay.frame(vec![]);
+            let top = replay.widget_rect("新建");
+            assert!(top.top() >= file.bottom(), "{top:?} overlaps {file:?}");
+            if keyboard {
+                replay.frame(vec![shortcut_event(Key::ArrowUp, egui::Modifiers::NONE)]);
+            } else {
+                replay.frame(vec![
+                    egui::Event::PointerMoved(top.center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -4_000.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            for _ in 0..12 {
+                replay.frame(vec![]);
+            }
+            let quit = replay.widget_rect("退出");
+            assert!(
+                quit.bottom() <= replay.screen_height,
+                "{quit:?}, keyboard={keyboard}"
+            );
+            assert!(quit.top() > file.bottom());
+            if keyboard {
+                replay.frame(vec![shortcut_event(Key::Enter, egui::Modifiers::NONE)]);
+            } else {
+                replay.click(quit.center());
+            }
+            assert!(replay.app.close_plan.as_ref().is_some_and(|plan| plan.quit));
+            replay.app.close_plan = None;
+            replay.frame(vec![]);
+            replay.frame(vec![]);
+            replay.click(file.center());
+            replay.frame(vec![]);
+            replay.frame(vec![]);
+            assert!(replay.widget_rect("新建").top() >= file.bottom());
         }
     }
 
@@ -4798,6 +4717,33 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_names_label_both_the_tab_and_its_close_button_until_save_as() {
+        language::set_current(UiLanguage::ZhHans);
+        let mut host = Host::default();
+        let a = host.new_text_file("txt").unwrap();
+        let b = host.new_text_file("txt").unwrap();
+        host.workspace.set_path(a, "甲组/事项.txt".into());
+        host.workspace.set_path(b, "乙组/事项.txt".into());
+        let mut replay = ShellPointerReplay::new(host);
+        assert_ne!(
+            replay.widget_rect("事项.txt · 甲组"),
+            replay.widget_rect("事项.txt · 乙组")
+        );
+        assert!(replay.widget_rect("关闭 事项.txt · 甲组").width() > 0.0);
+        assert_eq!(replay.app.pane_title(Some(b)), "乙组 · 事项.txt");
+        assert_eq!(replay.app.host.workspace.tab(a).unwrap().title, "事项.txt");
+        replay
+            .app
+            .host
+            .workspace
+            .set_path(a, "甲组/新名.txt".into());
+        replay.frame(vec![]);
+        assert!(replay.widget_rect("新名.txt").width() > 0.0);
+        assert!(replay.widget_rect("关闭 事项.txt").width() > 0.0);
+        assert_eq!(replay.app.pane_title(Some(b)), "事项.txt");
+    }
+
+    #[test]
     fn shell_pointer_drag_reorders_tabs_without_dragging_the_window() {
         let mut host = Host::default();
         let first = host.new_document(DocumentKind::Text).unwrap();
@@ -4838,6 +4784,136 @@ mod tests {
         assert!(egui::DragAndDrop::payload::<TabId>(&replay.ctx).is_none());
         replay.assert_no_window_drag();
         assert!(replay.app.error.is_none());
+    }
+
+    #[test]
+    fn shell_pointer_tab_drop_at_the_end_including_the_close_target_never_closes() {
+        language::set_current(UiLanguage::ZhHans);
+        for close_area in [false, true] {
+            let mut host = Host::default();
+            let [a, b, c] = ["One.txt", "Two.txt", "Three.txt"].map(|name| {
+                let id = host.new_text_file("txt").unwrap();
+                host.workspace.set_path(id, name.into());
+                id
+            });
+            let mut replay = ShellPointerReplay::new(host);
+            let source = replay.widget_rect("One.txt").center();
+            let target = if close_area {
+                replay.widget_rect("关闭 Three.txt").center()
+            } else {
+                replay.widget_rect("Three.txt").right_center() - egui::vec2(5.0, 0.0)
+            };
+            replay.move_to(source);
+            replay.button(source, true);
+            replay.move_to(source + egui::vec2(20.0, 0.0));
+            replay.move_to(target);
+            replay.button(target, false);
+            assert_eq!(
+                replay
+                    .app
+                    .host
+                    .workspace
+                    .tabs()
+                    .iter()
+                    .map(|t| t.id)
+                    .collect::<Vec<_>>(),
+                [b, c, a]
+            );
+            assert_eq!(replay.app.host.workspace.active(), Some(c));
+            assert!(replay.app.close_plan.is_none());
+            replay.assert_no_window_drag();
+        }
+    }
+
+    #[test]
+    fn shell_pointer_middle_click_uses_the_unsaved_close_prompt() {
+        let mut host = Host::default();
+        let id = host.new_document(DocumentKind::Text).unwrap();
+        host.workspace.set_path(id, "Draft.docx".into());
+        host.active_mut()
+            .unwrap()
+            .editor
+            .command("text.insert", json!({"text":"Needs approval"}))
+            .unwrap();
+        let mut replay = ShellPointerReplay::new(host);
+        let pos = replay.widget_rect("Draft.docx •").center();
+        for pressed in [true, false] {
+            replay.pointer_button(pos, egui::PointerButton::Middle, pressed);
+        }
+        assert_eq!(replay.app.close_plan.as_ref().unwrap().ids, [id]);
+        replay.app.advance_close(&replay.ctx);
+        assert_eq!(replay.app.close_prompt, Some(id));
+        assert!(replay.app.host.dirty(id));
+        replay.assert_no_window_drag();
+    }
+
+    #[test]
+    fn shell_pointer_drag_to_offscreen_tab_keeps_going_when_the_pointer_stops() {
+        language::set_current(UiLanguage::ZhHans);
+        let mut host = Host::default();
+        let ids: Vec<_> = (0..10)
+            .map(|i| {
+                let id = host.new_text_file("txt").unwrap();
+                host.workspace.set_path(id, format!("{i}.txt").into());
+                id
+            })
+            .collect();
+        host.workspace.activate(ids[0]);
+        let mut replay = ShellPointerReplay::new(host);
+        let source = replay.widget_rect("0.txt").center();
+        let edge = egui::pos2(replay.widget_rect("新建文件").left() - 12.0, source.y);
+        replay.move_to(source);
+        replay.button(source, true);
+        replay.move_to(source + egui::vec2(20.0, 0.0));
+        replay.move_to(edge);
+        let first_step = replay.app.tab_scroll;
+        for _ in 0..60 {
+            replay.frame(vec![]);
+        }
+        assert!(replay.app.tab_scroll > first_step + 600.0);
+        let target = replay.widget_rect("9.txt").right_center() - egui::vec2(3.0, 0.0);
+        replay.move_to(target);
+        replay.button(target, false);
+        assert_eq!(replay.app.host.workspace.tabs().last().unwrap().id, ids[0]);
+        assert_eq!(replay.app.host.workspace.active(), Some(ids[0]));
+        replay.assert_no_window_drag();
+    }
+
+    #[test]
+    fn shell_pointer_tab_side_menus_prepare_only_the_chosen_neighbors() {
+        language::set_current(UiLanguage::ZhHans);
+        for (name, label, expected) in [
+            ("B.txt", "关闭左侧标签", vec![0]),
+            ("B.txt", "关闭右侧标签", vec![2, 3]),
+            ("A.txt", "关闭左侧标签", vec![]),
+            ("D.txt", "关闭右侧标签", vec![]),
+        ] {
+            let mut host = Host::default();
+            let ids = ["A.txt", "B.txt", "C.txt", "D.txt"].map(|name| {
+                let id = host.new_text_file("txt").unwrap();
+                host.workspace.set_path(id, name.into());
+                id
+            });
+            let mut replay = ShellPointerReplay::new(host);
+            let pos = replay.widget_rect(name).center();
+            for pressed in [true, false] {
+                replay.pointer_button(pos, egui::PointerButton::Secondary, pressed);
+            }
+            replay.frame(vec![]);
+            replay.frame(vec![]);
+            replay.click(replay.widget_rect(label).center());
+            if expected.is_empty() {
+                assert!(replay.app.close_plan.is_none());
+            } else {
+                let plan = replay.app.close_plan.as_ref().unwrap();
+                assert_eq!(
+                    plan.ids,
+                    expected.iter().map(|&i| ids[i]).collect::<Vec<_>>()
+                );
+                assert!(!plan.quit);
+            }
+            replay.assert_no_window_drag();
+        }
     }
 
     #[test]
@@ -5081,7 +5157,10 @@ mod tests {
         assert!(app.host.documents.contains_key(&id));
         // The user chooses Don't Save; no draft flush can prevent this explicit decision.
         app.close_prompt = None;
-        app.close_plan.as_mut().expect("close transaction").index += 1;
+        app.close_plan
+            .as_mut()
+            .expect("close transaction")
+            .discard(id);
         app.advance_close(&ctx);
         assert!(!app.host.documents.contains_key(&id));
         assert!(!app.allow_exit);
@@ -5424,11 +5503,7 @@ mod tests {
             "年度经营分析与客户回访计划 English"
         )));
         let tab = replay.app.host.workspace.tab(id).unwrap();
-        let caption = format!(
-            "{}{}",
-            short_title(&tab.title),
-            if tab.is_dirty() { " •" } else { "" }
-        );
+        let caption = format!("{}{}", tab.title, if tab.is_dirty() { " •" } else { "" });
         let body = replay.widget_rect(&caption);
         let new_file = replay.widget_rect("新建文件");
         let update = replay
@@ -5454,13 +5529,12 @@ mod tests {
                 .flatten()
             })
             .map(rect)
-            .filter(|candidate| {
+            .find(|candidate| {
                 candidate.center().y >= body.top()
                     && candidate.center().y <= body.bottom()
                     && candidate.left() >= body.left()
                     && candidate.right() <= body.right()
             })
-            .next()
             .expect("active tab icon accessible inside its body");
         let close_label = format!("关闭 {}", tab.title);
         let close = update
@@ -5502,6 +5576,142 @@ mod tests {
             icon.top() >= complete_tab.top() && icon.bottom() <= complete_tab.bottom(),
             "active icon leaves the title-bar row: {icon:?}, tab {complete_tab:?}"
         );
+    }
+
+    #[test]
+    fn crowded_tabs_keep_the_active_file_visible_on_resize_but_allow_wheel_browsing() {
+        language::set_current(UiLanguage::ZhHans);
+        let mut host = Host::default();
+        for i in 0..16 {
+            host.workspace
+                .add(DocumentKind::PlainText, format!("{i}.txt"), None)
+                .unwrap();
+        }
+        let mut replay = ShellPointerReplay::new(host);
+        replay.app.reveal_tab = replay.app.host.workspace.active();
+        replay.frame(vec![]);
+        let offset = replay.app.tab_scroll;
+        replay.screen_width = 775.0;
+        replay.frame(vec![]);
+        replay.frame(vec![]);
+        assert!(replay.app.tab_scroll > offset + 390.0);
+        let width = replay.widget_rect("新建文件").left();
+        assert!(replay.widget_rect("关闭 15.txt").right() <= width);
+        let pos = replay.widget_rect("15.txt").center();
+        replay.frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 1000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        for _ in 0..24 {
+            replay.frame(vec![]);
+        }
+        assert!(replay.app.tab_scroll < offset);
+        let manual = replay.app.tab_scroll;
+        replay.screen_width = 720.0;
+        replay.frame(vec![]);
+        assert!(replay.app.tab_scroll <= manual + 1.0);
+    }
+
+    #[test]
+    fn crowded_tabs_leave_room_for_actions_and_only_render_visible_buttons() {
+        let mut host = Host::default();
+        for i in 0..240 {
+            host.workspace
+                .add(DocumentKind::Markdown, format!("Report {i:03}.md"), None)
+                .unwrap();
+        }
+        let mut replay = ShellPointerReplay::new(host);
+        replay.app.reveal_tab = replay.app.host.workspace.active();
+        replay.frame(Vec::new());
+        replay.frame(Vec::new());
+        let visible = replay
+            .output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.role() == egui::accesskit::Role::Button
+                    && node.label().is_some_and(|s| s.starts_with("Report "))
+            })
+            .count();
+        assert!((4..=6).contains(&visible), "{visible} tab buttons");
+        let last = replay.widget_rect("关闭 Report 239.md");
+        let new_file = replay.widget_rect("新建文件");
+        assert!(last.right() <= new_file.left());
+        if !cfg!(target_os = "macos") {
+            let search = replay.widget_rect("搜索标签 (Ctrl+Shift+O)");
+            let split = replay.widget_rect("分屏");
+            let minimize = replay.widget_rect("最小化窗口");
+            assert!(new_file.right() <= search.left());
+            assert!(search.right() <= split.left());
+            assert!(split.right() <= minimize.left());
+        }
+    }
+
+    #[test]
+    fn open_tab_search_defers_external_open_and_respects_host_modals() {
+        let mut host = Host::default();
+        let original = host.new_document(DocumentKind::PlainText).unwrap();
+        let mut app = test_app(host);
+        let ctx = egui::Context::default();
+        let shortcut = egui::Event::Key {
+            key: Key::O,
+            physical_key: Some(Key::O),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        };
+        for blocked in [true, false] {
+            app.preferences = blocked;
+            ctx.begin_pass(egui::RawInput {
+                events: vec![shortcut.clone()],
+                ..Default::default()
+            });
+            app.shortcuts(&ctx);
+            assert_eq!(app.tab_search.is_none(), blocked);
+            assert!(ctx.input(|i| i.events.is_empty()));
+            ctx.end_pass().textures_delta.clear();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("another.md");
+        std::fs::write(&path, "hello").unwrap();
+        app.actions.push_back(Action::OpenExternal(path.clone()));
+        app.process_actions(&ctx);
+        assert_eq!(app.host.workspace.active(), Some(original));
+        assert_eq!(app.actions.len(), 1);
+        ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: Some(Key::Escape),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| app.dialogs(ui.ctx()),
+        )
+        .textures_delta
+        .clear();
+        assert!(app.tab_search.is_none());
+        app.process_actions(&ctx);
+        assert_eq!(app.host.workspace.tabs().len(), 2);
+        let active = app.host.workspace.active().unwrap();
+        assert_eq!(
+            app.host.path(active),
+            Some(path.canonicalize().unwrap().as_path())
+        );
+        assert!(!app.host.dirty(original));
     }
 
     #[test]

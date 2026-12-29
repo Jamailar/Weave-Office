@@ -65,12 +65,20 @@ impl SlideApp {
     }
 
     pub fn hosted_save(&mut self, path: &std::path::Path) -> Result<(), String> {
+        self.hosted_save_with(path, None)
+    }
+
+    /// Keep the complete save command and its bookkeeping on either
+    /// side of the host's checked write. A failed write stays unsaved.
+    pub fn hosted_save_with(&mut self, path: &std::path::Path, writer: Option<deckcraft_engine::HostSaveWriter>) -> Result<(), String> {
         self.hosted_flush()?;
         let path = path
             .to_str()
             .ok_or_else(|| if self.hosted_zh_hans { "文件路径不是有效的 Unicode 文本" } else { "The file path is not valid Unicode" }.to_string())?;
         self.host_dispatch = true;
+        self.session.host_save_writer = writer;
         let result = self.run("file.saveAs", json!({"path": path}));
+        self.session.host_save_writer = None;
         self.host_dispatch = false;
         result.map(|_| ()).map_err(|e| if self.hosted_zh_hans { format!("保存失败：{e}") } else { e })
     }
@@ -213,6 +221,28 @@ mod tests {
         assert!(!requests[1].directory);
         assert!(requests[1].files[0].name.ends_with(".pdf"));
         assert!(requests[1].files[0].bytes.starts_with(b"%PDF"));
+        assert_eq!(app.session.active().unwrap().doc, before);
+        assert_eq!(app.hosted_dirty(), dirty);
+        assert!(app.take_host_commands().is_empty());
+    }
+
+    #[test]
+    fn rejected_hosted_export_does_not_fall_back_to_a_local_picker() {
+        let services = crate::Services {
+            export_files: Some(Box::new(|request| {
+                assert_eq!(request.files.len(), 1);
+                assert!(request.files[0].bytes.starts_with(b"PK"));
+                Err("Host cancelled export".into())
+            })),
+            pick_save: Some(Box::new(|_| panic!("unexpected local save picker"))),
+            ..Default::default()
+        };
+        let mut app = SlideApp::new(deckcraft_engine::Session::with_new(), services);
+        app.enable_hosted();
+        let before = app.session.active().unwrap().doc.clone();
+        let dirty = app.hosted_dirty();
+        assert!(!app.export_as("pptx", json!({})));
+        assert_eq!(app.status.as_ref().map(|(s, _)| s.as_str()), Some("Host cancelled export"));
         assert_eq!(app.session.active().unwrap().doc, before);
         assert_eq!(app.hosted_dirty(), dirty);
         assert!(app.take_host_commands().is_empty());

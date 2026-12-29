@@ -100,10 +100,18 @@ impl SheetApp {
     }
 
     pub fn hosted_save(&mut self, path: &std::path::Path) -> Result<(), String> {
+        self.hosted_save_with(path, None)
+    }
+
+    /// Keep the complete save command and its bookkeeping on either
+    /// side of the host's checked write. A failed write stays unsaved.
+    pub fn hosted_save_with(&mut self, path: &std::path::Path, writer: Option<gridcraft_engine::HostSaveWriter>) -> Result<(), String> {
         self.hosted_flush()?;
         let path = path.to_str().ok_or("The file path is not valid Unicode")?;
         self.host_dispatch = true;
+        self.session.host_save_writer = writer;
         let result = self.run("file.saveAs", json!({"path": path}));
+        self.session.host_save_writer = None;
         self.host_dispatch = false;
         result.map(|_| ())
     }
@@ -192,6 +200,7 @@ mod tests {
         assert!(app.take_host_commands().is_empty());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn hosted_exports_with_paths_are_queued_without_writing() {
         let mut session = gridcraft_engine::Session::new();
@@ -199,13 +208,8 @@ mod tests {
         let mut app = SheetApp::new(session, crate::Services::default());
         app.enable_hosted();
         for (id, extension) in [("file.exportPdf", "pdf"), ("file.exportCsv", "csv"), ("file.exportHtml", "html")] {
-            let path = std::env::temp_dir().join(format!(
-                "gridcraft-hosted-export-{}-{}-{}.{}",
-                std::process::id(),
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
-                extension,
-                extension
-            ));
+            let path = std::env::temp_dir().join(format!("gridcraft-hosted-export-{}-{id}.{extension}", std::process::id()));
+            assert!(path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
             let params = json!({"path": path});
             assert!(app.hosted_command(id, params.clone()).is_ok());
             assert!(!path.exists(), "{id} wrote outside the host");

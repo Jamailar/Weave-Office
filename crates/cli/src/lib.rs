@@ -5,26 +5,32 @@
 //! works on the same engines as the editors; `--json` wraps every answer in one envelope:
 //! `{"ok":true,"data":…}` or `{"ok":false,"error":{"code","message","suggestion"}}`.
 
+pub mod content;
+mod diff;
 pub mod edit;
 pub mod engines;
 pub mod error;
+mod find;
+mod input;
+mod merge;
 pub mod save;
 pub mod suggest;
 pub mod view;
 
-use std::ffi::OsString;
-use std::io::Read;
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
+use weave_workspace::DiskVersion;
 
-use engines::{Doc, Kind};
+use engines::{Doc, Kind, Output, check_deferred_command};
 use error::CliError;
 
 /// The verbs the CLI answers. `weave-office <verb>` runs the CLI instead of the app.
 pub const VERBS: &[&str] = &[
-    "help", "create", "info", "view", "get", "set", "add", "remove", "commands", "run", "batch",
-    "export",
+    "help", "create", "info", "view", "find", "diff", "merge", "get", "set", "add", "remove",
+    "commands", "run", "batch", "export",
 ];
 
 /// The guide for AI agents (`weave-office help agent`).
@@ -37,6 +43,10 @@ Usage: weave-office <command> [arguments] [--json]
 Reading
   info     <file>                       File facts: kind, pages/sheets/slides, metadata
   view     <file> [outline|text|json]   Outline with paths (default), plain text, or the full structure
+  view     <file> cells [path]          Populated cells only. Optional sheet or range path
+  find     <file> <query>               Search literal text and print paths for get (help find)
+  diff     <before> <after>             Compare source lines or text at document paths (help diff)
+  merge    <base> <local> <other>       Review a three-way text merge. --out creates a new file
   get      <file> <path>                One node: /body/p[3]  /Sheet1/A1:C5  /slide[2]/shape[1]  /page[4]
 
 Changing
@@ -60,10 +70,18 @@ Discovering
 Options
   --json          Answer in JSON: {\"ok\":true,\"data\":…} or {\"ok\":false,\"error\":{code,message,suggestion}}
   --out FILE      set/add/remove/run/batch: save to FILE instead of changing the original
-  --dry-run       set/add/remove/run/batch: run the commands but write nothing
+                  merge: write a conflict-free result to a new FILE only
+  --dry-run       Run edits without saving. Check output paths and formats
+  --csv-as-text   Read CSV or TSV fields as text, including long identifiers and leading zeros
+  --match-case    find: distinguish uppercase and lowercase letters
+  --whole-word    find: reject matches touching a letter, number or underscore
+  --formulas      find/diff: inspect spreadsheet formulas instead of displayed cells
+  --source        find/diff: read text, code or markup directly, including CSV
+  --limit N       find/diff/merge: return up to N matches or changes (default 100, maximum 10000)
   --keep-going    batch: run every command even after one fails (still writes nothing on failure)
   --save          run/batch: write the file even when the commands changed nothing
   --password PW   Open a password-protected file
+  --              End options after the command. Example: get -- --orders.csv '/sheet[1]/A1'
 
 Parameters: key=value gives numbers and true/false as such and everything else as text
 (text, input, name, title, color and other text keys always stay text); key:=JSON passes any
@@ -75,6 +93,9 @@ const PATHS_HELP: &str = "Paths (1-based; / is the whole document)
   Documents      /body                 every block
                  /body/p[N]            the N-th paragraph (headings and list items included)
                  /body/table[N]        the N-th table
+                 /body/table[N]/row[R]  a row with its stored cells and grid columns
+                 /body/table[N]/row[R]/cell[C]       a cell and its direct paragraphs
+                 /body/table[N]/row[R]/cell[C]/p[P]  one paragraph inside that cell
                  /body/block[N]        the N-th block of any kind
   Spreadsheets   /Sheet1               a sheet's summary and values (or /sheet[N])
                  /Sheet1/B2            one cell: value, formula, style
@@ -83,15 +104,20 @@ const PATHS_HELP: &str = "Paths (1-based; / is the whole document)
                  /slide[N]/shape[M]    a shape (or shape[@id=ID], shape[@name=Title 1])
   PDF            /page[N]              a page: size, rotation, text
 
-`weave-office view <file> outline` prints the path of every node.
+`weave-office view <file> outline` shows body blocks. Get a table row to see its cell paths.
 ";
 
 /// Whether `args` (the command line after the program name) asks for the CLI rather than the
-/// app: the first argument is a verb and not also the name of an existing file.
+/// app: a verb or a global CLI switch. Existing file names still open in the app.
 pub fn is_cli(args: &[OsString]) -> bool {
-    args.first()
-        .and_then(|a| a.to_str())
-        .is_some_and(|first| VERBS.contains(&first) && !Path::new(first).exists())
+    args.first().and_then(|a| a.to_str()).is_some_and(|first| {
+        (VERBS.contains(&first)
+            || matches!(
+                first,
+                "--json" | "--dry-run" | "--keep-going" | "--force" | "--save" | "--csv-as-text"
+            ))
+            && !Path::new(first).is_file()
+    })
 }
 
 /// What one run printed, and its exit status.
@@ -102,24 +128,73 @@ pub struct Outcome {
     pub stderr: String,
 }
 
+impl Outcome {
+    /// Publishing output can fail independently of a completed edit. In
+    /// particular a pipe reader can quit after the first line of a report.
+    pub fn emit(&self) -> i32 {
+        self.write_to(&mut io::stdout().lock(), &mut io::stderr().lock())
+    }
+
+    fn write_to(&self, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+        let mut code = self.code;
+        if !self.stdout.is_empty()
+            && let Err(error) = stdout
+                .write_all(self.stdout.as_bytes())
+                .and_then(|()| stdout.flush())
+        {
+            code = code.max(1);
+            if error.kind() != io::ErrorKind::BrokenPipe {
+                let _ = writeln!(
+                    stderr,
+                    "Could not write command output ({error}). Check saved files before retrying."
+                );
+            }
+        }
+        if !self.stderr.is_empty()
+            && stderr
+                .write_all(self.stderr.as_bytes())
+                .and_then(|()| stderr.flush())
+                .is_err()
+        {
+            code = code.max(1);
+        }
+        code
+    }
+}
+
 /// Run the CLI on `args` (after the program name) and print what it says. Returns the exit
 /// status.
 pub fn main(args: &[OsString]) -> i32 {
-    let args: Vec<String> = args
-        .iter()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    let out = run(&args, &mut std::io::stdin());
-    print!("{}", out.stdout);
-    eprint!("{}", out.stderr);
-    out.code
+    run_os(args, &mut std::io::stdin()).emit()
+}
+
+fn requests_json<T: AsRef<OsStr>>(args: &[T]) -> bool {
+    args.iter()
+        .take_while(|a| a.as_ref() != "--")
+        .any(|a| a.as_ref() == "--json")
+}
+
+// Every engine command is represented as Unicode. A lossy conversion here
+// can silently point at a *different* file whose name contains U+FFFD.
+fn run_os(args: &[OsString], input: &mut dyn Read) -> Outcome {
+    let mut parsed = Vec::with_capacity(args.len());
+    for (index, arg) in args.iter().enumerate() {
+        let Some(text) = arg.to_str() else {
+            return failure(
+                &CliError::usage(format!("argument {} is not valid Unicode", index + 1)),
+                requests_json(args),
+            );
+        };
+        parsed.push(text.to_owned());
+    }
+    run(&parsed, input)
 }
 
 /// Run the CLI on `args`, reading stdin from `input` (for `batch`).
 pub fn run(args: &[String], input: &mut dyn Read) -> Outcome {
     let opts = match Opts::parse(args) {
         Ok(o) => o,
-        Err(e) => return failure(&e, args.iter().any(|a| a == "--json")),
+        Err(e) => return failure(&e, requests_json(args)),
     };
     let json_mode = opts.json;
     match dispatch(&opts, input) {
@@ -159,23 +234,29 @@ impl Reply {
 
 fn success(reply: Reply, json_mode: bool) -> Outcome {
     if json_mode {
-        let mut env = json!({"ok": true, "data": reply.data});
+        let mut env = json!({"ok": true});
+        env["data"] = reply.data;
         if !reply.notes.is_empty() {
-            env["notes"] = json!(reply.notes);
+            env["notes"] = Value::Array(reply.notes.into_iter().map(Value::String).collect());
         }
         return Outcome {
             code: 0,
-            stdout: format!(
-                "{}\n",
-                serde_json::to_string_pretty(&env).unwrap_or_default()
-            ),
+            stdout: json_line(&env),
             stderr: String::new(),
         };
     }
     let stdout = match reply.text {
         Some(t) if t.is_empty() => String::new(),
-        Some(t) => format!("{}\n", t.trim_end_matches('\n')),
-        None => format!("{}\n", pretty(&reply.data)),
+        Some(mut t) => {
+            t.truncate(t.trim_end_matches('\n').len());
+            t.push('\n');
+            t
+        }
+        None => {
+            let mut t = pretty(&reply.data);
+            t.push('\n');
+            t
+        }
     };
     let stderr = reply.notes.iter().map(|n| format!("{n}\n")).collect();
     Outcome {
@@ -187,13 +268,11 @@ fn success(reply: Reply, json_mode: bool) -> Outcome {
 
 fn failure(e: &CliError, json_mode: bool) -> Outcome {
     if json_mode {
-        let env = json!({"ok": false, "error": e.to_json()});
+        let mut env = json!({"ok": false});
+        env["error"] = e.to_json();
         Outcome {
             code: e.exit_code(),
-            stdout: format!(
-                "{}\n",
-                serde_json::to_string_pretty(&env).unwrap_or_default()
-            ),
+            stdout: json_line(&env),
             stderr: String::new(),
         }
     } else {
@@ -203,6 +282,12 @@ fn failure(e: &CliError, json_mode: bool) -> Outcome {
             stderr: format!("{e}\n"),
         }
     }
+}
+
+fn json_line(v: &Value) -> String {
+    let mut line = serde_json::to_string_pretty(v).unwrap_or_default();
+    line.push('\n');
+    line
 }
 
 fn pretty(v: &Value) -> String {
@@ -222,6 +307,12 @@ struct Opts {
     json: bool,
     out: Option<PathBuf>,
     dry_run: bool,
+    csv_as_text: bool,
+    match_case: bool,
+    whole_word: bool,
+    formulas: bool,
+    source: bool,
+    limit: Option<usize>,
     keep_going: bool,
     force: bool,
     save: bool,
@@ -282,53 +373,187 @@ impl Opts {
     fn parse(args: &[String]) -> Result<Opts, CliError> {
         let mut o = Opts::default();
         let mut it = args.iter();
-        let value = |it: &mut std::slice::Iter<String>, flag: &str| {
-            it.next()
-                .cloned()
-                .ok_or_else(|| CliError::usage(format!("{flag} needs a value")))
-        };
-        // Positionals end at the command id for `run`; after that, bare words are parameters.
-        while let Some(a) = it.next() {
-            match a.as_str() {
-                "--json" => o.json = true,
-                "--dry-run" => o.dry_run = true,
-                "--keep-going" => o.keep_going = true,
-                "--force" => o.force = true,
-                "--save" => o.save = true,
-                "--out" | "-o" => o.out = Some(value(&mut it, a)?.into()),
-                "--password" => o.password = Some(value(&mut it, a)?),
-                "--template" => o.template = Some(value(&mut it, a)?),
-                "--params" => o.params_json = Some(value(&mut it, a)?),
-                "--input" | "-i" => o.input = Some(value(&mut it, a)?.into()),
-                "--commands" => o.commands = Some(value(&mut it, a)?),
-                "--type" | "-t" => o.node_type = Some(value(&mut it, a)?.to_ascii_lowercase()),
-                "--after" => o.position = edit::Position::After(value(&mut it, a)?),
-                "--before" => o.position = edit::Position::Before(value(&mut it, a)?),
+        // An omitted value must never consume another switch (especially --dry-run).
+        // The inline form also lets callers pass a literal starting with "--".
+        while let Some(arg) = it.next() {
+            if arg == "--" {
+                for literal in it {
+                    o.argument(literal)?;
+                }
+                break;
+            }
+            let (a, inline) = match arg.split_once('=') {
+                Some((key, v)) if key.starts_with("--") || matches!(key, "-t" | "-i" | "-o") => {
+                    (key, Some(v))
+                }
+                _ => (arg.as_str(), None),
+            };
+            let mut value = |present: bool| {
+                if present {
+                    return Err(CliError::usage(format!("give {a} only once")));
+                }
+                inline
+                    .or_else(|| {
+                        it.next().map(String::as_str).filter(|v| {
+                            !v.starts_with("--") && !matches!(*v, "-h" | "-i" | "-o" | "-t")
+                        })
+                    })
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        CliError::usage(format!(
+                            "{a} needs a value (use {a}=VALUE for a literal option)"
+                        ))
+                    })
+            };
+            match a {
+                "--json" if inline.is_none() => o.json = true,
+                "--dry-run" if inline.is_none() => o.dry_run = true,
+                "--csv-as-text" if inline.is_none() && !o.csv_as_text => o.csv_as_text = true,
+                "--match-case" if inline.is_none() && !o.match_case => o.match_case = true,
+                "--whole-word" if inline.is_none() && !o.whole_word => o.whole_word = true,
+                "--formulas" if inline.is_none() && !o.formulas => o.formulas = true,
+                "--source" if inline.is_none() && !o.source => o.source = true,
+                "--limit" => {
+                    let v = value(o.limit.is_some())?;
+                    o.limit = Some(
+                        v.parse()
+                            .ok()
+                            .filter(|n| (1..=find::MAX_LIMIT).contains(n))
+                            .ok_or_else(|| {
+                                CliError::usage(format!(
+                                    "--limit needs a number from 1 to {}",
+                                    find::MAX_LIMIT
+                                ))
+                            })?,
+                    );
+                }
+                "--keep-going" if inline.is_none() => o.keep_going = true,
+                "--force" if inline.is_none() => o.force = true,
+                "--save" if inline.is_none() => o.save = true,
+                "--out" | "-o" => o.out = Some(value(o.out.is_some())?.into()),
+                "--password" => o.password = Some(value(o.password.is_some())?),
+                "--template" => o.template = Some(value(o.template.is_some())?),
+                "--params" => o.params_json = Some(value(o.params_json.is_some())?),
+                "--input" | "-i" => o.input = Some(value(o.input.is_some())?.into()),
+                "--commands" => o.commands = Some(value(o.commands.is_some())?),
+                "--type" | "-t" => {
+                    o.node_type = Some(value(o.node_type.is_some())?.to_ascii_lowercase())
+                }
+                "--after" | "--before" | "--index"
+                    if !matches!(o.position, edit::Position::End) =>
+                {
+                    return Err(CliError::usage(
+                        "use just one of --after, --before or --index",
+                    ));
+                }
+                "--after" => o.position = edit::Position::After(value(false)?),
+                "--before" => o.position = edit::Position::Before(value(false)?),
                 "--index" => {
-                    let v = value(&mut it, a)?;
+                    let v = value(false)?;
                     let n = v.parse().ok().filter(|n| *n >= 1).ok_or_else(|| {
                         CliError::usage(format!("--index: `{v}` is not a position (1, 2, …)"))
                     })?;
                     o.position = edit::Position::Index(n);
                 }
                 "--page" | "--slide" => {
-                    let v = value(&mut it, a)?;
+                    let v = value(o.page.is_some())?;
                     o.page = Some(v.parse().ok().filter(|n| *n >= 1).ok_or_else(|| {
                         CliError::usage(format!("{a}: `{v}` is not a page number (1, 2, …)"))
                     })?);
                 }
-                "-h" | "--help" => o.positional.insert(0, "help".into()),
+                "-h" | "--help" if inline.is_none() => o.positional.insert(0, "help".into()),
                 flag if flag.starts_with("--") => {
                     return Err(CliError::usage(format!("unknown option `{flag}`")));
                 }
-                word if o.takes_params() && is_param(word) => {
-                    let (k, v) = parse_param(word)?;
-                    o.params.insert(k, v);
-                }
-                word => o.positional.push(word.to_string()),
+                word => o.argument(word)?,
             }
         }
+        o.validate()?;
         Ok(o)
+    }
+
+    fn argument(&mut self, word: &str) -> Result<(), CliError> {
+        // Keep key=value edits after a literal target. A misplaced option
+        // such as --out=copy.xlsx must still be an unexpected argument.
+        if self.takes_params() && !word.starts_with('-') && is_param(word) {
+            let (k, v) = parse_param(word)?;
+            if self.params.insert(k.clone(), v).is_some() {
+                return Err(CliError::usage(format!("give parameter `{k}` only once")));
+            }
+        } else {
+            self.positional.push(word.to_owned());
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), CliError> {
+        let verb = self
+            .positional
+            .first()
+            .map(String::as_str)
+            .unwrap_or("help");
+        if verb == "help" {
+            return Ok(());
+        }
+        if self.input.is_some() && self.commands.is_some() {
+            return Err(CliError::usage("choose --input or --commands"));
+        }
+        let edits = matches!(verb, "add" | "set" | "remove" | "run" | "batch");
+        let diff = verb == "diff";
+        let merge = verb == "merge";
+        if self.csv_as_text
+            && (!(edits || diff || matches!(verb, "info" | "view" | "find" | "get" | "export"))
+                || !self
+                    .positional
+                    .iter()
+                    .skip(1)
+                    .take(if diff { 2 } else { 1 })
+                    .any(|file| save::delimited::is_delimited(Path::new(file))))
+        {
+            return Err(CliError::usage(
+                "--csv-as-text needs a .csv or .tsv input file",
+            ));
+        }
+        let position = !matches!(self.position, edit::Position::End);
+        for (used, valid, flag) in [
+            (self.out.is_some(), edits || merge, "--out"),
+            (self.match_case, verb == "find", "--match-case"),
+            (self.whole_word, verb == "find", "--whole-word"),
+            (self.formulas, diff || verb == "find", "--formulas"),
+            (self.source, diff || verb == "find", "--source"),
+            (
+                self.limit.is_some(),
+                diff || merge || verb == "find",
+                "--limit",
+            ),
+            (self.save, edits, "--save"),
+            (self.force, verb == "create", "--force"),
+            (self.template.is_some(), verb == "create", "--template"),
+            (self.page.is_some(), verb == "export", "--page/--slide"),
+            (self.node_type.is_some(), verb == "add", "--type"),
+            (position, verb == "add", "--after/--before/--index"),
+            (self.keep_going, verb == "batch", "--keep-going"),
+            (self.input.is_some(), verb == "batch", "--input"),
+            (self.commands.is_some(), verb == "batch", "--commands"),
+            (
+                self.params_json.is_some(),
+                matches!(verb, "add" | "set" | "run"),
+                "--params",
+            ),
+            (
+                self.password.is_some(),
+                verb != "create" && !merge,
+                "--password",
+            ),
+        ] {
+            if used && !valid {
+                return Err(CliError::usage(format!(
+                    "{flag} cannot be used with {verb}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// `run <file> <id>`, `set <file> <path>` and `add <file> <parent>` have their target:
@@ -370,7 +595,7 @@ fn parse_param(word: &str) -> Result<(String, Value), CliError> {
         .split_once('=')
         .ok_or_else(|| CliError::usage(format!("`{word}` is not key=value")))?;
     if let Some(k) = k.strip_suffix(':') {
-        let v = serde_json::from_str(v).map_err(|e| {
+        let v = input::parse(v).map_err(|e| {
             CliError::new("invalid_params", format!("{k}: `{v}` is not JSON: {e}"))
                 .suggest("quote text as JSON, e.g. text:='\"2024\"'")
         })?;
@@ -387,9 +612,8 @@ fn parse_param(word: &str) -> Result<(String, Value), CliError> {
                 Ok(n) => json!(n),
                 Err(_) => match v.parse::<f64>() {
                     Ok(f) if f.is_finite() && !v.starts_with('.') => json!(f),
-                    _ if v.starts_with('[') || v.starts_with('{') => {
-                        serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_string()))
-                    }
+                    _ if v.starts_with('[') || v.starts_with('{') => input::parse(v)
+                        .map_err(|e| CliError::new("invalid_params", format!("{k}: {e}")))?,
                     _ => Value::String(v.to_string()),
                 },
             },
@@ -415,6 +639,9 @@ fn dispatch(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
             Ok(Reply::data(info))
         }
         "view" => view_cmd(o),
+        "find" => find::command(o),
+        "diff" => diff::command(o),
+        "merge" => merge::command(o),
         "get" => {
             let mut doc = open(o, 1)?;
             let path = o.arg(2, "path (e.g. /body/p[1]; `weave-office help paths`)")?;
@@ -426,16 +653,19 @@ fn dispatch(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
         "run" => run_cmd(o),
         "batch" => batch_cmd(o, input),
         "export" => {
-            let mut doc = open(o, 1)?;
+            let source = Path::new(o.arg(1, "file")?);
             let out = PathBuf::from(o.arg(2, "output file")?);
             o.no_more(3)?;
-            let r = doc.export(&out, o.page)?;
-            if !out.is_file() {
-                return Err(CliError::new(
-                    "engine",
-                    format!("{}: nothing was written", out.display()),
-                ));
+            let target = save::check_copy(source, &out)?;
+            let mut doc = open(o, 1)?;
+            if o.dry_run {
+                doc.kind().output_extension(&out, Output::Export)?;
+                return Ok(
+                    Reply::text(json!({"output":out, "dry_run":true}), String::new())
+                        .note("dry run: checked paths and format, no export performed"),
+                );
             }
+            let r = target.export(&mut doc, o.page)?;
             Ok(
                 Reply::text(json!({"output": out, "result": r}), String::new())
                     .note(format!("wrote {}", out.display())),
@@ -455,7 +685,7 @@ fn dispatch(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
 
 fn open(o: &Opts, at: usize) -> Result<Doc, CliError> {
     let file = o.arg(at, "file")?;
-    Doc::open(Path::new(file), o.password.as_deref())
+    Doc::open_with_options(Path::new(file), o.password.as_deref(), o.csv_as_text)
 }
 
 fn help(o: &Opts) -> Result<Reply, CliError> {
@@ -464,6 +694,9 @@ fn help(o: &Opts) -> Result<Reply, CliError> {
         None => USAGE.to_string(),
         Some("agent" | "ai" | "skill") => AGENT_GUIDE.to_string(),
         Some("paths" | "path") => PATHS_HELP.to_string(),
+        Some("find") => find::HELP.to_string(),
+        Some("diff") => diff::HELP.to_string(),
+        Some("merge") => merge::HELP.to_string(),
         Some("props" | "properties" | "set" | "add") => edit::PROPS_HELP.to_string(),
         Some(verb) if VERBS.contains(&verb) => {
             let lines: Vec<&str> = USAGE
@@ -487,15 +720,18 @@ fn help(o: &Opts) -> Result<Reply, CliError> {
 fn create(o: &Opts) -> Result<Reply, CliError> {
     let file = PathBuf::from(o.arg(1, "file")?);
     o.no_more(2)?;
-    if file.exists() && !o.force {
-        return Err(
-            CliError::new("exists", format!("{} already exists", file.display()))
-                .suggest("pass --force to replace it"),
-        );
-    }
+    let target = save::target(&file, o.force)?;
     let kind = Kind::from_path(&file)?;
     let mut doc = Doc::blank(kind, o.template.as_deref())?;
-    save::save_doc(&mut doc, &file)?;
+    if o.dry_run {
+        kind.output_extension(&file, Output::Save)?;
+        return Ok(Reply::text(
+            json!({"file":file, "kind":kind.name(), "dry_run":true}),
+            String::new(),
+        )
+        .note("dry run: nothing written"));
+    }
+    target.save(&mut doc)?;
     Ok(
         Reply::text(json!({"file": file, "kind": kind.name()}), String::new())
             .note(format!("created {}", file.display())),
@@ -505,24 +741,40 @@ fn create(o: &Opts) -> Result<Reply, CliError> {
 fn view_cmd(o: &Opts) -> Result<Reply, CliError> {
     let mut doc = open(o, 1)?;
     let mode = o.positional.get(2).map(String::as_str).unwrap_or("outline");
+    if mode == "cells" {
+        o.no_more(4)?;
+        return Ok(Reply::data(view::sheet::cells(
+            &doc,
+            o.positional.get(3).map(String::as_str),
+        )?));
+    }
     o.no_more(3)?;
     match mode {
         "outline" => {
             let lines = view::outline(&mut doc)?;
+            if o.json {
+                return Ok(Reply::data(Value::Array(
+                    lines.into_iter().map(Value::String).collect(),
+                )));
+            }
             let text = if lines.is_empty() {
                 "(empty)".to_string()
             } else {
                 lines.join("\n")
             };
-            Ok(Reply::text(json!(lines), text))
+            Ok(Reply::text(Value::Null, text))
         }
         "text" => {
             let t = view::text(&mut doc)?;
-            Ok(Reply::text(json!(t), t))
+            Ok(if o.json {
+                Reply::data(Value::String(t))
+            } else {
+                Reply::text(Value::Null, t)
+            })
         }
         "json" | "inspect" | "tree" => Ok(Reply::data(doc.inspect()?)),
         other => Err(CliError::usage(format!("unknown view `{other}`"))
-            .suggest("views: outline, text, json")),
+            .suggest("views: outline, text, json, cells")),
     }
 }
 
@@ -614,7 +866,7 @@ fn commands_cmd(o: &Opts) -> Result<Reply, CliError> {
 /// Merge `--params JSON` under the `key=value` parameters.
 fn params_of(o: &Opts) -> Result<Value, CliError> {
     let mut base = match &o.params_json {
-        Some(text) => match serde_json::from_str::<Value>(text) {
+        Some(text) => match input::parse(text) {
             Ok(Value::Object(m)) => m,
             Ok(_) => {
                 return Err(CliError::new(
@@ -632,9 +884,84 @@ fn params_of(o: &Opts) -> Result<Value, CliError> {
         None => Map::new(),
     };
     for (k, v) in &o.params {
-        base.insert(k.clone(), v.clone());
+        if base.insert(k.clone(), v.clone()).is_some() {
+            return Err(CliError::usage(format!(
+                "parameter `{k}` is already in --params"
+            )));
+        }
     }
     Ok(Value::Object(base))
+}
+
+/// Observe the output before opening or editing a potentially large document.
+/// In particular, a long batch must not adopt a newer --out file at the end.
+struct EditTarget<'a> {
+    document_id: u64,
+    destination: Destination<'a>,
+}
+
+impl<'a> EditTarget<'a> {
+    fn bind(doc: Doc, destination: Destination<'a>) -> Result<(Doc, Self), CliError> {
+        let document_id = doc
+            .document_id()
+            .ok_or_else(|| CliError::new("open_failed", "no active document"))?;
+        Ok((
+            doc,
+            Self {
+                document_id,
+                destination,
+            },
+        ))
+    }
+
+    // The engines can manage several documents. A command that opens or
+    // activates a different one must not redirect a pending save silently.
+    fn check(&self, doc: &Doc) -> Result<(), CliError> {
+        if doc.document_id() != Some(self.document_id) {
+            return Err(CliError::new(
+                "invalid_params",
+                "the active document changed during editing",
+            )
+            .suggest("run a separate edit for each document and use create for a new file"));
+        }
+        Ok(())
+    }
+}
+
+enum Destination<'a> {
+    InPlace(Option<DiskVersion>),
+    Copy(save::Target<'a>),
+    Delimited(Box<save::delimited::Edit<'a>>),
+}
+
+fn open_for_edit<'a>(o: &'a Opts, file: &'a Path) -> Result<(Doc, EditTarget<'a>), CliError> {
+    let copy = o
+        .out
+        .as_deref()
+        .map(|out| save::check_copy(file, out))
+        .transpose()?;
+    if !o.dry_run
+        && file.is_file()
+        && save::delimited::is_delimited(file)
+        && o.out.as_ref().is_none_or(|out| {
+            out.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(file.extension().unwrap_or_default()))
+        })
+    {
+        let (doc, edit) = save::delimited::Edit::open(file, copy, o.csv_as_text)?;
+        return EditTarget::bind(doc, Destination::Delimited(Box::new(edit)));
+    }
+    let target = if let Some(copy) = copy {
+        Destination::Copy(copy)
+    } else if !o.dry_run && file.is_file() {
+        Destination::InPlace(Some(save::snapshot(file)?))
+    } else {
+        Destination::InPlace(None)
+    };
+    EditTarget::bind(
+        Doc::open_with_options(file, o.password.as_deref(), o.csv_as_text)?,
+        target,
+    )
 }
 
 fn run_cmd(o: &Opts) -> Result<Reply, CliError> {
@@ -647,11 +974,19 @@ fn run_cmd(o: &Opts) -> Result<Reply, CliError> {
         .to_string();
     o.no_more(3)?;
     let params = params_of(o)?;
-    let mut doc = Doc::open(&file, o.password.as_deref())?;
+    let (mut doc, destination) = open_for_edit(o, &file)?;
+    if o.dry_run || o.out.is_some() {
+        check_deferred_command(doc.kind(), &id, &params)?;
+    }
     let result = doc.execute(&id, params)?;
-    let saved = finish(o, &mut doc, &file)?;
-    let mut reply = Reply::data(json!({"command": id, "result": result, "saved": saved}));
-    reply.text = Some(pretty(&result));
+    let saved = finish(o, &mut doc, &file, destination)?;
+    let reply = if o.json {
+        let mut data = json!({"command": id, "saved": saved});
+        data["result"] = result;
+        Reply::data(data)
+    } else {
+        Reply::text(Value::Null, pretty(&result))
+    };
     Ok(match &saved {
         Some(p) => reply.note(format!("saved {}", p.display())),
         None if o.dry_run => reply.note("dry run: nothing written"),
@@ -660,19 +995,33 @@ fn run_cmd(o: &Opts) -> Result<Reply, CliError> {
 }
 
 /// Save after `run`/`batch`: to `--out`, or in place when something changed (or `--save`).
-fn finish(o: &Opts, doc: &mut Doc, file: &Path) -> Result<Option<PathBuf>, CliError> {
-    if o.dry_run {
+fn finish(
+    o: &Opts,
+    doc: &mut Doc,
+    file: &Path,
+    target: EditTarget<'_>,
+) -> Result<Option<PathBuf>, CliError> {
+    if o.out.is_none() && !o.save && !doc.dirty() {
         return Ok(None);
     }
-    if let Some(out) = &o.out {
-        save::save_doc(doc, out)?;
-        return Ok(Some(out.clone()));
+    target.check(doc)?;
+    match target.destination {
+        Destination::Delimited(edit) => edit.publish(doc).map(Some),
+        Destination::Copy(copy) => {
+            let out = copy.requested();
+            if o.dry_run {
+                doc.kind().output_extension(out, Output::Save)?;
+                return Ok(None);
+            }
+            copy.save(doc)?;
+            Ok(Some(out.to_owned()))
+        }
+        Destination::InPlace(original) if !o.dry_run => {
+            save::replace(doc, file, original)?;
+            Ok(Some(file.to_path_buf()))
+        }
+        Destination::InPlace(_) => Ok(None),
     }
-    if o.save || doc.dirty() {
-        save::save_doc(doc, file)?;
-        return Ok(Some(file.to_path_buf()));
-    }
-    Ok(None)
 }
 
 fn batch_cmd(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
@@ -689,60 +1038,68 @@ fn batch_cmd(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
         }
     };
     let items = parse_batch(&text)?;
-    let mut doc = Doc::open(&file, o.password.as_deref())?;
+    drop(text);
+    let (mut doc, destination) = open_for_edit(o, &file)?;
+    let count = items.len();
     let mut results = Vec::new();
+    let mut lines = Vec::new();
     let mut failed = 0usize;
-    for (n, item) in items.iter().enumerate() {
+    let mut first_failure = None;
+    let mut lookup = view::word::Lookup::default();
+    for (n, item) in items.into_iter().enumerate() {
+        let index = n + 1;
         let label = item.label();
         if failed > 0 && !o.keep_going {
-            results.push(json!({"index": n + 1, "command": label, "status": "skipped"}));
+            if o.json {
+                results.push(json!({"index":index,"command":label,"status":"skipped"}));
+            }
             continue;
         }
-        match item.apply(&mut doc) {
-            Ok(v) => {
-                results.push(json!({"index": n + 1, "command": label, "status": "ok", "result": v}))
+        let result = item.apply(&mut doc, &mut lookup).and_then(|value| {
+            destination.check(&doc)?;
+            Ok(value)
+        });
+        match result {
+            Ok(v) if o.json => {
+                let mut row = json!({"index":index,"command":label,"status":"ok"});
+                row["result"] = v;
+                results.push(row);
             }
+            Ok(v) => lines.push(format!("{index}. {label} ok{}", short_result(&v))),
             Err(e) => {
                 failed += 1;
-                results.push(json!({"index": n + 1, "command": label, "status": "failed", "error": e.to_json()}));
+                if o.json {
+                    let mut row = json!({"index":index,"command":label,"status":"failed"});
+                    row["error"] = e.to_json();
+                    results.push(row);
+                }
+                first_failure.get_or_insert((index, label, e));
             }
         }
     }
-    if failed > 0 {
-        let first = results
-            .iter()
-            .find(|r| r["status"] == "failed")
-            .cloned()
-            .unwrap_or_default();
+    if let Some((index, label, first)) = first_failure {
         let msg = format!(
-            "{failed} of {} commands failed; {} was not changed (first failure: command {} `{}`: {})",
-            items.len(),
+            "{failed} of {count} commands failed; {} was not changed (first failure: command {index} `{label}`: {})",
             file.display(),
-            first["index"],
-            first["command"].as_str().unwrap_or(""),
-            first["error"]["message"].as_str().unwrap_or("")
+            first.message
         );
         let mut e = CliError::new("batch_failed", msg);
-        if let Some(s) = first["error"]["suggestion"].as_str() {
-            e = e.suggest(s.to_string());
+        e.suggestion = first.suggestion;
+        if o.json {
+            let mut details = json!({});
+            details["results"] = Value::Array(results);
+            e.details = Some(details);
         }
-        e.details = Some(json!({"results": results}));
         return Err(e);
     }
-    let saved = finish(o, &mut doc, &file)?;
-    let text = results
-        .iter()
-        .map(|r| {
-            format!(
-                "{}. {} ok{}",
-                r["index"],
-                r["command"].as_str().unwrap_or(""),
-                short_result(&r["result"])
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut reply = Reply::text(json!({"results": results, "saved": saved}), text);
+    let saved = finish(o, &mut doc, &file, destination)?;
+    let mut reply = if o.json {
+        let mut data = json!({"saved":saved});
+        data["results"] = Value::Array(results);
+        Reply::data(data)
+    } else {
+        Reply::text(Value::Null, lines.join("\n"))
+    };
     if let Some(p) = &saved {
         reply = reply.note(format!("saved {}", p.display()));
     } else if o.dry_run {
@@ -751,18 +1108,37 @@ fn batch_cmd(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
     Ok(reply)
 }
 
+/// Text-mode batch replies show at most 120 Unicode characters per result.
+/// Stop serialization as soon as the preview is full, even for a huge sheet.
 fn short_result(v: &Value) -> String {
-    match v {
-        Value::Null => String::new(),
-        other => {
-            let s = other.to_string();
-            if s.chars().count() > 120 {
-                format!(": {}…", s.chars().take(120).collect::<String>())
-            } else {
-                format!(": {s}")
+    use std::fmt::{self, Write};
+    if v.is_null() {
+        return String::new();
+    }
+    struct Preview {
+        line: String,
+        left: usize,
+    }
+    impl Write for Preview {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            for c in s.chars() {
+                if self.left == 0 {
+                    return Err(fmt::Error);
+                }
+                self.line.push(c);
+                self.left -= 1;
             }
+            Ok(())
         }
     }
+    let mut out = Preview {
+        line: ": ".into(),
+        left: 120,
+    };
+    if write!(out, "{v}").is_err() {
+        out.line.push('…');
+    }
+    out.line
 }
 
 /// One step of a batch.
@@ -789,18 +1165,26 @@ impl Item {
             Item::Remove(p) => format!("remove {p}"),
         }
     }
-    fn apply(&self, doc: &mut Doc) -> Result<Value, CliError> {
+    fn apply(self, doc: &mut Doc, lookup: &mut view::word::Lookup) -> Result<Value, CliError> {
+        // Commands (including undo), edits and even a failed step can
+        // reorder or replace blocks. Never reuse ordinals across one.
+        if !matches!(self, Self::Get(_)) {
+            *lookup = view::word::Lookup::default();
+        }
         match self {
-            Item::Command(id, params) => doc.execute(id, params.clone()),
-            Item::Get(p) => view::get(doc, p),
-            Item::Set(p, props) => edit::set(doc, p, props),
+            Item::Command(id, params) => {
+                check_deferred_command(doc.kind(), &id, &params)?;
+                doc.execute(&id, params)
+            }
+            Item::Get(p) => view::get_with(doc, &p, Some(lookup)),
+            Item::Set(p, props) => edit::set(doc, &p, &props),
             Item::Add {
                 parent,
                 kind,
                 at,
                 props,
-            } => edit::add(doc, parent, kind, at, props),
-            Item::Remove(p) => edit::remove(doc, p),
+            } => edit::add(doc, &parent, &kind, &at, &props),
+            Item::Remove(p) => edit::remove(doc, &p),
         }
     }
 }
@@ -810,14 +1194,20 @@ impl Item {
 /// `{"set": path, "props": {...}}`, `{"add": parent, "type": T, "props": {...}, "after"|"before"|"index": …}`
 /// or `{"remove": path}`.
 fn parse_batch(text: &str) -> Result<Vec<Item>, CliError> {
-    let v: Value = serde_json::from_str(text).map_err(|e| {
+    let v: Value = input::parse(text).map_err(|e| {
         CliError::new("invalid_params", format!("the batch is not JSON: {e}"))
             .suggest(r#"give a list like [{"command":"text.insert","params":{"text":"Hi"}}]"#)
     })?;
     let list = match v {
         Value::Array(a) => a,
         Value::Object(mut m) => match m.remove("commands") {
-            Some(Value::Array(a)) => a,
+            Some(Value::Array(a)) if m.is_empty() => a,
+            Some(Value::Array(_)) => {
+                return Err(CliError::new(
+                    "invalid_params",
+                    "the batch wrapper accepts only `commands`",
+                ));
+            }
             _ => {
                 return Err(CliError::new(
                     "invalid_params",
@@ -841,10 +1231,33 @@ fn parse_batch(text: &str) -> Result<Vec<Item>, CliError> {
             let bad = |what: &str| {
                 CliError::new("invalid_params", format!("batch item {}: {what}", n + 1))
             };
-            let props = || -> Result<Map<String, Value>, CliError> {
-                match item.get("props") {
+            let Value::Object(mut item) = item else {
+                return Err(bad("expected an object with one command"));
+            };
+            let mut operations = ["command", "op", "get", "set", "remove", "add"]
+                .into_iter()
+                .filter(|key| item.contains_key(*key));
+            let Some(op) = operations.next().filter(|_| operations.next().is_none()) else {
+                return Err(bad(
+                    "give exactly one of `command`, `get`, `set`, `add` or `remove`",
+                ));
+            };
+            let allowed: &[&str] = match op {
+                "add" => &["type", "props", "after", "before", "index"],
+                "set" => &["props"],
+                "command" | "op" => &["params", "args"],
+                _ => &[],
+            };
+            if let Some(key) = item
+                .keys()
+                .find(|k| k.as_str() != op && !allowed.contains(&k.as_str()))
+            {
+                return Err(bad(&format!("unexpected field `{key}` for `{op}`")));
+            }
+            let props = |mut item: Map<String, Value>| -> Result<Map<String, Value>, CliError> {
+                match item.remove("props") {
                     None => Ok(Map::new()),
-                    Some(Value::Object(m)) => Ok(m.clone()),
+                    Some(Value::Object(m)) => Ok(m),
                     Some(_) => Err(bad("`props` must be an object")),
                 }
             };
@@ -852,7 +1265,7 @@ fn parse_batch(text: &str) -> Result<Vec<Item>, CliError> {
                 return Ok(Item::Get(p.into()));
             }
             if let Some(p) = item.get("set").and_then(Value::as_str) {
-                return Ok(Item::Set(p.into(), props()?));
+                return Ok(Item::Set(p.into(), props(item)?));
             }
             if let Some(p) = item.get("remove").and_then(Value::as_str) {
                 return Ok(Item::Remove(p.into()));
@@ -863,37 +1276,48 @@ fn parse_batch(text: &str) -> Result<Vec<Item>, CliError> {
                     .and_then(Value::as_str)
                     .ok_or_else(|| bad("`add` needs a `type`"))?
                     .to_ascii_lowercase();
-                let at = if let Some(a) = item.get("after").and_then(Value::as_str) {
-                    edit::Position::After(a.into())
-                } else if let Some(b) = item.get("before").and_then(Value::as_str) {
-                    edit::Position::Before(b.into())
-                } else if let Some(i) = item
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .filter(|i| *i >= 1)
-                {
-                    edit::Position::Index(i as usize)
-                } else {
-                    edit::Position::End
+                let at = match (item.get("after"), item.get("before"), item.get("index")) {
+                    (None, None, None) => edit::Position::End,
+                    (Some(Value::String(a)), None, None) => edit::Position::After(a.clone()),
+                    (None, Some(Value::String(b)), None) => edit::Position::Before(b.clone()),
+                    (None, None, Some(i)) => {
+                        let n = i
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .filter(|n| *n > 0)
+                            .ok_or_else(|| bad("`index` must be a positive whole number"))?;
+                        edit::Position::Index(n)
+                    }
+                    _ => {
+                        return Err(bad(
+                            "use one `after` or `before` path, or a positive `index`",
+                        ));
+                    }
                 };
                 return Ok(Item::Add {
                     parent: p.into(),
                     kind,
                     at,
-                    props: props()?,
+                    props: props(item)?,
                 });
             }
-            let id = item
-                .get("command")
-                .or_else(|| item.get("op"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| bad("give `command`, `get`, `set`, `add` or `remove`"))?;
+            let Some(Value::String(id)) = item.remove("command").or_else(|| item.remove("op"))
+            else {
+                return Err(bad(
+                    "give `command`, `get`, `set`, `add` or `remove` as text",
+                ));
+            };
+            if item.contains_key("params") && item.contains_key("args") {
+                return Err(bad("use either `params` or `args`"));
+            }
             let params = item
-                .get("params")
-                .or_else(|| item.get("args"))
-                .cloned()
-                .unwrap_or(json!({}));
-            Ok(Item::Command(id.to_string(), params))
+                .remove("params")
+                .or_else(|| item.remove("args"))
+                .unwrap_or_else(|| json!({}));
+            if !params.is_object() {
+                return Err(bad("`params` must be an object"));
+            }
+            Ok(Item::Command(id, params))
         })
         .collect()
 }
@@ -917,7 +1341,7 @@ fn edit_cmd(o: &Opts) -> Result<Reply, CliError> {
         Value::Object(m) => m,
         _ => Map::new(),
     };
-    let mut doc = Doc::open(&file, o.password.as_deref())?;
+    let (mut doc, destination) = open_for_edit(o, &file)?;
     let result = match verb {
         "set" => edit::set(&mut doc, &path, &props)?,
         "add" => {
@@ -931,7 +1355,7 @@ fn edit_cmd(o: &Opts) -> Result<Reply, CliError> {
             edit::remove(&mut doc, &path)?
         }
     };
-    let saved = finish(o, &mut doc, &file)?;
+    let saved = finish(o, &mut doc, &file, destination)?;
     let mut data = result;
     data["saved"] = json!(saved);
     let text = format!("{} {}", verb, data["path"].as_str().unwrap_or(&path));

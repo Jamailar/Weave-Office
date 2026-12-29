@@ -18,6 +18,73 @@ const KINDS: [DocumentKind; 7] = [
     DocumentKind::RichText,
 ];
 
+#[test]
+fn read_only_output_is_preserved_across_every_editor_and_exporter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::default();
+    for kind in KINDS {
+        let path = dir.path().join(format!("target.{}", extension(kind)));
+        fs::write(&path, b"original").unwrap();
+        let permissions = path.metadata().unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+        let id = host.new_document(kind).unwrap();
+        assert!(host.save_as(id, &path).is_err(), "{kind:?}");
+        assert!(host.path(id).is_none());
+        assert!(host.export_writer()(&path, b"overwrite").is_err());
+        assert!(
+            host.office_export_writer()(&[(path.clone(), b"overwrite".to_vec())], true).is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        fs::set_permissions(&path, permissions).unwrap();
+    }
+    let dir_as_doc = dir.path().join("folder.txt");
+    fs::create_dir(&dir_as_doc).unwrap();
+    assert!(host.open(&dir_as_doc).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn exports_and_saves_respect_link_targets_even_after_retargeting() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::default();
+    let pdf = host.new_document(DocumentKind::Pdf).unwrap();
+    let link = dir.path().join("alias.pdf");
+    let target = dir.path().join("other.txt");
+    symlink(&target, &link).unwrap();
+    assert!(host.save_as(pdf, &link).is_err());
+    assert!(host.export_writer()(&link, b"dangling").is_err());
+    assert!(host.office_export_writer()(&[(link.clone(), vec![1])], true).is_err());
+    assert!(link.is_symlink());
+    fs::write(&target, b"keep").unwrap();
+    assert!(host.save_as(pdf, &link).is_err());
+    assert!(host.export_pdf_as(pdf, &link).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
+
+    let source = dir.path().join("open.txt");
+    fs::write(&source, "first").unwrap();
+    let id = host.open(&source).unwrap();
+    let writer = host.export_writer();
+    let office = host.office_export_writer();
+    fs::rename(&source, dir.path().join("moved.txt")).unwrap();
+    symlink(&target, &source).unwrap();
+    let other = host.new_document(DocumentKind::PlainText).unwrap();
+    assert!(host.save_as(other, &target).is_err());
+    assert!(writer(&target, b"overwrite").is_err());
+    assert!(office(&[(target.clone(), b"overwrite".to_vec())], true).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
+    assert_eq!(host.close(id, false), CloseResult::Closed);
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+    office(&[(target.clone(), b"allowed".to_vec())], true).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"allowed");
+    assert_eq!(
+        target.metadata().unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}
+
 fn command(host: &mut Host, id: TabId, command: &str, params: Value) -> Value {
     host.documents
         .get_mut(&id)
@@ -390,6 +457,41 @@ fn save_as_cannot_overwrite_another_open_tab_even_through_a_symlink() {
     }
 }
 
+/// Simulate a viewer that permits reads and writes but denies replacement.
+/// The OS must have the last word even after the digest and path checks pass.
+#[cfg(windows)]
+#[test]
+fn a_windows_sharing_violation_preserves_both_versions_and_allows_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    for kind in KINDS {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(format!("预算 2026.{}", extension(kind)));
+        let mut host = Host::default();
+        let id = host.new_document(kind).unwrap();
+        save(&mut host, id, &file);
+        let original = fs::read(&file).unwrap();
+        edit(&mut host, id, "Waiting to save 稍后重试");
+        let pending = content(&mut host, id);
+        let viewer = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&file)
+            .unwrap();
+        assert!(host.save_as(id, &file).is_err(), "{kind:?}");
+        assert_dirty(&mut host, id, true);
+        assert_eq!(content(&mut host, id), pending);
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        drop(viewer);
+        save(&mut host, id, &file);
+        assert_eq!(host.close(id, false), CloseResult::Closed);
+        let reopened = host.open(&file).unwrap();
+        assert_eq!(content(&mut host, reopened), pending, "{kind:?}");
+    }
+}
+
 #[test]
 fn new_code_files_take_the_language_and_extension_of_their_tile() {
     let mut host = Host::default();
@@ -435,4 +537,93 @@ fn new_code_files_take_the_language_and_extension_of_their_tile() {
             }
         }
     }
+}
+
+#[test]
+fn every_editor_preserves_both_versions_after_an_external_change_and_save_as() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut host = Host::default();
+    for kind in KINDS {
+        let path = directory
+            .path()
+            .join(format!("original.{}", extension(kind)));
+        let copy = directory.path().join(format!("copy.{}", extension(kind)));
+        let id = host.new_document(kind).unwrap();
+        save(&mut host, id, &path);
+        edit(&mut host, id, "My change 修改");
+        let local = content(&mut host, id);
+
+        // Modify bytes without changing the file length or modification time.
+        let time = path.metadata().unwrap().modified().unwrap();
+        let mut other = fs::read(&path).unwrap();
+        if other.is_empty() {
+            other.push(b'e')
+        } else {
+            let i = other.len() / 2;
+            other[i] ^= 1;
+        }
+        fs::write(&path, &other).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        assert!(
+            host.save_as(id, &path).is_err(),
+            "{kind:?} must require confirmation"
+        );
+        assert_eq!(fs::read(&path).unwrap(), other);
+        assert_dirty(&mut host, id, true);
+        assert_eq!(host.close(id, false), CloseResult::NeedsSave);
+        assert_eq!(content(&mut host, id), local);
+        assert_eq!(host.path(id), Some(path.canonicalize().unwrap().as_path()));
+
+        save(&mut host, id, &copy);
+        assert_eq!(host.close(id, false), CloseResult::Closed);
+        let reopened = host.open(&copy).unwrap();
+        assert_eq!(content(&mut host, reopened), local, "{kind:?} saved copy");
+        // The new path is the only saved identity. A second save must work.
+        edit(&mut host, reopened, "And another edit");
+        save(&mut host, reopened, &copy);
+        assert_eq!(host.close(reopened, false), CloseResult::Closed);
+        assert_eq!(fs::read(&path).unwrap(), other);
+    }
+}
+
+#[test]
+fn identical_content_is_safe_but_a_deleted_source_needs_a_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.txt");
+    let mut host = Host::default();
+    fs::write(&path, "first").unwrap();
+    let id = host.open(&path).unwrap();
+    edit(&mut host, id, "second");
+    fs::write(&path, "first").unwrap();
+    save(&mut host, id, &path);
+    edit(&mut host, id, "third");
+    fs::remove_file(&path).unwrap();
+    assert!(host.save_as(id, &path).is_err());
+    assert!(!path.exists());
+    assert_eq!(content(&mut host, id), json!("third"));
+    assert_dirty(&mut host, id, true);
+}
+
+#[cfg(unix)]
+#[test]
+fn save_does_not_follow_a_new_link_at_the_open_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("draft.txt");
+    let other = dir.path().join("another.txt");
+    fs::write(&path, "original").unwrap();
+    let mut host = Host::default();
+    let id = host.open(&path).unwrap();
+    edit(&mut host, id, "edited");
+    fs::rename(&path, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &path).unwrap();
+    assert!(host.save_as(id, &path).is_err());
+    assert!(path.is_symlink());
+    assert_eq!(fs::read_to_string(other).unwrap(), "original");
+    assert_eq!(content(&mut host, id), json!("edited"));
+    assert_dirty(&mut host, id, true);
 }
