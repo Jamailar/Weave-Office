@@ -291,8 +291,31 @@ impl TextApp {
         if let Some(bytes) = self.original_bytes() {
             return Ok(bytes.to_vec());
         }
-        file::encode_with_lines(&self.text, self.format(), self.mixed_lines())
-            .map_err(|e| self.tr(&e).to_owned())
+        let format = self.format();
+        let bytes = file::encode_with_lines(&self.text, format, self.mixed_lines())
+            .map_err(|e| self.tr(&e).to_owned())?;
+        // UTF-8 itself can represent all these characters. The unmarked
+        // file reader could consume a leading U+FEFF or reject it as binary.
+        if format.encoding == file::TextEncoding::Utf8
+            && !format.bom
+            && (bytes.starts_with(b"\xef\xbb\xbf") || !file::looks_like_text(&bytes))
+        {
+            return Err(self
+                .tr("为避免重新打开时丢失字符，请选择 UTF-8 BOM 或 UTF-16 保存。")
+                .into());
+        }
+        // A deliberate conversion to another encoding uses the requested
+        // encoder. For edits in the original legacy format also check the
+        // automatic reader, whose guess may change after a deletion.
+        if matches!(format.encoding, file::TextEncoding::Legacy(_))
+            && format.encoding == self.saved.format.encoding
+            && !file::decode(&bytes).is_ok_and(|(text, _)| text == self.text)
+        {
+            return Err(self
+                .tr("重新打开时会误判文件编码，请选择 UTF-8 或 UTF-8 BOM 保存。")
+                .into());
+        }
+        Ok(bytes)
     }
 
     fn mixed_lines(&self) -> Option<&file::MixedLines> {
@@ -1473,6 +1496,68 @@ mod tests {
         assert!(app.undo(false));
         assert_eq!(app.text(), text);
         assert!(!app.dirty());
+    }
+
+    #[test]
+    fn unmarked_utf8_cannot_silently_drop_a_leading_character_or_become_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original.md");
+        for insert in ["\u{feff}a", "a\0b", "\u{0007}\u{0001}"] {
+            let original = b"notes\r\ntext\n";
+            std::fs::write(&path, original).unwrap();
+            let mut app = TextApp::from_bytes(Kind::Markdown, "original.md", original).unwrap();
+            app.apply(Edit {
+                range: 0..0,
+                text: insert.into(),
+                selection: Selection::caret(insert.len()),
+            });
+            let expected = format!("{insert}notes\ntext\n");
+            let error = app.save(&path).unwrap_err();
+            assert!(error.contains("UTF-8 BOM"), "{error}");
+            assert!(app.dirty());
+            assert_eq!(app.text(), expected);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(
+                file::decode(&app.recovery_snapshot()().unwrap()).unwrap().0,
+                expected
+            );
+            app.set_language_code("en");
+            assert!(app.bytes().unwrap_err().contains("UTF-8 BOM"));
+            app.command("file.encoding", json!({"value":"utf-8", "bom":true}))
+                .unwrap();
+            app.save(&path).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(bytes, format!("\u{feff}{insert}notes\r\ntext\n").as_bytes());
+            let reopened = TextApp::from_bytes(Kind::Markdown, "original.md", &bytes).unwrap();
+            assert_eq!(reopened.text(), expected);
+            assert!(!app.dirty());
+        }
+    }
+
+    #[test]
+    fn an_edited_legacy_input_must_still_autodetect_as_the_same_text() {
+        let original = b"caf\xe9, fran\xe7ais, d\xe9j\xe0 vu\r\n";
+        let mut app = TextApp::from_bytes(Kind::PlainText, "original.txt", original).unwrap();
+        assert_eq!(
+            app.format().encoding,
+            file::TextEncoding::Legacy(encoding_rs::WINDOWS_1252)
+        );
+        // These two Windows-1252 characters encode to one valid UTF-8 character.
+        let text = "Ã©\n";
+        app.apply(Edit {
+            range: 0..app.text().len(),
+            text: text.into(),
+            selection: Selection::caret(0),
+        });
+        assert!(app.bytes().unwrap_err().contains("UTF-8"));
+        assert!(app.dirty());
+        assert_eq!(
+            file::decode(&app.recovery_snapshot()().unwrap()).unwrap().0,
+            text
+        );
+        app.command("file.encoding", json!({"value":"utf-8"}))
+            .unwrap();
+        assert_eq!(file::decode(&app.bytes().unwrap()).unwrap().0, text);
     }
 
     #[test]

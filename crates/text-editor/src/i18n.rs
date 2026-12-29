@@ -71,6 +71,12 @@ pub fn tr(zh: bool, text: &str) -> &str {
         "当前编码会改变部分字符，请改用 UTF-8 保存。" => {
             "Some characters would change in this encoding. Switch to UTF-8 and save again."
         }
+        "为避免重新打开时丢失字符，请选择 UTF-8 BOM 或 UTF-16 保存。" => {
+            "Choose UTF-8 BOM or UTF-16 to keep all characters when reopening the file."
+        }
+        "重新打开时会误判文件编码，请选择 UTF-8 或 UTF-8 BOM 保存。" => {
+            "The editor would misread this file on reopen. Choose UTF-8 or UTF-8 BOM and save again."
+        }
         "不支持此语言" => "Unsupported language",
         "文件较大,已关闭语法高亮" => "Large file: syntax colors are off",
         "找不到 {target}" => "Could not find {target}",
