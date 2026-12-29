@@ -660,6 +660,8 @@ impl WeaveApp {
         }
         let mut deferred_opens = VecDeque::new();
         let mut processed_action = false;
+        let started = std::time::Instant::now();
+        let mut opened = 0;
         while self.close_plan.is_none()
             && self.tab_search.is_none()
             && self.file_dialogs.is_empty()
@@ -676,6 +678,7 @@ impl WeaveApp {
                 continue;
             }
             processed_action = true;
+            let opening = matches!(action, Action::Open(_) | Action::OpenExternal(_));
             let result: Result<(), String> = match action {
                 Action::New(kind) => {
                     let created = self.host.new_document(kind).map(|_| ());
@@ -751,6 +754,31 @@ impl WeaveApp {
             if !self.receive_sheet_transfers() {
                 deferred_opens.clear();
                 break;
+            }
+            if opening {
+                opened += 1;
+                // A large drop or startup list should not schedule a complete
+                // render and focus handoff for every intermediate text file.
+                // Bound each group by both wall time and document count.
+                if opened >= 24 || started.elapsed() >= std::time::Duration::from_millis(6) {
+                    break;
+                }
+                if !self.panes.is_split()
+                    && let Some(Action::Open(path) | Action::OpenExternal(path)) =
+                        self.actions.front()
+                    && matches!(
+                        DocumentKind::from_path(path),
+                        Some(DocumentKind::PlainText | DocumentKind::Markdown)
+                    )
+                    && self
+                        .host
+                        .active()
+                        .is_some_and(|doc| matches!(doc.editor, crate::editor::Editor::TextFile(_)))
+                    && !self.host_dialog_open()
+                    && !self.editor_blocks_host_navigation()
+                {
+                    continue;
+                }
             }
             // Switching is completed before input reaches a different editor on the next pass.
             if self.host.workspace.active() != self.mounted {
@@ -2814,6 +2842,71 @@ mod tests {
         let active = app.host.workspace.active().unwrap();
         assert_ne!(active, id);
         assert_eq!(app.host.path(active), Some(external.as_path()));
+    }
+
+    #[test]
+    fn text_open_groups_yield_in_order_and_mount_before_a_following_command() {
+        let temp = tempfile::tempdir().unwrap();
+        let files: Vec<_> = (0..73)
+            .map(|i| {
+                let ext = if i % 2 == 0 { "md" } else { "txt" };
+                let name = format!("收支 {i}.{ext}");
+                let path = temp.path().join(name);
+                std::fs::write(&path, format!("file {i}")).unwrap();
+                path.canonicalize().unwrap()
+            })
+            .collect();
+        let mut app = test_app(Host::default());
+        let ctx = egui::Context::default();
+        app.actions
+            .extend(files.iter().cloned().map(Action::OpenExternal));
+        app.actions.push_back(Action::NewText("rs"));
+        let mut seen = 0;
+        while seen < files.len() {
+            app.process_actions(&ctx);
+            assert!(app.error.is_none());
+            let tabs = app.host.workspace.tabs();
+            assert!((1..=24).contains(&(tabs.len() - seen)));
+            seen = tabs.len();
+            assert_eq!(tabs.last().unwrap().path.as_ref(), Some(&files[seen - 1]));
+            assert_eq!(app.host.workspace.active(), Some(tabs.last().unwrap().id));
+            assert_eq!(app.panes.focused_tab(), app.host.workspace.active());
+            assert_eq!(app.settings.recent[0], files[seen - 1]);
+            app.mount_active(&ctx).unwrap();
+        }
+        assert_eq!(app.actions.len(), 1, "the next command waits for mounting");
+        for (tab, file) in app.host.workspace.tabs().iter().zip(&files) {
+            assert_eq!(tab.path.as_ref(), Some(file));
+            assert!(!tab.is_dirty());
+        }
+        assert_eq!(app.settings.recent.len(), 16);
+        app.process_actions(&ctx);
+        assert_eq!(app.host.documents.len(), files.len() + 1);
+        assert!(app.actions.is_empty());
+    }
+
+    #[test]
+    fn one_missing_text_file_pauses_a_group_without_losing_the_rest() {
+        let temp = tempfile::tempdir().unwrap();
+        let [first, missing, last] = ["a.txt", "gone.txt", "z.md"].map(|n| temp.path().join(n));
+        std::fs::write(&first, "first").unwrap();
+        std::fs::write(&last, "last").unwrap();
+        let mut app = test_app(Host::default());
+        let ctx = egui::Context::default();
+        app.actions
+            .extend([first.clone(), missing, last.clone()].map(Action::Open));
+        for _ in 0..3 {
+            app.process_actions(&ctx);
+            app.mount_active(&ctx).unwrap();
+        }
+        assert!(app.error.take().unwrap().contains("gone.txt"));
+        assert_eq!(app.host.documents.len(), 1);
+        assert_eq!(app.settings.recent, [first.canonicalize().unwrap()]);
+        assert!(matches!(app.actions.front(), Some(Action::Open(path)) if path == &last));
+        app.process_actions(&ctx);
+        assert_eq!(app.host.documents.len(), 2);
+        assert_eq!(app.settings.recent[0], last.canonicalize().unwrap());
+        assert!(app.actions.is_empty());
     }
 
     #[test]
