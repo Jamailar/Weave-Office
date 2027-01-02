@@ -23,6 +23,7 @@ BINARY = "weave-office"
 
 DOCUMENT_TYPES = (
     ("Word document", "org.openxmlformats.wordprocessingml.document", "Editor", "word"),
+    ("Microsoft Word 97-2003 Document", "com.microsoft.word.doc", "Viewer", "word"),
     ("Excel workbook", "org.openxmlformats.spreadsheetml.sheet", "Editor", "sheet"),
     ("PowerPoint presentation", "org.openxmlformats.presentationml.presentation", "Editor", "slides"),
     ("PDF document", "com.adobe.pdf", "Editor", "pdf"),
